@@ -9,7 +9,7 @@
 //! - single-instance guard, login-item autostart toggle (off UI thread)
 //! - stdin commands for session-1 driving: status | displaychange | open | show | hide | focus | quit
 
-#![forbid(unsafe_code)]
+// unsafe is confined to platform.rs's Windows message-window watcher.
 
 mod platform;
 mod settings;

@@ -23,7 +23,7 @@ pub type ChangeCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 /// it must marshal back to the app itself (e.g. `AppHandle::update`).
 pub fn spawn_display_watcher(on_change: ChangeCallback) {
     #[cfg(windows)]
-    windows::spawn_watcher(on_change);
+    win32_impl::spawn_watcher(on_change);
     #[cfg(not(windows))]
     {
         let _ = on_change;
@@ -47,7 +47,7 @@ fn windows_mode() -> String {
 }
 
 #[cfg(windows)]
-mod windows {
+mod win32_impl {
     use super::ChangeCallback;
     use std::sync::Mutex;
     use windows::Win32::{
@@ -93,19 +93,25 @@ mod windows {
                     eprintln!("wd-spike: RegisterClassW failed");
                     return;
                 }
-                let hwnd = CreateWindowExW(
+                let hwnd = match CreateWindowExW(
                     WINDOW_EX_STYLE(0),
                     class_name,
                     windows::core::w!("WdRewrite Monitor"),
-                    WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0),
+                    WS_OVERLAPPEDWINDOW,
                     0, 0, 0, 0,
-                    HWND::default(),
-                    HMENU::default(),
-                    GetModuleHandleW(None).unwrap_or_default(),
                     None,
-                );
+                    HMENU::default(),
+                    Some(GetModuleHandleW(None).unwrap_or_default().into()),
+                    None,
+                ) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        eprintln!("wd-spike: CreateWindowExW failed: {e}");
+                        return;
+                    }
+                };
                 if hwnd.0 == 0 {
-                    eprintln!("wd-spike: CreateWindowExW failed");
+                    eprintln!("wd-spike: CreateWindowExW returned null");
                     return;
                 }
                 let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
