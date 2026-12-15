@@ -33,12 +33,12 @@ pub fn spawn_display_watcher(on_change: ChangeCallback) {
 
 #[cfg(windows)]
 fn windows_mode() -> String {
-    use windows::Win32::Graphics::Gdi::{ENUMDISPLAYSETTINGS_FLAGS, EnumDisplaySettingsW, DEVMODEW};
+    use windows::Win32::Graphics::Gdi::{ENUM_DISPLAY_SETTINGS_FLAGS, EnumDisplaySettingsW, DEVMODEW};
     let mut dm = DEVMODEW::default();
     // SAFETY: dm is a valid zeroed struct; EnumDisplaySettingsW fills it.
     unsafe {
         // ENUM_CURRENT_SETTINGS == -1
-        if EnumDisplaySettingsW(None, ENUMDISPLAYSETTINGS_FLAGS(0xFFFF_FFFF), &mut dm as *mut _).as_bool() {
+        if EnumDisplaySettingsW(None, ENUM_DISPLAY_SETTINGS_FLAGS(0xFFFF_FFFF), &mut dm as *mut _).as_bool() {
             format!("{}x{}@{}", dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency)
         } else {
             "enumfail".to_string()
@@ -55,7 +55,7 @@ mod win32_impl {
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HMENU, RegisterClassW,
-            TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DISPLAYCHANGE, WNDCLASSW,
+            TranslateMessage, WINDOW_EX_STYLE, WM_DISPLAYCHANGE, WNDCLASSW,
             WS_OVERLAPPEDWINDOW,
         },
     };
@@ -100,7 +100,7 @@ mod win32_impl {
                     WS_OVERLAPPEDWINDOW,
                     0, 0, 0, 0,
                     None,
-                    HMENU::default(),
+                    None,
                     Some(GetModuleHandleW(None).unwrap_or_default().into()),
                     None,
                 ) {
@@ -110,12 +110,12 @@ mod win32_impl {
                         return;
                     }
                 };
-                if hwnd.0 == 0 {
+                if hwnd.0 == std::ptr::null_mut() {
                     eprintln!("wd-spike: CreateWindowExW returned null");
                     return;
                 }
                 let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
-                while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
