@@ -29,8 +29,11 @@ impl Source {
 #[serde(rename_all = "camelCase", default)]
 pub struct Inner {
     pub keyboard_brightness_shortcut: Option<String>,
+    // Legacy JSON spells these with an uppercase UI; serde camelCase would expect Ui.
+    #[serde(rename = "shouldHideUIOnFocusOut")]
     pub should_hide_ui_on_focus_out: Option<bool>,
     pub show_startup_notification: Option<bool>,
+    #[serde(rename = "showUIOnMonitorChange")]
     pub show_ui_on_monitor_change: Option<bool>,
     pub theme: Option<String>,
 }

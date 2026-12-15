@@ -19,8 +19,7 @@ use std::sync::Arc;
 
 use rune::tok::{self, radius, space, type_};
 use rune::{
-    App, AppHandle, Cx, El, Key, KeyEvent, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, col,
-    el, row, text,
+    App, Cx, El, Key, KeyEvent, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, col, row, text,
 };
 
 const APP_ID: &str = "dev.remusa.windisplay-rewrite";
@@ -202,11 +201,14 @@ fn main() {
     // Display-change watcher → shared handler. Reveal = show() only.
     let watcher_handle = app.handle();
     platform::spawn_display_watcher(Arc::new(move || {
-        let mut reveal = false;
-        watcher_handle.update(|s, _| {
-            reveal = note_display_change(s);
+        let reveal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reveal_in = reveal.clone();
+        watcher_handle.update(move |s, _| {
+            if note_display_change(s) {
+                reveal_in.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         });
-        if reveal {
+        if reveal.load(std::sync::atomic::Ordering::Relaxed) {
             watcher_handle.show();
         }
     }));
@@ -237,11 +239,13 @@ fn main() {
             TrayEvent::Menu(id) => match id.as_str() {
                 "open" => tray_app.open(),
                 "displaychange" => {
-                    let mut next = false;
-                    tray_app.update(|s, _| {
+                    let next_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let next_in = next_flag.clone();
+                    tray_app.update(move |s, _| {
                         s.show_on_change = !s.show_on_change;
-                        next = s.show_on_change;
+                        next_in.store(s.show_on_change, std::sync::atomic::Ordering::Relaxed);
                     });
+                    let next = next_flag.load(std::sync::atomic::Ordering::Relaxed);
                     if let Ok(guard) = slot.lock() {
                         if let Some(tray) = guard.as_ref() {
                             let login = rune::login_item_status().is_enabled();
@@ -254,7 +258,7 @@ fn main() {
                     std::thread::spawn(move || {
                         let _ = rune::set_login_item(!on);
                     });
-                    tray_app.update(|s, _| s.login_on = !on);
+                    tray_app.update(move |s, _| s.login_on = !on);
                 }
                 "quit" => tray_app.quit(),
                 _ => {}
@@ -281,11 +285,14 @@ fn main() {
                 "close" => commands.close(),
                 "quit" => commands.quit(),
                 "displaychange" => {
-                    let mut reveal = false;
-                    commands.update(|s, _| {
-                        reveal = note_display_change(s);
+                    let reveal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let reveal_in = reveal.clone();
+                    commands.update(move |s, _| {
+                        if note_display_change(s) {
+                            reveal_in.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                     });
-                    if reveal {
+                    if reveal.load(std::sync::atomic::Ordering::Relaxed) {
                         commands.show();
                     }
                 }
