@@ -1,0 +1,25 @@
+name: Build spike
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+          - platform: macos-latest
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build
+      - name: Test
+        run: cargo test
+      - name: Headless snap (debug binary)
+        shell: bash
+        run: ./target/debug/wd-spike --snap /tmp/wd-spike.png && ls -l /tmp/wd-spike.png

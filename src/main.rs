@@ -1,0 +1,302 @@
+//! WinDisplay rewrite — Rune framework spike.
+//!
+//! Checklist implementation (see README scorecard):
+//! - windowless tray app (`keep_running`), tray click opens/focuses via activation token
+//! - parked main window; display-change reveal uses `show()` only — never `focus()`/`open()` —
+//!   the foreground invariant the Tauri fork learned from Vanquish (2026-12-14)
+//! - `WM_DISPLAYCHANGE` watcher thread (windows) feeding the same handler as the Simulate button
+//! - legacy settings fallback read (`settings.rs`)
+//! - single-instance guard, login-item autostart toggle (off UI thread)
+//! - stdin commands for session-1 driving: status | displaychange | open | show | hide | focus | quit
+
+#![forbid(unsafe_code)]
+
+mod platform;
+mod settings;
+
+use std::io::BufRead;
+use std::sync::Arc;
+
+use rune::tok::{self, radius, space, type_};
+use rune::{
+    App, AppHandle, Cx, El, Key, KeyEvent, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, col,
+    el, row, text,
+};
+
+const APP_ID: &str = "dev.remusa.windisplay-rewrite";
+
+struct State {
+    mode: String,
+    changes: u64,
+    revealed: u64,
+    show_on_change: bool,
+    shortcut: String,
+    source: &'static str,
+    login_on: bool,
+}
+
+fn init() -> State {
+    let (settings, source) = settings::load();
+    State {
+        mode: platform::current_mode(),
+        changes: 0,
+        revealed: 0,
+        show_on_change: settings.show_ui_on_monitor_change,
+        shortcut: settings.keyboard_brightness_shortcut,
+        source: source.label(),
+        login_on: rune::login_item_status().is_enabled(),
+    }
+}
+
+/// Shared display-change bookkeeping. Returns true when the caller should
+/// reveal the window (setting on). Reveal itself is `show()` only — the
+/// spike's core invariant under test.
+fn note_display_change(s: &mut State) -> bool {
+    s.changes += 1;
+    s.mode = platform::current_mode();
+    if s.show_on_change {
+        s.revealed += 1;
+        true
+    } else {
+        false
+    }
+}
+
+fn button(
+    key: &'static str,
+    label: &str,
+    t: tok::Theme,
+    f: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label.to_string())
+        .h(28.0)
+        .px(space::S3)
+        .center()
+        .radius(radius::MD)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .on_press(f)
+        .child(text(label).font(type_::LABEL).color(t.text))
+}
+
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let t = tok::theme(cx.system_dark());
+    col()
+        .key("window")
+        .fill(t.bg)
+        .px(space::S6)
+        .py(space::S6)
+        .gap(space::S3)
+        .child(
+            text("WinDisplay Rewrite — Rune spike")
+                .key("title")
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text(format!("mode: {}", s.mode))
+                .key("mode")
+                .font(type_::BODY)
+                .color(t.text_secondary),
+        )
+        .child(
+            text(format!(
+                "display changes: {} (revealed without focus: {})",
+                s.changes, s.revealed
+            ))
+            .key("changes")
+            .font(type_::BODY)
+            .color(t.text_secondary),
+        )
+        .child(
+            text(format!(
+                "settings: source={} showUIOnMonitorChange={} shortcut={} autostart={}",
+                s.source, s.show_on_change, s.shortcut, s.login_on
+            ))
+            .key("settings")
+            .font(type_::BODY)
+            .color(t.text_secondary),
+        )
+        .child(
+            row()
+                .key("actions")
+                .gap(space::S2)
+                .child(button("sim-displaychange", "Simulate display change", t, |s, _| {
+                    // Same bookkeeping as the watcher path. No show() here:
+                    // this button already holds focus by being clicked.
+                    note_display_change(s);
+                }))
+                .child(button("autostart", "Toggle autostart", t, |s, _| {
+                    let next = !s.login_on;
+                    s.login_on = next;
+                    std::thread::spawn(move || {
+                        match rune::set_login_item(next) {
+                            Ok(status) => eprintln!("wd-spike: login item -> {:?}", status),
+                            Err(e) => eprintln!("wd-spike: login item failed: {e}"),
+                        }
+                    });
+                }))
+                .child(button("quit", "Quit", t, |_, tx| tx.quit())),
+        )
+}
+
+/// Cmd/Ctrl-W closes the window, Cmd/Ctrl-Q quits.
+fn on_key(_: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match ev.key {
+        Key::Command('w') => tx.close_window(),
+        Key::Command('q') => tx.quit(),
+        _ => return false,
+    }
+    true
+}
+
+fn tray_icon() -> TrayIcon {
+    const SIZE: u32 = 44;
+    let center = (SIZE as f32 - 1.0) * 0.5;
+    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dx = x as f32 - center;
+            let dy = y as f32 - center;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let ring = (1.5 - (dist - 12.5).abs()).clamp(0.0, 1.0);
+            let dot = (4.5 - dist).clamp(0.0, 1.0);
+            let alpha = (ring.max(dot) * 255.0).round() as u8;
+            let idx = ((y * SIZE + x) * 4) as usize;
+            pixels[idx..idx + 4].copy_from_slice(&[120, 180, 255, alpha]);
+        }
+    }
+    TrayIcon::rgba(SIZE, SIZE, pixels)
+}
+
+fn tray_menu(show_on_change: bool, login_on: bool) -> Vec<TrayItem> {
+    vec![
+        TrayItem::action("open", "Open Window"),
+        TrayItem::check("displaychange", "Show UI on display change", show_on_change),
+        TrayItem::check("autostart", "Start at login", login_on),
+        TrayItem::Separator,
+        TrayItem::action("quit", "Quit"),
+    ]
+}
+
+fn main() {
+    if !rune::single_instance(APP_ID) {
+        eprintln!("wd-spike: another instance is already running");
+        return;
+    }
+
+    let open_at_start = std::env::args().any(|a| a == "--open");
+    let mut app = App::new(rune::AppSpec::<State> {
+        scenes: &[("main", |s| s.mode = platform::current_mode())],
+        on_key: Some(on_key),
+        ..rune::AppSpec::new("WinDisplay Rewrite", (480.0, 360.0), init, view)
+    })
+    .keep_running();
+    if !open_at_start {
+        app = app.windowless();
+    }
+
+    // Display-change watcher → shared handler. Reveal = show() only.
+    let watcher_handle = app.handle();
+    platform::spawn_display_watcher(Arc::new(move || {
+        let mut reveal = false;
+        watcher_handle.update(|s, _| {
+            reveal = note_display_change(s);
+        });
+        if reveal {
+            watcher_handle.show();
+        }
+    }));
+
+    // Tray (skipped in headless snap/tree/script modes, like the reference example).
+    let headless = std::env::args().any(|a| {
+        matches!(a.as_str(), "--snap" | "--tree" | "--script" | "--list-scenes" | "--list-windows")
+    });
+    let tray_slot: Arc<std::sync::Mutex<Option<Tray>>> = Arc::new(std::sync::Mutex::new(None));
+    if !headless {
+        let tray_app = app.handle();
+        let slot = tray_slot.clone();
+        let (init_show, init_login) = {
+            let (st, _) = settings::load();
+            (st.show_ui_on_monitor_change, rune::login_item_status().is_enabled())
+        };
+        let spec = TraySpec::new(APP_ID, "WinDisplay Rewrite", tray_icon())
+            .tooltip("WinDisplay Rewrite — click to open")
+            .menu(tray_menu(init_show, init_login));
+        match Tray::new(spec, move |event| match event {
+            TrayEvent::Activate { token } => {
+                if let Some(token) = token {
+                    tray_app.activate(token);
+                } else {
+                    tray_app.open();
+                }
+            }
+            TrayEvent::Menu(id) => match id.as_str() {
+                "open" => tray_app.open(),
+                "displaychange" => {
+                    let mut next = false;
+                    tray_app.update(|s, _| {
+                        s.show_on_change = !s.show_on_change;
+                        next = s.show_on_change;
+                    });
+                    if let Ok(guard) = slot.lock() {
+                        if let Some(tray) = guard.as_ref() {
+                            let login = rune::login_item_status().is_enabled();
+                            let _ = tray.set_menu(tray_menu(next, login));
+                        }
+                    }
+                }
+                "autostart" => {
+                    let on = rune::login_item_status().is_enabled();
+                    std::thread::spawn(move || {
+                        let _ = rune::set_login_item(!on);
+                    });
+                    tray_app.update(|s, _| s.login_on = !on);
+                }
+                "quit" => tray_app.quit(),
+                _ => {}
+            },
+            _ => {}
+        }) {
+            Ok(tray) => {
+                *tray_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(tray);
+            }
+            Err(err) => eprintln!("wd-spike: tray unavailable: {err}"),
+        }
+    }
+
+    // Stdin commands for session-1 / scripted driving.
+    let commands = app.handle();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            match line.trim() {
+                "open" => commands.open(),
+                "show" => commands.show(),
+                "hide" => commands.hide(),
+                "focus" => commands.focus(),
+                "close" => commands.close(),
+                "quit" => commands.quit(),
+                "displaychange" => {
+                    let mut reveal = false;
+                    commands.update(|s, _| {
+                        reveal = note_display_change(s);
+                    });
+                    if reveal {
+                        commands.show();
+                    }
+                }
+                "status" => eprintln!("wd-spike: visible={}", commands.is_visible()),
+                other => eprintln!(
+                    "wd-spike: unknown command {other:?} (status | displaychange | open | show | hide | focus | close | quit)"
+                ),
+            }
+        }
+    });
+
+    app.run();
+    drop(tray_slot.lock().unwrap_or_else(|e| e.into_inner()).take());
+}

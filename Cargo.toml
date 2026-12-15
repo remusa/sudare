@@ -1,0 +1,30 @@
+[package]
+name = "windisplay-rewrite"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Ground-up WinDisplay replacement — framework spike (see README scorecard)"
+
+[[bin]]
+name = "wd-spike"
+path = "src/main.rs"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "62d28a389b5c0dda28a3720425ff5ebf5bb42b18" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_System_LibraryLoader",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+# Rune external-consumption rule: every patch at the same rev as the rune dep.
+# Verify when bumping: `git show <rev>:Cargo.toml` patch list must match.
+[patch.crates-io]
+wgpu = { git = "https://github.com/anomalyco/rune", rev = "62d28a389b5c0dda28a3720425ff5ebf5bb42b18" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "62d28a389b5c0dda28a3720425ff5ebf5bb42b18" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "62d28a389b5c0dda28a3720425ff5ebf5bb42b18" }
