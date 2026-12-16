@@ -52,16 +52,16 @@ unsafe extern "system" fn enum_proc(
 
 fn monitor_info(h: HMONITOR) -> Option<MonitorInfo> {
     let mut info = MONITORINFOEXW::default();
-    info.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
     // SAFETY: info is a valid zeroed MONITORINFOEXW with cbSize set;
     // GetMonitorInfoW fills it through the MONITORINFO base prefix.
-    let res = unsafe {
+    let ok = unsafe {
         GetMonitorInfoW(
             h,
             &mut info as *mut _ as *mut windows::Win32::Graphics::Gdi::MONITORINFO,
         )
     };
-    if res.is_err() {
+    if !ok.as_bool() {
         return None;
     };
     let device_name = info
@@ -71,7 +71,7 @@ fn monitor_info(h: HMONITOR) -> Option<MonitorInfo> {
         .map(|&c| char::from_u32(c as u32).unwrap_or('?'))
         .collect::<String>();
     // MONITORINFOF_PRIMARY (dwFlags bit 0)
-    let primary = info.dwFlags & 0x1 != 0;
+    let primary = info.monitorInfo.dwFlags & 0x1 != 0;
     let modes = enumerate_modes(&device_name);
     let current = current_mode(&device_name);
     Some(MonitorInfo { id: device_name, primary, current, modes })
@@ -111,7 +111,7 @@ fn enumerate_modes(device: &str) -> Vec<Mode> {
         let ok = unsafe {
             EnumDisplaySettingsExW(
                 windows::core::PCWSTR(dev.as_ptr()),
-                i,
+                windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(i),
                 &mut dm as *mut _,
                 Default::default(),
             )
