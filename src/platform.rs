@@ -33,12 +33,11 @@ pub fn spawn_display_watcher(on_change: ChangeCallback) {
 
 #[cfg(windows)]
 fn windows_mode() -> String {
-    use windows::Win32::Graphics::Gdi::{ENUM_DISPLAY_SETTINGS_FLAGS, EnumDisplaySettingsW, DEVMODEW};
+    use windows::Win32::Graphics::Gdi::{ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, DEVMODEW};
     let mut dm = DEVMODEW::default();
     // SAFETY: dm is a valid zeroed struct; EnumDisplaySettingsW fills it.
     unsafe {
-        // ENUM_CURRENT_SETTINGS == -1
-        if EnumDisplaySettingsW(None, ENUM_DISPLAY_SETTINGS_FLAGS(0xFFFF_FFFF), &mut dm as *mut _).as_bool() {
+        if EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm as *mut _).as_bool() {
             format!("{}x{}@{}", dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency)
         } else {
             "enumfail".to_string()
