@@ -26,7 +26,7 @@ impl DisplayBackend for WindowsBackend {
         // Vec outlives the call. Standard EnumDisplayMonitors pattern.
         unsafe {
             let _ = EnumDisplayMonitors(
-                HDC::default(),
+                None,
                 None,
                 Some(enum_proc),
                 windows::Win32::Foundation::LPARAM(&mut handles as *mut _ as isize),
