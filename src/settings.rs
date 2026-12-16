@@ -35,6 +35,8 @@ pub struct Inner {
     pub show_startup_notification: Option<bool>,
     #[serde(rename = "showUIOnMonitorChange")]
     pub show_ui_on_monitor_change: Option<bool>,
+    // Sudare-only: pin the window always-on-top instead of a dismissable popup.
+    pub pinned_window: Option<bool>,
     pub theme: Option<String>,
 }
 
@@ -47,6 +49,9 @@ pub struct SettingsFile {
 pub struct Settings {
     pub show_ui_on_monitor_change: bool,
     pub keyboard_brightness_shortcut: String,
+    /// Pinned floating window (always-on-top, no focus-out dismiss) vs the
+    /// default parked tray popup.
+    pub pinned_window: bool,
 }
 
 fn appdata_base() -> Option<PathBuf> {
@@ -78,6 +83,7 @@ fn parse(text: &str) -> Option<Settings> {
             .settings
             .keyboard_brightness_shortcut
             .unwrap_or_else(|| "system".to_string()),
+        pinned_window: file.settings.pinned_window.unwrap_or(false),
     })
 }
 
@@ -114,6 +120,7 @@ fn save_to(path: &std::path::Path, settings: &Settings) -> std::io::Result<()> {
         settings: Inner {
             keyboard_brightness_shortcut: Some(settings.keyboard_brightness_shortcut.clone()),
             show_ui_on_monitor_change: Some(settings.show_ui_on_monitor_change),
+            pinned_window: Some(settings.pinned_window),
             ..Default::default()
         },
     };
@@ -173,6 +180,7 @@ mod tests {
             &Settings {
                 show_ui_on_monitor_change: false,
                 keyboard_brightness_shortcut: "f14".to_string(),
+                pinned_window: true,
             },
         )
         .unwrap();
@@ -180,6 +188,7 @@ mod tests {
         assert_eq!(src, Source::New);
         assert!(!s.show_ui_on_monitor_change);
         assert_eq!(s.keyboard_brightness_shortcut, "f14");
+        assert!(s.pinned_window);
 
         std::fs::remove_dir_all(&dir).ok();
     }

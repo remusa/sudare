@@ -14,7 +14,7 @@
 mod settings;
 
 use std::io::BufRead;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rune::tok::{self, radius, space, type_};
 use rune::{
@@ -22,6 +22,25 @@ use rune::{
 };
 
 const APP_ID: &str = "dev.remusa.sudare";
+
+/// The main window's handle, captured in `on_window`. `on_focus` is a plain
+/// fn pointer, so the only way to act on the window from it is through here.
+static WINDOW: Mutex<Option<rune::WindowHandle>> = Mutex::new(None);
+
+fn window_handle() -> Option<rune::WindowHandle> {
+    WINDOW.lock().ok().and_then(|g| g.clone())
+}
+
+/// Pin = always-on-top floating window; unpinned = parked tray popup that
+/// dismisses on focus loss.
+fn set_pinned(pinned: bool) {
+    match window_handle() {
+        Some(w) => w.set_always_on_top(pinned),
+        // Before the native window exists (windowless start) there is
+        // nothing to pin yet; on_window re-applies the persisted value.
+        None => eprintln!("sudare: pin {pinned} has no window handle yet"),
+    }
+}
 
 struct State {
     mode: String,
@@ -31,6 +50,9 @@ struct State {
     shortcut: String,
     source: &'static str,
     login_on: bool,
+    pinned: bool,
+    /// Popup dismiss only fires after the window has actually had focus once.
+    had_focus: bool,
     monitors: Vec<display_core::MonitorInfo>,
     selected: usize,
     mode_idx: usize,
@@ -132,6 +154,8 @@ fn init() -> State {
         shortcut: settings.keyboard_brightness_shortcut,
         source: source.label(),
         login_on: rune::login_item_status().is_enabled(),
+        pinned: settings.pinned_window,
+        had_focus: false,
         monitors,
         selected: 0,
         mode_idx,
@@ -150,6 +174,21 @@ fn note_display_change(s: &mut State) -> bool {
         true
     } else {
         false
+    }
+}
+
+/// Parked popup dismisses when it loses focus (after having had it); a
+/// pinned window stays. Hiding never activates anything.
+fn on_focus(s: &mut State, focused: bool, _tx: &mut Tx) {
+    if focused {
+        s.had_focus = true;
+    } else if s.had_focus {
+        s.had_focus = false;
+        if !s.pinned {
+            if let Some(w) = window_handle() {
+                w.hide();
+            }
+        }
     }
 }
 
@@ -204,8 +243,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         )
         .child(
             text(format!(
-                "settings: source={} showUIOnMonitorChange={} shortcut={} autostart={}",
-                s.source, s.show_on_change, s.shortcut, s.login_on
+                "settings: source={} showUIOnMonitorChange={} shortcut={} autostart={} pinned={}",
+                s.source, s.show_on_change, s.shortcut, s.login_on, s.pinned
             ))
             .key("settings")
             .font(type_::BODY)
@@ -328,6 +367,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         }
                     });
                 }))
+                .child(button("pin", "Pin on top", t, |s, _| {
+                    s.pinned = !s.pinned;
+                    set_pinned(s.pinned);
+                    let _ = settings::save(&settings::Settings {
+                        show_ui_on_monitor_change: s.show_on_change,
+                        keyboard_brightness_shortcut: s.shortcut.clone(),
+                        pinned_window: s.pinned,
+                    });
+                }))
                 .child(button("quit", "Quit", t, |_, tx| tx.quit())),
         )
 }
@@ -361,10 +409,11 @@ fn tray_icon() -> TrayIcon {
     TrayIcon::rgba(SIZE, SIZE, pixels)
 }
 
-fn tray_menu(show_on_change: bool, login_on: bool) -> Vec<TrayItem> {
+fn tray_menu(show_on_change: bool, login_on: bool, pinned: bool) -> Vec<TrayItem> {
     vec![
         TrayItem::action("open", "Open Window"),
         TrayItem::check("displaychange", "Show UI on display change", show_on_change),
+        TrayItem::check("pin", "Pin window on top", pinned),
         TrayItem::check("autostart", "Start at login", login_on),
         TrayItem::Separator,
         TrayItem::action("quit", "Quit"),
@@ -378,12 +427,20 @@ fn main() {
     }
 
     let open_at_start = std::env::args().any(|a| a == "--open");
+    let initial_pinned = settings::load().0.pinned_window;
     let mut app = App::new(rune::AppSpec::<State> {
         scenes: &[("main", |s| s.mode = mode_summary())],
         on_key: Some(on_key),
         ..rune::AppSpec::new("Sudare", (560.0, 520.0), init, view)
     })
-    .keep_running();
+    .keep_running()
+    .on_focus(on_focus)
+    .on_window(move |w| {
+        w.set_always_on_top(initial_pinned);
+        if let Ok(mut g) = WINDOW.lock() {
+            *g = Some(w.clone());
+        }
+    });
     if !open_at_start {
         app = app.windowless();
     }
@@ -418,9 +475,10 @@ fn main() {
             let (st, _) = settings::load();
             (st.show_ui_on_monitor_change, rune::login_item_status().is_enabled())
         };
+        let init_pinned = settings::load().0.pinned_window;
         let spec = TraySpec::new(APP_ID, "Sudare", tray_icon())
             .tooltip("Sudare — click to open")
-            .menu(tray_menu(init_show, init_login));
+            .menu(tray_menu(init_show, init_login, init_pinned));
         match Tray::new(spec, move |event| match event {
             TrayEvent::Activate { token } => {
                 if let Some(token) = token {
@@ -441,13 +499,37 @@ fn main() {
                         let _ = settings::save(&settings::Settings {
                             show_ui_on_monitor_change: s.show_on_change,
                             keyboard_brightness_shortcut: s.shortcut.clone(),
+                            pinned_window: s.pinned,
                         });
                     });
                     let next = next_flag.load(std::sync::atomic::Ordering::Relaxed);
                     if let Ok(guard) = slot.lock() {
                         if let Some(tray) = guard.as_ref() {
                             let login = rune::login_item_status().is_enabled();
-                            let _ = tray.set_menu(tray_menu(next, login));
+                            let pinned = settings::load().0.pinned_window;
+                            let _ = tray.set_menu(tray_menu(next, login, pinned));
+                        }
+                    }
+                }
+                "pin" => {
+                    let next_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let next_in = next_flag.clone();
+                    tray_app.update(move |s, _| {
+                        s.pinned = !s.pinned;
+                        next_in.store(s.pinned, std::sync::atomic::Ordering::Relaxed);
+                        let _ = settings::save(&settings::Settings {
+                            show_ui_on_monitor_change: s.show_on_change,
+                            keyboard_brightness_shortcut: s.shortcut.clone(),
+                            pinned_window: s.pinned,
+                        });
+                    });
+                    let next = next_flag.load(std::sync::atomic::Ordering::Relaxed);
+                    set_pinned(next);
+                    if let Ok(guard) = slot.lock() {
+                        if let Some(tray) = guard.as_ref() {
+                            let login = rune::login_item_status().is_enabled();
+                            let show = settings::load().0.show_ui_on_monitor_change;
+                            let _ = tray.set_menu(tray_menu(show, login, next));
                         }
                     }
                 }
@@ -533,6 +615,27 @@ fn main() {
                     }
                     None => eprintln!("sudare: bad mode {:?} (want WxH@Hz)", &other[6..]),
                 },
+                other if other.starts_with("pin") => {
+                    let want = match other.trim() {
+                        "pin on" => Some(true),
+                        "pin off" => Some(false),
+                        _ => None,
+                    };
+                    let next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let next_in = next.clone();
+                    commands.update(move |s, _| {
+                        s.pinned = want.unwrap_or(!s.pinned);
+                        next_in.store(s.pinned, std::sync::atomic::Ordering::Relaxed);
+                        let _ = settings::save(&settings::Settings {
+                            show_ui_on_monitor_change: s.show_on_change,
+                            keyboard_brightness_shortcut: s.shortcut.clone(),
+                            pinned_window: s.pinned,
+                        });
+                    });
+                    let p = next.load(std::sync::atomic::Ordering::Relaxed);
+                    set_pinned(p);
+                    eprintln!("sudare: pinned={p}");
+                }
                 "status" => eprintln!("sudare: visible={}", commands.is_visible()),
                 other => eprintln!(
                     "sudare: unknown command {other:?} (status | monitors | apply WxH@Hz | displaychange | open | show | hide | focus | close | quit)"
