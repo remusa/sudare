@@ -744,13 +744,17 @@ fn main() {
                 }
                 "monitors" => {
                     for m in monitors() {
+                        // cur_in_modes=false means the UI selector cannot start on
+                        // the live mode: the driver did not list it.
+                        let cur_in_modes = m.current.map(|c| m.modes.contains(&c));
                         eprintln!(
-                            "sudare: {} stable={} name={:?} primary={} current={:?} scale={:?} hdr={:?} modes={}",
+                            "sudare: {} stable={} name={:?} primary={} current={:?} cur_in_modes={:?} scale={:?} hdr={:?} modes={}",
                             m.id,
                             m.stable_id,
                             m.name,
                             m.primary,
                             m.current,
+                            cur_in_modes,
                             m.scale_percent,
                             m.hdr,
                             m.modes.len()
