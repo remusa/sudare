@@ -30,6 +30,21 @@ impl std::fmt::Display for Mode {
     }
 }
 
+impl std::str::FromStr for Mode {
+    type Err = ();
+
+    /// `WxH@Hz` — the text the UI, CLI and persisted profiles all use.
+    fn from_str(s: &str) -> Result<Self, ()> {
+        let (res, hz) = s.split_once('@').ok_or(())?;
+        let (w, h) = res.split_once('x').ok_or(())?;
+        Ok(Mode {
+            width: w.trim().parse().map_err(|_| ())?,
+            height: h.trim().parse().map_err(|_| ())?,
+            refresh_hz: hz.trim().parse().map_err(|_| ())?,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MonitorInfo {
     /// Stable-ish monitor identity. Windows: GDI device name (`\\.\DISPLAY1`)
@@ -88,6 +103,17 @@ pub fn resolve_monitor<'a>(monitors: &'a [MonitorInfo], stable_id: &str) -> Opti
     monitors.iter().find(|m| m.stable_id == stable_id)
 }
 
+/// The monitor that should become primary next: the one after the current
+/// primary in enumeration order, wrapping. `None` with fewer than two
+/// monitors (there is nothing to switch between). Pure; exercised by tests.
+pub fn next_primary(monitors: &[MonitorInfo]) -> Option<String> {
+    if monitors.len() < 2 {
+        return None;
+    }
+    let i = monitors.iter().position(|m| m.primary).unwrap_or(0);
+    Some(monitors[(i + 1) % monitors.len()].id.clone())
+}
+
 /// The platform display backend. Object-safe. Phase 1: query + apply the
 /// resolution/refresh of one monitor. Scale and HDR are later units.
 pub trait DisplayBackend: Send + Sync {
@@ -104,6 +130,197 @@ pub trait DisplayBackend: Send + Sync {
     fn set_hdr(&self, monitor_id: &str, enable: bool) -> Result<(), String> {
         let _ = (monitor_id, enable);
         Err("HDR switching is not supported on this platform yet".to_string())
+    }
+
+    /// Make one monitor the primary (its desktop origin becomes (0,0)).
+    /// Default: unsupported.
+    fn make_primary(&self, monitor_id: &str) -> Result<(), String> {
+        let _ = monitor_id;
+        Err("primary switching is not supported on this platform yet".to_string())
+    }
+}
+
+// -- Profiles ----------------------------------------------------------------
+// A profile is a named set of per-monitor settings joined by stable_id
+// (never the GDI name, which reorders across re-detect cycles). The AHK
+// chords on apollo call `sudare profile <name>` instead of .bat files.
+
+/// One monitor's part of a profile. `None` leaves that aspect alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorSetting {
+    pub stable_id: String,
+    pub mode: Option<Mode>,
+    pub hdr: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Profile {
+    pub name: String,
+    pub monitors: Vec<MonitorSetting>,
+}
+
+/// Capture the live state as a profile (`sudare profile save <name>`).
+pub fn capture_profile(monitors: &[MonitorInfo], name: &str) -> Profile {
+    Profile {
+        name: name.to_string(),
+        monitors: monitors
+            .iter()
+            .map(|m| MonitorSetting {
+                stable_id: m.stable_id.clone(),
+                mode: m.current,
+                hdr: m.hdr,
+            })
+            .collect(),
+    }
+}
+
+/// Apply a profile: every entry is either a change with its result or an
+/// explicit error (a monitor that is not attached is never a silent skip).
+/// Mode goes before HDR because the HDR state can depend on the mode.
+pub fn apply_profile(
+    backend: &dyn DisplayBackend,
+    monitors: &[MonitorInfo],
+    profile: &Profile,
+) -> Vec<(String, Result<(), String>)> {
+    let mut out = Vec::new();
+    for want in &profile.monitors {
+        let Some(now) = resolve_monitor(monitors, &want.stable_id) else {
+            out.push((want.stable_id.clone(), Err("monitor not attached".into())));
+            continue;
+        };
+        let label = if now.name.is_empty() { now.id.clone() } else { now.name.clone() };
+        if let Some(mode) = want.mode {
+            if now.current != Some(mode) {
+                out.push((format!("{label} mode {mode}"), backend.apply_mode(&now.id, mode)));
+            }
+        }
+        if let Some(hdr) = want.hdr {
+            if now.hdr != Some(hdr) {
+                out.push((
+                    format!("{label} HDR {}", if hdr { "on" } else { "off" }),
+                    backend.set_hdr(&now.id, hdr),
+                ));
+            }
+        }
+    }
+    out
+}
+
+// -- Hotkeys -----------------------------------------------------------------
+// Chord defaults match apollo's AHK (Hotkeys.ahk): ^+!PgUp gaming,
+// ^+!PgDn office, ^+!Home primary. Registered with RegisterHotKey on Windows.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChordKey {
+    PageUp,
+    PageDown,
+    Home,
+    F14,
+    F15,
+}
+
+impl ChordKey {
+    /// Win32 virtual-key code (winuser.h VK_*). Plain numbers so the type
+    /// stays platform-neutral; the Windows backend does the registration.
+    pub fn vk(self) -> u32 {
+        match self {
+            ChordKey::PageUp => 0x21,   // VK_PRIOR
+            ChordKey::PageDown => 0x22, // VK_NEXT
+            ChordKey::Home => 0x24,    // VK_HOME
+            ChordKey::F14 => 0x7D,      // VK_F14
+            ChordKey::F15 => 0x7E,      // VK_F15
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            ChordKey::PageUp => "pgup",
+            ChordKey::PageDown => "pgdn",
+            ChordKey::Home => "home",
+            ChordKey::F14 => "f14",
+            ChordKey::F15 => "f15",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Chord {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub key: ChordKey,
+}
+
+impl std::fmt::Display for Chord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (set, name) in [(self.ctrl, "ctrl"), (self.shift, "shift"), (self.alt, "alt")] {
+            if set {
+                write!(f, "{name}+")?;
+            }
+        }
+        f.write_str(self.key.name())
+    }
+}
+
+/// Parse `ctrl+shift+alt+pgup` (case-insensitive, any modifier order).
+/// Requires exactly one key and at least one modifier.
+///
+/// Named keys only, so a chord can never be a bare printable key that would
+/// swallow typing.
+pub fn parse_chord(s: &str) -> Option<Chord> {
+    let mut chord = Chord { ctrl: false, shift: false, alt: false, key: ChordKey::F14 };
+    let mut key = None;
+    for part in s.trim().to_ascii_lowercase().split('+').map(str::trim) {
+        match part {
+            "ctrl" | "control" => chord.ctrl = true,
+            "shift" => chord.shift = true,
+            "alt" => chord.alt = true,
+            "pgup" | "pageup" => key = Some(ChordKey::PageUp),
+            "pgdn" | "pagedown" => key = Some(ChordKey::PageDown),
+            "home" => key = Some(ChordKey::Home),
+            "f14" => key = Some(ChordKey::F14),
+            "f15" => key = Some(ChordKey::F15),
+            _ => return None,
+        }
+    }
+    chord.key = key?;
+    if !(chord.ctrl || chord.shift || chord.alt) {
+        return None;
+    }
+    Some(chord)
+}
+
+/// Default profile chords, matching apollo's AHK today.
+pub fn default_hotkeys() -> Vec<(String, Chord)> {
+    let c = |key| Chord { ctrl: true, shift: true, alt: true, key };
+    vec![
+        ("gaming".to_string(), c(ChordKey::PageUp)),
+        ("office".to_string(), c(ChordKey::PageDown)),
+        ("primary".to_string(), c(ChordKey::Home)),
+    ]
+}
+
+/// Per-binding registration result: Err carries the reason to surface.
+pub type HotkeyResults = Vec<(String, Result<(), String>)>;
+
+/// Spawn the hotkey listener thread. Returns registration results
+/// immediately (registration happens on the new thread, so this blocks
+/// until it has answered). `on_hotkey` runs on the listener thread.
+pub fn spawn_hotkey_listener(
+    bindings: Vec<(String, Chord)>,
+    on_hotkey: Arc<dyn Fn(&str) + Send + Sync + 'static>,
+) -> HotkeyResults {
+    #[cfg(windows)]
+    {
+        windows::spawn_hotkeys(bindings, on_hotkey)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = on_hotkey;
+        bindings
+            .into_iter()
+            .map(|(name, _)| (name, Err("hotkeys are not supported on this platform yet".to_string())))
+            .collect()
     }
 }
 
@@ -153,6 +370,10 @@ impl DisplayBackend for FixtureBackend {
     }
 
     fn set_hdr(&self, _monitor_id: &str, _enable: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn make_primary(&self, _monitor_id: &str) -> Result<(), String> {
         Ok(())
     }
 }
@@ -246,6 +467,11 @@ pub fn fixture_apply_mode(monitor_id: &str, mode: Mode) -> Result<(), String> {
 /// Toggle HDR on the real backend.
 pub fn set_hdr(monitor_id: &str, enable: bool) -> Result<(), String> {
     backend().set_hdr(monitor_id, enable)
+}
+
+/// Make one monitor primary on the real backend.
+pub fn make_primary(monitor_id: &str) -> Result<(), String> {
+    backend().make_primary(monitor_id)
 }
 
 /// Toggle HDR against the fixture backend (always Ok; no hardware).
@@ -392,5 +618,86 @@ mod tests {
     fn mode_display_format() {
         let m = Mode { width: 3840, height: 2160, refresh_hz: 240 };
         assert_eq!(m.to_string(), "3840x2160@240");
+    }
+
+    #[test]
+    fn profile_roundtrip_applies_only_differences() {
+        let fixture = apollo_fixture();
+        let ms = fixture.monitors();
+        let saved = capture_profile(&ms, "gaming");
+        assert_eq!(saved.monitors.len(), ms.len());
+        // Saved from the live state: applying it changes nothing.
+        assert!(apply_profile(&fixture, &ms, &saved).is_empty());
+
+        // A differing mode is the only action, and it succeeds on the fixture.
+        let mut changed = saved.clone();
+        changed.monitors[0].mode = Some(Mode { width: 1920, height: 1080, refresh_hz: 60 });
+        let out = apply_profile(&fixture, &ms, &changed);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].1, Ok(()));
+
+        // Mode goes before HDR for the same monitor.
+        let mut both = saved.clone();
+        both.monitors[0].mode = Some(Mode { width: 1920, height: 1080, refresh_hz: 60 });
+        both.monitors[0].hdr = Some(false); // fixture primary is HDR on
+        let out = apply_profile(&fixture, &ms, &both);
+        assert_eq!(out.len(), 2);
+        assert!(out[0].0.contains("mode"), "{} ", out[0].0);
+        assert!(out[1].0.contains("HDR"));
+
+        // A saved monitor that is no longer attached is an explicit error.
+        let mut gone = saved.clone();
+        gone.monitors.push(MonitorSetting {
+            stable_id: "detached".into(),
+            mode: Some(Mode { width: 800, height: 600, refresh_hz: 60 }),
+            hdr: None,
+        });
+        let out = apply_profile(&fixture, &ms, &gone);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].1, Err("monitor not attached".into()));
+    }
+
+    #[test]
+    fn chord_parsing_and_defaults() {
+        let c = parse_chord("Ctrl+Shift+Alt+PgUp").expect("valid chord");
+        assert_eq!(c, Chord { ctrl: true, shift: true, alt: true, key: ChordKey::PageUp });
+        assert_eq!(c.to_string(), "ctrl+shift+alt+pgup");
+        // Bare keys would swallow typing; named keys only.
+        assert!(parse_chord("pgup").is_none());
+        assert!(parse_chord("ctrl+n").is_none());
+        assert!(parse_chord("").is_none());
+        // Defaults mirror apollo's AHK (^+!PgUp gaming, ^+!PgDn office, ^+!Home primary).
+        let d = default_hotkeys();
+        assert_eq!((d[0].0.as_str(), d[0].1.key), ("gaming", ChordKey::PageUp));
+        assert_eq!((d[1].0.as_str(), d[1].1.key), ("office", ChordKey::PageDown));
+        assert_eq!((d[2].0.as_str(), d[2].1.key), ("primary", ChordKey::Home));
+    }
+
+    #[test]
+    fn stub_refuses_primary_switch() {
+        let err = StubBackend.make_primary(r"\\.\DISPLAY1").unwrap_err();
+        assert!(err.contains("not supported"));
+    }
+
+    #[test]
+    fn next_primary_walks_enumeration_and_wraps() {
+        let two = |p: bool| vec![
+            mon(r"\\.\DISPLAY1", p, None),
+            mon(r"\\.\DISPLAY2", !p, None),
+        ];
+        assert_eq!(next_primary(&two(true)).as_deref(), Some(r"\\.\DISPLAY2"));
+        assert_eq!(next_primary(&two(false)).as_deref(), Some(r"\\.\DISPLAY1"));
+        // Nothing to switch with a single monitor (or none).
+        assert_eq!(next_primary(&[mon(r"\\.\DISPLAY1", true, None)]), None);
+        assert_eq!(next_primary(&[]), None);
+    }
+
+    #[test]
+    fn mode_from_str_matches_display() {
+        let m: Mode = "2560x1440@120".parse().expect("valid");
+        assert_eq!(m, Mode { width: 2560, height: 1440, refresh_hz: 120 });
+        assert_eq!(m.to_string(), "2560x1440@120");
+        assert!("2560x1440".parse::<Mode>().is_err());
+        assert!("axb@c".parse::<Mode>().is_err());
     }
 }

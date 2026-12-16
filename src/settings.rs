@@ -5,6 +5,7 @@
 //! replacement can take over apollo without losing tuned settings.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -37,6 +38,9 @@ pub struct Inner {
     pub show_ui_on_monitor_change: Option<bool>,
     // Sudare-only: pin the window always-on-top instead of a dismissable popup.
     pub pinned_window: Option<bool>,
+    // Sudare-only: named display profiles and their chords (see ProfileEntry).
+    pub profiles: Option<BTreeMap<String, ProfileEntry>>,
+    pub hotkeys: Option<BTreeMap<String, String>>,
     pub theme: Option<String>,
 }
 
@@ -52,6 +56,58 @@ pub struct Settings {
     /// Pinned floating window (always-on-top, no focus-out dismiss) vs the
     /// default parked tray popup.
     pub pinned_window: bool,
+    /// Named display profiles, persisted as text so the JSON stays readable.
+    pub profiles: BTreeMap<String, ProfileEntry>,
+    /// Profile name (or "primary") -> chord text like `ctrl+shift+alt+pgup`.
+    pub hotkeys: BTreeMap<String, String>,
+}
+
+/// One monitor's part of a persisted profile: stable identity plus text mode
+/// (`WxH@Hz`); `mode`/`hdr` None means "leave it alone".
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MonitorEntry {
+    pub stable_id: String,
+    pub mode: Option<String>,
+    pub hdr: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProfileEntry {
+    pub monitors: Vec<MonitorEntry>,
+}
+
+/// display-core profile -> persisted shape.
+pub fn profile_to_entry(p: &display_core::Profile) -> ProfileEntry {
+    ProfileEntry {
+        monitors: p
+            .monitors
+            .iter()
+            .map(|m| MonitorEntry {
+                stable_id: m.stable_id.clone(),
+                mode: m.mode.map(|m| m.to_string()),
+                hdr: m.hdr,
+            })
+            .collect(),
+    }
+}
+
+/// Persisted shape -> display-core profile. Unparseable mode text is dropped
+/// rather than guessed.
+pub fn entry_to_profile(name: &str, e: &ProfileEntry) -> display_core::Profile {
+    display_core::Profile {
+        name: name.to_string(),
+        monitors: e
+            .monitors
+            .iter()
+            .map(|m| display_core::MonitorSetting {
+                stable_id: m.stable_id.clone(),
+                mode: m.mode.as_deref().and_then(|s| s.parse().ok()),
+                hdr: m.hdr,
+            })
+            .collect(),
+    }
 }
 
 fn appdata_base() -> Option<PathBuf> {
@@ -84,6 +140,8 @@ fn parse(text: &str) -> Option<Settings> {
             .keyboard_brightness_shortcut
             .unwrap_or_else(|| "system".to_string()),
         pinned_window: file.settings.pinned_window.unwrap_or(false),
+        profiles: file.settings.profiles.unwrap_or_default(),
+        hotkeys: file.settings.hotkeys.unwrap_or_default(),
     })
 }
 
@@ -121,6 +179,8 @@ fn save_to(path: &std::path::Path, settings: &Settings) -> std::io::Result<()> {
             keyboard_brightness_shortcut: Some(settings.keyboard_brightness_shortcut.clone()),
             show_ui_on_monitor_change: Some(settings.show_ui_on_monitor_change),
             pinned_window: Some(settings.pinned_window),
+            profiles: (!settings.profiles.is_empty()).then(|| settings.profiles.clone()),
+            hotkeys: (!settings.hotkeys.is_empty()).then(|| settings.hotkeys.clone()),
             ..Default::default()
         },
     };
@@ -181,6 +241,7 @@ mod tests {
                 show_ui_on_monitor_change: false,
                 keyboard_brightness_shortcut: "f14".to_string(),
                 pinned_window: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -189,6 +250,32 @@ mod tests {
         assert!(!s.show_ui_on_monitor_change);
         assert_eq!(s.keyboard_brightness_shortcut, "f14");
         assert!(s.pinned_window);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn profiles_and_hotkeys_roundtrip_through_json() {
+        let dir = std::env::temp_dir().join(format!("sudare-test-{}-prof", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let mut st = Settings::default();
+        let profile = display_core::Profile {
+            name: "gaming".into(),
+            monitors: vec![display_core::MonitorSetting {
+                stable_id: "uid-1".into(),
+                mode: Some(display_core::Mode { width: 2560, height: 1440, refresh_hz: 120 }),
+                hdr: Some(true),
+            }],
+        };
+        st.profiles.insert("gaming".into(), profile_to_entry(&profile));
+        st.hotkeys.insert("gaming".into(), "ctrl+shift+alt+pgup".into());
+        save_to(&path, &st).unwrap();
+
+        let (back, src) = load_from(Some(&path), None);
+        assert_eq!(src, Source::New);
+        assert_eq!(entry_to_profile("gaming", &back.profiles["gaming"]), profile);
+        assert_eq!(back.hotkeys["gaming"], "ctrl+shift+alt+pgup");
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -2,7 +2,7 @@
 //! `GetMonitorInfoW`, `EnumDisplaySettingsExW`) plus a message-only
 //! `WM_DISPLAYCHANGE` watcher window. Written from Win32 docs.
 
-use super::{ChangeCallback, DisplayBackend, Mode, MonitorInfo, dedupe_sort_modes};
+use super::{ChangeCallback, Chord, DisplayBackend, HotkeyResults, Mode, MonitorInfo, dedupe_sort_modes};
 use std::sync::Mutex;
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
@@ -131,6 +131,93 @@ impl DisplayBackend for WindowsBackend {
             Err(format!("DisplayConfigSetDeviceInfo(HDR) failed with code {rc}"))
         }
     }
+
+    /// Make one display the primary by moving the desktop origin to it
+    /// (MSDN: the primary is the source whose position is (0,0)). The old
+    /// primary takes the target's previous position, so no two sources
+    /// overlap. `SDC_SAVE_TO_DATABASE` persists it across reboots.
+    fn make_primary(&self, monitor_id: &str) -> Result<(), String> {
+        use windows::Win32::Devices::Display::{
+            SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
+        };
+        for _ in 0..5 {
+            let mut num_paths: u32 = 0;
+            let mut num_modes: u32 = 0;
+            // SAFETY: out-params are valid locals.
+            let rc = unsafe {
+                GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes)
+            };
+            if rc != ERROR_SUCCESS {
+                return Err(format!("GetDisplayConfigBufferSizes failed with code {}", rc.0));
+            }
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes as usize];
+            // SAFETY: buffers sized from the call above; counts are in/out.
+            let rc = unsafe {
+                QueryDisplayConfig(
+                    QDC_ONLY_ACTIVE_PATHS,
+                    &mut num_paths,
+                    paths.as_mut_ptr(),
+                    &mut num_modes,
+                    modes.as_mut_ptr(),
+                    None,
+                )
+            };
+            if rc == ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            if rc != ERROR_SUCCESS {
+                return Err(format!("QueryDisplayConfig failed with code {}", rc.0));
+            }
+            paths.truncate(num_paths as usize);
+            modes.truncate(num_modes as usize);
+
+            let mut target_mode: Option<u32> = None;
+            let mut origin_mode: Option<u32> = None;
+            for p in &paths {
+                let Some(name) = source_name(p) else { continue };
+                // The union access is unsafe; active paths always carry a valid source mode index.
+                let mi = unsafe { p.sourceInfo.Anonymous.modeInfoIdx };
+                if name == monitor_id {
+                    target_mode = Some(mi);
+                }
+                if let Some(m) = modes.get(mi as usize) {
+                    // infoType is source for a source mode index; read the position.
+                    let pos = unsafe { m.Anonymous.sourceMode.position };
+                    if pos.x == 0 && pos.y == 0 {
+                        origin_mode = Some(mi);
+                    }
+                }
+            }
+            let Some(t_mode) = target_mode else {
+                return Err(format!("{monitor_id} not found in DisplayConfig"));
+            };
+            let Some(o_mode) = origin_mode else {
+                return Err("no source at the desktop origin".to_string());
+            };
+            if t_mode == o_mode {
+                // Already primary (or mirrored: both paths share one source).
+                return Ok(());
+            }
+            // SAFETY: distinct source mode indices; swap the two desktop positions.
+            unsafe {
+                let t_pos = modes[t_mode as usize].Anonymous.sourceMode.position;
+                let o_pos = modes[o_mode as usize].Anonymous.sourceMode.position;
+                modes[t_mode as usize].Anonymous.sourceMode.position = o_pos;
+                modes[o_mode as usize].Anonymous.sourceMode.position = t_pos;
+            }
+            let flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE;
+            // SAFETY: the arrays are the full active configuration with one
+            // position pair swapped; SDC_APPLY validates before applying.
+            let rc = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), flags) };
+            return if rc == 0 {
+                Ok(())
+            } else {
+                Err(format!("SetDisplayConfig failed with code {rc}"))
+            };
+        }
+        Err("display configuration kept changing; try again".to_string())
+    }
 }
 
 unsafe extern "system" fn enum_proc(
@@ -149,6 +236,20 @@ fn wide_str(buf: &[u16]) -> String {
         .take_while(|&&c| c != 0)
         .map(|&c| char::from_u32(c as u32).unwrap_or('?'))
         .collect()
+}
+
+/// GDI device name (`\\.\DISPLAY1`) of a path's source.
+fn source_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
+    let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+    src.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+    src.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+    src.header.adapterId = path.sourceInfo.adapterId;
+    src.header.id = path.sourceInfo.id;
+    // SAFETY: valid request packet for this path's source.
+    if unsafe { DisplayConfigGetDeviceInfo(&mut src.header) } != 0 {
+        return None;
+    }
+    Some(wide_str(&src.viewGdiDeviceName))
 }
 
 // -- DisplayConfig identity + HDR --------------------------------------------
@@ -345,6 +446,76 @@ fn enumerate_modes(device: &str) -> Vec<Mode> {
     }
     dedupe_sort_modes(modes)
 }
+
+// -- RegisterHotKey listener --------------------------------------------------
+// Same message-loop pattern as the watcher, but the thread's queue receives
+// WM_HOTKEY (RegisterHotKey with a NULL window posts to the thread).
+
+pub fn spawn_hotkeys(
+    bindings: Vec<(String, Chord)>,
+    on_hotkey: std::sync::Arc<dyn Fn(&str) + Send + Sync + 'static>,
+) -> HotkeyResults {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+            UnregisterHotKey,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, GetMessageW, MSG, TranslateMessage, WM_HOTKEY,
+        };
+        let mut by_id: std::collections::HashMap<i32, String> = std::collections::HashMap::new();
+        let mut results: HotkeyResults = Vec::new();
+        for (i, (name, chord)) in bindings.iter().enumerate() {
+            // Ids start at 1: 0 is reserved by RegisterHotKey for "swap with hwnd".
+            let id = i as i32 + 1;
+            let mut mods: HOT_KEY_MODIFIERS = MOD_NOREPEAT;
+            if chord.ctrl {
+                mods |= MOD_CONTROL;
+            }
+            if chord.shift {
+                mods |= MOD_SHIFT;
+            }
+            if chord.alt {
+                mods |= MOD_ALT;
+            }
+            // SAFETY: None hwnd = post WM_HOTKEY to this thread's queue.
+            let res = unsafe { RegisterHotKey(None, id, mods, chord.key.vk()) };
+            match res {
+                Ok(()) => {
+                    by_id.insert(id, name.clone());
+                    results.push((name.clone(), Ok(())));
+                }
+                Err(e) => results.push((
+                    name.clone(),
+                    Err(format!("{chord} could not be registered ({e}) — another app may hold it")),
+                )),
+            }
+        }
+        // The caller blocks on this: registration is done, results are final.
+        let _ = tx.send(results);
+        let mut msg = MSG::default();
+        // SAFETY: message loop owns the registrations for this thread.
+        unsafe {
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                if msg.message == WM_HOTKEY {
+                    let id = msg.wParam.0 as i32;
+                    if let Some(name) = by_id.get(&id) {
+                        on_hotkey(name);
+                    }
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            for id in by_id.keys() {
+                let _ = UnregisterHotKey(None, *id);
+            }
+        }
+    });
+    rx.recv().unwrap_or_default()
+}
+// Message-only pattern: a dedicated thread with its own window + message
+// loop. The callback must marshal back to the app thread itself.
 
 // -- WM_DISPLAYCHANGE watcher -------------------------------------------------
 // Message-only pattern: a dedicated thread with its own window + message

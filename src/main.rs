@@ -8,6 +8,8 @@
 //! - legacy settings fallback read (`settings.rs`)
 //! - single-instance guard, login-item autostart toggle (off UI thread)
 //! - stdin commands for session-1 driving: status | displaychange | open | show | hide | focus | quit
+//! - named display profiles + RegisterHotkey chords (#879): `profile <name>`, `profile save <name>`,
+//!   `primary`; the AHK chords on apollo call the CLI instead of .bat files
 
 // Platform display calls go through display-core (crates/display-core); unsafe stays there.
 
@@ -57,6 +59,8 @@ struct State {
     selected: usize,
     mode_idx: usize,
     apply_msg: String,
+    /// RegisterHotKey results ("gaming=ok office=FAIL(...)"), empty when off.
+    hotkey_status: String,
 }
 
 /// Dev/test fixture mode: canned Apollo topology instead of hardware, so
@@ -126,13 +130,126 @@ fn selected_mode(s: &State) -> Option<display_core::Mode> {
 
 /// Parse `WxH@Hz` (stdin `apply` command; scripted hardware checks).
 fn parse_mode(s: &str) -> Option<display_core::Mode> {
-    let (res, hz) = s.split_once('@')?;
-    let (w, h) = res.split_once('x')?;
-    Some(display_core::Mode {
-        width: w.trim().parse().ok()?,
-        height: h.trim().parse().ok()?,
-        refresh_hz: hz.trim().parse().ok()?,
-    })
+    s.parse().ok()
+}
+
+/// Persist the settings the app currently owns. Load-modify-write so fields
+/// this UI does not edit (profiles, hotkeys) are never dropped.
+fn save_settings(s: &State) {
+    let mut cur = settings::load().0;
+    cur.show_ui_on_monitor_change = s.show_on_change;
+    cur.keyboard_brightness_shortcut = s.shortcut.clone();
+    cur.pinned_window = s.pinned;
+    if let Err(e) = settings::save(&cur) {
+        eprintln!("sudare: saving settings: {e}");
+    }
+}
+
+/// Effective chords: a saved chord text overrides the default per profile;
+/// junk falls back to the default instead of disabling the binding.
+fn hotkey_bindings(st: &settings::Settings) -> Vec<(String, display_core::Chord)> {
+    display_core::default_hotkeys()
+        .into_iter()
+        .map(|(name, def)| {
+            let chord = st
+                .hotkeys
+                .get(&name)
+                .and_then(|text| display_core::parse_chord(text))
+                .unwrap_or(def);
+            (name, chord)
+        })
+        .collect()
+}
+
+/// Apply a named profile (or the reserved `primary` toggle). Shared by the
+/// CLI, the stdin commands and the hotkey thread so all three behave alike.
+/// Reads settings fresh every time: another process may have saved one.
+fn apply_named_profile(name: &str) -> Result<Vec<(String, Result<(), String>)>, String> {
+    if name == "primary" {
+        let ms = monitors();
+        let Some(id) = display_core::next_primary(&ms) else {
+            return Err("primary switching needs at least two monitors".to_string());
+        };
+        return Ok(vec![(format!("primary -> {id}"), display_core::make_primary(&id))]);
+    }
+    let (st, _) = settings::load();
+    let Some(entry) = st.profiles.get(name) else {
+        return Err(format!(
+            "no profile named {name:?} (saved: {:?})",
+            st.profiles.keys().collect::<Vec<_>>()
+        ));
+    };
+    let profile = settings::entry_to_profile(name, entry);
+    Ok(display_core::apply_profile(&*display_core::backend(), &monitors(), &profile))
+}
+
+/// Capture the live state as a named profile.
+fn save_named_profile(name: &str) -> Result<(), String> {
+    if name == "primary" {
+        return Err("\"primary\" is reserved for the primary-toggle action".to_string());
+    }
+    let profile = display_core::capture_profile(&monitors(), name);
+    if profile.monitors.is_empty() {
+        return Err("no monitors to capture".to_string());
+    }
+    let mut st = settings::load().0;
+    st.profiles.insert(name.to_string(), settings::profile_to_entry(&profile));
+    settings::save(&st).map_err(|e| format!("saving settings: {e}"))
+}
+
+/// Print one profile application; returns false when anything failed.
+fn report_profile(res: Result<Vec<(String, Result<(), String>)>, String>, name: &str) -> bool {
+    match res {
+        Ok(results) if results.is_empty() => {
+            println!("sudare: profile {name} already matches");
+            true
+        }
+        Ok(results) => {
+            let mut ok = true;
+            for (what, r) in results {
+                match r {
+                    Ok(()) => println!("ok   {what}"),
+                    Err(e) => {
+                        ok = false;
+                        println!("FAIL {what}: {e}");
+                    }
+                }
+            }
+            ok
+        }
+        Err(e) => {
+            eprintln!("sudare: {e}");
+            false
+        }
+    }
+}
+
+/// `sudare profile <name> | profile save <name> | profile list`. Runs without
+/// a window, so the AHK chords can call it while the tray instance is up.
+fn run_profile_cli(args: &[String]) -> bool {
+    match args {
+        [one] if one == "list" => {
+            for k in settings::load().0.profiles.keys() {
+                println!("{k}");
+            }
+            true
+        }
+        [one] => report_profile(apply_named_profile(one), one),
+        [cmd, name] if cmd == "save" => match save_named_profile(name) {
+            Ok(()) => {
+                println!("sudare: saved profile {name}");
+                true
+            }
+            Err(e) => {
+                eprintln!("sudare: {e}");
+                false
+            }
+        },
+        _ => {
+            eprintln!("sudare: profile <name> | profile save <name> | profile list");
+            false
+        }
+    }
 }
 
 fn init() -> State {
@@ -160,6 +277,7 @@ fn init() -> State {
         selected: 0,
         mode_idx,
         apply_msg: String::new(),
+        hotkey_status: String::new(),
     }
 }
 
@@ -247,6 +365,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 s.source, s.show_on_change, s.shortcut, s.login_on, s.pinned
             ))
             .key("settings")
+            .font(type_::BODY)
+            .color(t.text_secondary),
+        )
+        .child(
+            // Hotkey registration results; only present when registration ran.
+            text(if s.hotkey_status.is_empty() {
+                "hotkeys: off (fixture/headless) or none registered".to_string()
+            } else {
+                format!("hotkeys: {}", s.hotkey_status)
+            })
+            .key("hotkeys")
             .font(type_::BODY)
             .color(t.text_secondary),
         )
@@ -370,11 +499,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(button("pin", "Pin on top", t, |s, _| {
                     s.pinned = !s.pinned;
                     set_pinned(s.pinned);
-                    let _ = settings::save(&settings::Settings {
-                        show_ui_on_monitor_change: s.show_on_change,
-                        keyboard_brightness_shortcut: s.shortcut.clone(),
-                        pinned_window: s.pinned,
-                    });
+                    save_settings(s);
                 }))
                 .child(button("quit", "Quit", t, |_, tx| tx.quit())),
         )
@@ -421,6 +546,17 @@ fn tray_menu(show_on_change: bool, login_on: bool, pinned: bool) -> Vec<TrayItem
 }
 
 fn main() {
+    // CLI paths never open a window: `profile` runs while the tray instance
+    // is up (the AHK chords call it), so it comes before the single-instance
+    // guard.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("profile") {
+        if !run_profile_cli(&args[1..]) {
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if !rune::single_instance(APP_ID) {
         eprintln!("sudare: another instance is already running");
         return;
@@ -496,11 +632,7 @@ fn main() {
                         s.show_on_change = !s.show_on_change;
                         next_in.store(s.show_on_change, std::sync::atomic::Ordering::Relaxed);
                         // Persist to the new settings location only (legacy is read-fallback).
-                        let _ = settings::save(&settings::Settings {
-                            show_ui_on_monitor_change: s.show_on_change,
-                            keyboard_brightness_shortcut: s.shortcut.clone(),
-                            pinned_window: s.pinned,
-                        });
+                        save_settings(s);
                     });
                     let next = next_flag.load(std::sync::atomic::Ordering::Relaxed);
                     if let Ok(guard) = slot.lock() {
@@ -517,11 +649,7 @@ fn main() {
                     tray_app.update(move |s, _| {
                         s.pinned = !s.pinned;
                         next_in.store(s.pinned, std::sync::atomic::Ordering::Relaxed);
-                        let _ = settings::save(&settings::Settings {
-                            show_ui_on_monitor_change: s.show_on_change,
-                            keyboard_brightness_shortcut: s.shortcut.clone(),
-                            pinned_window: s.pinned,
-                        });
+                        save_settings(s);
                     });
                     let next = next_flag.load(std::sync::atomic::Ordering::Relaxed);
                     set_pinned(next);
@@ -549,6 +677,36 @@ fn main() {
                 *tray_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(tray);
             }
             Err(err) => eprintln!("sudare: tray unavailable: {err}"),
+        }
+    }
+
+    // Global hotkeys (RegisterHotKey, Windows only). Conflicts with the AHK
+    // chords still running on apollo are surfaced, never silently dropped.
+    if cfg!(windows) && !headless && !fixture_enabled() {
+        let reveal = app.handle();
+        let on_hotkey: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |name: &str| {
+            report_profile(apply_named_profile(name), name);
+            // Reveal without activating: the same invariant as the watcher.
+            reveal.show();
+        });
+        let results =
+            display_core::spawn_hotkey_listener(hotkey_bindings(&settings::load().0), on_hotkey);
+        let status = results
+            .iter()
+            .map(|(name, r)| match r {
+                Ok(()) => format!("{name}=ok"),
+                Err(e) => format!("{name}=FAIL({e})"),
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        for (name, r) in &results {
+            if let Err(e) = r {
+                eprintln!("sudare: hotkey {name}: {e}");
+            }
+        }
+        if !status.is_empty() {
+            let h = app.handle();
+            h.update(move |s, _| s.hotkey_status = status.clone());
         }
     }
 
@@ -626,19 +784,36 @@ fn main() {
                     commands.update(move |s, _| {
                         s.pinned = want.unwrap_or(!s.pinned);
                         next_in.store(s.pinned, std::sync::atomic::Ordering::Relaxed);
-                        let _ = settings::save(&settings::Settings {
-                            show_ui_on_monitor_change: s.show_on_change,
-                            keyboard_brightness_shortcut: s.shortcut.clone(),
-                            pinned_window: s.pinned,
-                        });
+                        save_settings(s);
                     });
                     let p = next.load(std::sync::atomic::Ordering::Relaxed);
                     set_pinned(p);
                     eprintln!("sudare: pinned={p}");
                 }
                 "status" => eprintln!("sudare: visible={}", commands.is_visible()),
+                other if other == "profile list" => {
+                    let names: Vec<String> =
+                        settings::load().0.profiles.keys().cloned().collect();
+                    eprintln!("sudare: profiles {names:?}");
+                }
+                other if other.starts_with("profile save ") => {
+                    let name = other["profile save ".len()..].trim();
+                    match save_named_profile(name) {
+                        Ok(()) => eprintln!("sudare: saved profile {name}"),
+                        Err(e) => eprintln!("sudare: {e}"),
+                    }
+                }
+                other if other.starts_with("profile ") => {
+                    let name = other["profile ".len()..].trim();
+                    report_profile(apply_named_profile(name), name);
+                    commands.show();
+                }
+                "primary" => {
+                    report_profile(apply_named_profile("primary"), "primary");
+                    commands.show();
+                }
                 other => eprintln!(
-                    "sudare: unknown command {other:?} (status | monitors | apply WxH@Hz | displaychange | open | show | hide | focus | close | quit)"
+                    "sudare: unknown command {other:?} (status | monitors | apply WxH@Hz | hdr on|off | profile <name> | profile save <name> | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit)"
                 ),
             }
         }
@@ -650,7 +825,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_mode;
+    use super::{hotkey_bindings, parse_mode};
 
     #[test]
     fn parse_mode_accepts_wxh_hz_and_rejects_junk() {
@@ -659,5 +834,19 @@ mod tests {
         assert!(parse_mode("2560x1440").is_none());
         assert!(parse_mode("2560@60").is_none());
         assert!(parse_mode("axb@c").is_none());
+    }
+
+    #[test]
+    fn hotkey_overrides_apply_and_junk_falls_back() {
+        let mut st = crate::settings::Settings::default();
+        let d = hotkey_bindings(&st);
+        assert_eq!((d[0].0.as_str(), d[0].1.key), ("gaming", display_core::ChordKey::PageUp));
+
+        st.hotkeys.insert("gaming".into(), "ctrl+shift+alt+f14".into());
+        st.hotkeys.insert("office".into(), "not a chord".into());
+        let b = hotkey_bindings(&st);
+        assert_eq!(b[0].1.key, display_core::ChordKey::F14);
+        // Junk in the file must not disable a working default binding.
+        assert_eq!(b[1].1.key, display_core::ChordKey::PageDown);
     }
 }
