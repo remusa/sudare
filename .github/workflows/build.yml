@@ -23,4 +23,4 @@ jobs:
         run: cargo test
       - name: Headless snap (debug binary)
         shell: bash
-        run: ./target/debug/wd-spike --snap /tmp/wd-spike.png && ls -l /tmp/wd-spike.png
+        run: ./target/debug/sudare --snap /tmp/sudare.png && ls -l /tmp/sudare.png

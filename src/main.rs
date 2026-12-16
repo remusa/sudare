@@ -1,4 +1,4 @@
-//! WinDisplay rewrite — Rune framework spike.
+//! Sudare — Rune tray app (Phase 1).
 //!
 //! Checklist implementation (see README scorecard):
 //! - windowless tray app (`keep_running`), tray click opens/focuses via activation token
@@ -9,9 +9,8 @@
 //! - single-instance guard, login-item autostart toggle (off UI thread)
 //! - stdin commands for session-1 driving: status | displaychange | open | show | hide | focus | quit
 
-// unsafe is confined to platform.rs's Windows message-window watcher.
+// Platform display calls go through display-core (crates/display-core); unsafe stays there.
 
-mod platform;
 mod settings;
 
 use std::io::BufRead;
@@ -22,7 +21,7 @@ use rune::{
     App, Cx, El, Key, KeyEvent, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, col, row, text,
 };
 
-const APP_ID: &str = "dev.remusa.windisplay-rewrite";
+const APP_ID: &str = "dev.remusa.sudare";
 
 struct State {
     mode: String,
@@ -37,7 +36,7 @@ struct State {
 fn init() -> State {
     let (settings, source) = settings::load();
     State {
-        mode: platform::current_mode(),
+        mode: display_core::current_mode_summary(),
         changes: 0,
         revealed: 0,
         show_on_change: settings.show_ui_on_monitor_change,
@@ -52,7 +51,7 @@ fn init() -> State {
 /// spike's core invariant under test.
 fn note_display_change(s: &mut State) -> bool {
     s.changes += 1;
-    s.mode = platform::current_mode();
+    s.mode = display_core::current_mode_summary();
     if s.show_on_change {
         s.revealed += 1;
         true
@@ -90,7 +89,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .py(space::S6)
         .gap(space::S3)
         .child(
-            text("WinDisplay Rewrite — Rune spike")
+            text("Sudare")
                 .key("title")
                 .font(type_::TITLE)
                 .color(t.text),
@@ -133,8 +132,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     s.login_on = next;
                     std::thread::spawn(move || {
                         match rune::set_login_item(next) {
-                            Ok(status) => eprintln!("wd-spike: login item -> {:?}", status),
-                            Err(e) => eprintln!("wd-spike: login item failed: {e}"),
+                            Ok(status) => eprintln!("sudare: login item -> {:?}", status),
+                            Err(e) => eprintln!("sudare: login item failed: {e}"),
                         }
                     });
                 }))
@@ -183,15 +182,15 @@ fn tray_menu(show_on_change: bool, login_on: bool) -> Vec<TrayItem> {
 
 fn main() {
     if !rune::single_instance(APP_ID) {
-        eprintln!("wd-spike: another instance is already running");
+        eprintln!("sudare: another instance is already running");
         return;
     }
 
     let open_at_start = std::env::args().any(|a| a == "--open");
     let mut app = App::new(rune::AppSpec::<State> {
-        scenes: &[("main", |s| s.mode = platform::current_mode())],
+        scenes: &[("main", |s| s.mode = display_core::current_mode_summary())],
         on_key: Some(on_key),
-        ..rune::AppSpec::new("WinDisplay Rewrite", (480.0, 360.0), init, view)
+        ..rune::AppSpec::new("Sudare", (480.0, 360.0), init, view)
     })
     .keep_running();
     if !open_at_start {
@@ -200,7 +199,7 @@ fn main() {
 
     // Display-change watcher → shared handler. Reveal = show() only.
     let watcher_handle = app.handle();
-    platform::spawn_display_watcher(Arc::new(move || {
+    display_core::spawn_display_watcher(Arc::new(move || {
         let reveal = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reveal_in = reveal.clone();
         watcher_handle.update(move |s, _| {
@@ -225,8 +224,8 @@ fn main() {
             let (st, _) = settings::load();
             (st.show_ui_on_monitor_change, rune::login_item_status().is_enabled())
         };
-        let spec = TraySpec::new(APP_ID, "WinDisplay Rewrite", tray_icon())
-            .tooltip("WinDisplay Rewrite — click to open")
+        let spec = TraySpec::new(APP_ID, "Sudare", tray_icon())
+            .tooltip("Sudare — click to open")
             .menu(tray_menu(init_show, init_login));
         match Tray::new(spec, move |event| match event {
             TrayEvent::Activate { token } => {
@@ -244,6 +243,11 @@ fn main() {
                     tray_app.update(move |s, _| {
                         s.show_on_change = !s.show_on_change;
                         next_in.store(s.show_on_change, std::sync::atomic::Ordering::Relaxed);
+                        // Persist to the new settings location only (legacy is read-fallback).
+                        let _ = settings::save(&settings::Settings {
+                            show_ui_on_monitor_change: s.show_on_change,
+                            keyboard_brightness_shortcut: s.shortcut.clone(),
+                        });
                     });
                     let next = next_flag.load(std::sync::atomic::Ordering::Relaxed);
                     if let Ok(guard) = slot.lock() {
@@ -268,7 +272,7 @@ fn main() {
             Ok(tray) => {
                 *tray_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(tray);
             }
-            Err(err) => eprintln!("wd-spike: tray unavailable: {err}"),
+            Err(err) => eprintln!("sudare: tray unavailable: {err}"),
         }
     }
 
@@ -296,9 +300,9 @@ fn main() {
                         commands.show();
                     }
                 }
-                "status" => eprintln!("wd-spike: visible={}", commands.is_visible()),
+                "status" => eprintln!("sudare: visible={}", commands.is_visible()),
                 other => eprintln!(
-                    "wd-spike: unknown command {other:?} (status | displaychange | open | show | hide | focus | close | quit)"
+                    "sudare: unknown command {other:?} (status | displaychange | open | show | hide | focus | close | quit)"
                 ),
             }
         }

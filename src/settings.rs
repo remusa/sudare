@@ -4,7 +4,7 @@
 //! Spike rule (plan decision 3): read order new → legacy, write new only, so the
 //! replacement can take over apollo without losing tuned settings.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -25,7 +25,7 @@ impl Source {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Inner {
     pub keyboard_brightness_shortcut: Option<String>,
@@ -38,7 +38,7 @@ pub struct Inner {
     pub theme: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct SettingsFile {
     pub settings: Inner,
 }
@@ -63,7 +63,7 @@ fn appdata_base() -> Option<PathBuf> {
 }
 
 pub fn new_settings_path() -> Option<PathBuf> {
-    appdata_base().map(|b| b.join("com.remusa.windisplay-rewrite").join("settings.json"))
+    appdata_base().map(|b| b.join("dev.remusa.sudare").join("settings.json"))
 }
 
 pub fn legacy_settings_path() -> Option<PathBuf> {
@@ -96,6 +96,26 @@ pub fn load() -> (Settings, Source) {
     load_from(new_settings_path().as_deref(), legacy_settings_path().as_deref())
 }
 
+/// Write settings to the new location only (legacy file is never touched).
+/// Field names reuse the legacy camelCase shape via serde renames, so the
+/// file stays readable by the legacy-fallback parse above.
+pub fn save(settings: &Settings) -> std::io::Result<()> {
+    let Some(path) = new_settings_path() else {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no config base dir"));
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = SettingsFile {
+        settings: Inner {
+            keyboard_brightness_shortcut: Some(settings.keyboard_brightness_shortcut.clone()),
+            show_ui_on_monitor_change: Some(settings.show_ui_on_monitor_change),
+            ..Default::default()
+        },
+    };
+    std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,7 +139,7 @@ mod tests {
 
     #[test]
     fn falls_back_to_legacy_then_defaults() {
-        let dir = std::env::temp_dir().join(format!("wd-spike-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("sudare-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let legacy = dir.join("settings.json");
         std::fs::write(&legacy, LEGACY_JSON).unwrap();

@@ -1,0 +1,207 @@
+//! Windows backend: GDI enumeration (`EnumDisplayMonitors`,
+//! `GetMonitorInfoW`, `EnumDisplaySettingsExW`) plus a message-only
+//! `WM_DISPLAYCHANGE` watcher window. Written from Win32 docs.
+
+use super::{ChangeCallback, DisplayBackend, Mode, MonitorInfo};
+use std::sync::Mutex;
+use windows::Win32::Graphics::Gdi::{
+    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsExW, GetMonitorInfoW,
+    HDC, HMONITOR, MONITORINFOEXW,
+};
+
+pub struct WindowsBackend;
+
+fn devmode_to_mode(dm: &DEVMODEW) -> Mode {
+    Mode {
+        width: dm.dmPelsWidth,
+        height: dm.dmPelsHeight,
+        refresh_hz: dm.dmDisplayFrequency,
+    }
+}
+
+impl DisplayBackend for WindowsBackend {
+    fn monitors(&self) -> Vec<MonitorInfo> {
+        let mut handles: Vec<HMONITOR> = Vec::new();
+        // SAFETY: callback appends each HMONITOR the system enumerates; the
+        // Vec outlives the call. Standard EnumDisplayMonitors pattern.
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                HDC::default(),
+                None,
+                Some(enum_proc),
+                windows::Win32::Foundation::LPARAM(&mut handles as *mut _ as isize),
+            );
+        }
+        handles
+            .iter()
+            .filter_map(|&h| monitor_info(h))
+            .collect()
+    }
+}
+
+unsafe extern "system" fn enum_proc(
+    hmonitor: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut windows::Win32::Foundation::RECT,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::core::BOOL {
+    let handles = unsafe { &mut *(lparam.0 as *mut Vec<HMONITOR>) };
+    handles.push(hmonitor);
+    true.into()
+}
+
+fn monitor_info(h: HMONITOR) -> Option<MonitorInfo> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitor.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: info is a valid zeroed struct with cbSize set; GetMonitorInfoW fills it.
+    unsafe { GetMonitorInfoW(h, &mut info.monitor).ok()? };
+    let device_name = info
+        .szDevice
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| char::from_u32(c as u32).unwrap_or('?'))
+        .collect::<String>();
+    // MONITORINFOF_PRIMARY (dwFlags bit 0)
+    let primary = info.monitor.dwFlags & 0x1 != 0;
+    let modes = enumerate_modes(&device_name);
+    let current = current_mode(&device_name);
+    Some(MonitorInfo { id: device_name, primary, current, modes })
+}
+
+fn device_arg(name: &str) -> Vec<u16> {
+    name.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn current_mode(device: &str) -> Option<Mode> {
+    let dev = device_arg(device);
+    let mut dm = DEVMODEW::default();
+    // SAFETY: dm is a valid zeroed struct; EnumDisplaySettingsExW fills it.
+    unsafe {
+        EnumDisplaySettingsExW(
+            windows::core::PCWSTR(dev.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut dm as *mut _,
+            Default::default(),
+        )
+        .ok()?;
+    }
+    Some(devmode_to_mode(&dm))
+}
+
+fn enumerate_modes(device: &str) -> Vec<Mode> {
+    let dev = device_arg(device);
+    let mut modes: Vec<Mode> = Vec::new();
+    let mut i: u32 = 0;
+    loop {
+        let mut dm = DEVMODEW::default();
+        // SAFETY: dm is a valid zeroed struct; EnumDisplaySettingsExW fills it
+        // or returns Err when the mode index is out of range.
+        let ok = unsafe {
+            EnumDisplaySettingsExW(
+                windows::core::PCWSTR(dev.as_ptr()),
+                i,
+                &mut dm as *mut _,
+                Default::default(),
+            )
+            .is_ok()
+        };
+        if !ok {
+            break;
+        }
+        let mode = devmode_to_mode(&dm);
+        if mode.width > 0 && mode.height > 0 && !modes.contains(&mode) {
+            modes.push(mode);
+        }
+        i += 1;
+        if i > 1024 {
+            break; // sane cap; real drivers report far fewer
+        }
+    }
+    modes.sort_by(|a, b| {
+        (b.width * b.height, b.refresh_hz).cmp(&(a.width * a.height, a.refresh_hz))
+    });
+    modes
+}
+
+// -- WM_DISPLAYCHANGE watcher -------------------------------------------------
+// Message-only pattern: a dedicated thread with its own window + message
+// loop. The callback must marshal back to the app thread itself.
+
+static CALLBACK: Mutex<Option<ChangeCallback>> = Mutex::new(None);
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_DISPLAYCHANGE};
+    if msg == WM_DISPLAYCHANGE {
+        if let Ok(guard) = CALLBACK.lock() {
+            if let Some(cb) = guard.as_ref() {
+                cb();
+            }
+        }
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    // SAFETY: standard DefWindowProcW passthrough.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+pub fn spawn_watcher(on_change: ChangeCallback) {
+    if let Ok(mut guard) = CALLBACK.lock() {
+        *guard = Some(on_change);
+    }
+    std::thread::spawn(move || {
+        use windows::Win32::{
+            System::LibraryLoader::GetModuleHandleW,
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DispatchMessageW, GetMessageW, RegisterClassW, TranslateMessage,
+                WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+            },
+        };
+        // SAFETY: window creation/message loop on this dedicated thread.
+        unsafe {
+            let class_name = windows::core::w!("SudareMonitorClass");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wnd_proc),
+                lpszClassName: class_name,
+                hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+                ..Default::default()
+            };
+            if RegisterClassW(&wc) == 0 {
+                eprintln!("sudare: RegisterClassW failed");
+                return;
+            }
+            let hwnd = match CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class_name,
+                windows::core::w!("Sudare Monitor"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(GetModuleHandleW(None).unwrap_or_default().into()),
+                None,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("sudare: CreateWindowExW failed: {e}");
+                    return;
+                }
+            };
+            if hwnd.0.is_null() {
+                eprintln!("sudare: CreateWindowExW returned null");
+                return;
+            }
+            let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    });
+}
