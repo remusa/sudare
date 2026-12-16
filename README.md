@@ -32,9 +32,10 @@ macos on every push (`.github/workflows/build.yml`).
 | Single-instance | implemented | `rune::single_instance` |
 | Autostart | implemented | `rune::login_item` (off UI thread) |
 | Legacy settings fallback read | implemented + unit tests | `com.zpix1.windisplay/settings.json` |
-| Headless render/test | implemented | `--snap` PNG; `cargo test` for logic |
-| Startup time / binary size | TBD | measure on apollo + CI artifacts |
-| Foreground invariant vs Vanquish | **pending apollo probe** | session-1: launch game, fire displaychange, fg must stay `VANQUISH` |
+| Headless render/test | verified macOS | `--snap` PNG renders window; frame cpu ~99ms first frame, gpu init ~300ms (debug, headless) |
+| CI build windows+macos | green | GH Actions: build + test + headless snap on both runners |
+| Binary size | 217MB macOS debug | unoptimized wgpu stack; release TBD |
+| Foreground invariant vs Vanquish | **pending apollo probe** | session-1: spike tray alive, launch game (real mode switch), fg must stay `VANQUISH` |
 
 ## What this spike is not
 
