@@ -72,6 +72,17 @@ fn selected_mode(s: &State) -> Option<display_core::Mode> {
     s.monitors.get(s.selected)?.modes.get(s.mode_idx).copied()
 }
 
+/// Parse `WxH@Hz` (stdin `apply` command; scripted hardware checks).
+fn parse_mode(s: &str) -> Option<display_core::Mode> {
+    let (res, hz) = s.split_once('@')?;
+    let (w, h) = res.split_once('x')?;
+    Some(display_core::Mode {
+        width: w.trim().parse().ok()?,
+        height: h.trim().parse().ok()?,
+        refresh_hz: hz.trim().parse().ok()?,
+    })
+}
+
 fn init() -> State {
     let (settings, source) = settings::load();
     let monitors = monitors();
@@ -442,9 +453,33 @@ fn main() {
                         commands.show();
                     }
                 }
+                "monitors" => {
+                    for m in monitors() {
+                        eprintln!(
+                            "sudare: {} primary={} current={:?} modes={}",
+                            m.id,
+                            m.primary,
+                            m.current,
+                            m.modes.len()
+                        );
+                    }
+                }
+                other if other.starts_with("apply ") => match parse_mode(&other[6..]) {
+                    Some(mode) => {
+                        let target = monitors().into_iter().find(|m| m.primary).map(|m| m.id);
+                        match target {
+                            Some(id) => match apply_mode(&id, mode) {
+                                Ok(()) => eprintln!("sudare: applied {mode} on {id}"),
+                                Err(e) => eprintln!("sudare: apply failed: {e}"),
+                            },
+                            None => eprintln!("sudare: no monitor to apply to"),
+                        }
+                    }
+                    None => eprintln!("sudare: bad mode {:?} (want WxH@Hz)", &other[6..]),
+                },
                 "status" => eprintln!("sudare: visible={}", commands.is_visible()),
                 other => eprintln!(
-                    "sudare: unknown command {other:?} (status | displaychange | open | show | hide | focus | close | quit)"
+                    "sudare: unknown command {other:?} (status | monitors | apply WxH@Hz | displaychange | open | show | hide | focus | close | quit)"
                 ),
             }
         }
@@ -452,4 +487,18 @@ fn main() {
 
     app.run();
     drop(tray_slot.lock().unwrap_or_else(|e| e.into_inner()).take());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_mode;
+
+    #[test]
+    fn parse_mode_accepts_wxh_hz_and_rejects_junk() {
+        let m = parse_mode("2560x1440@60").expect("valid mode");
+        assert_eq!((m.width, m.height, m.refresh_hz), (2560, 1440, 60));
+        assert!(parse_mode("2560x1440").is_none());
+        assert!(parse_mode("2560@60").is_none());
+        assert!(parse_mode("axb@c").is_none());
+    }
 }
