@@ -1,5 +1,7 @@
-# windisplay-rewrite — Rune spike
+# sudare — Rune spike
 
+**Sudare** (named 2026-12-15: a bamboo blind that diffuses harsh light
+into soft light — tame a bright panel into something comfortable).
 Ground-up WinDisplay replacement spike, framework candidate #1: **Rune**
 (anomalyco/rune, GPU-rendered Rust UI). Plan: homelab
 `docs/plans/windisplay-rewrite-plan.md`. Decision log and kill criteria live
