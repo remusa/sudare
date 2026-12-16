@@ -101,6 +101,14 @@ fn set_hdr(id: &str, enable: bool) -> Result<(), String> {
     }
 }
 
+fn make_primary(id: &str) -> Result<(), String> {
+    if fixture_enabled() {
+        display_core::fixture_make_primary(id)
+    } else {
+        display_core::make_primary(id)
+    }
+}
+
 /// Human label for one monitor row: identity, mode, HDR state.
 fn monitor_label(m: &display_core::MonitorInfo) -> String {
     let name = if m.name.is_empty() { &m.id } else { &m.name };
@@ -170,7 +178,7 @@ fn apply_named_profile(name: &str) -> Result<Vec<(String, Result<(), String>)>, 
         let Some(id) = display_core::next_primary(&ms) else {
             return Err("primary switching needs at least two monitors".to_string());
         };
-        return Ok(vec![(format!("primary -> {id}"), display_core::make_primary(&id))]);
+        return Ok(vec![(format!("primary -> {id}"), make_primary(&id))]);
     }
     let (st, _) = settings::load();
     let Some(entry) = st.profiles.get(name) else {

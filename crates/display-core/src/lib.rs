@@ -464,6 +464,11 @@ pub fn fixture_apply_mode(monitor_id: &str, mode: Mode) -> Result<(), String> {
     apollo_fixture().apply_mode(monitor_id, mode)
 }
 
+/// Make one monitor primary against the fixture backend (always Ok).
+pub fn fixture_make_primary(monitor_id: &str) -> Result<(), String> {
+    apollo_fixture().make_primary(monitor_id)
+}
+
 /// Toggle HDR on the real backend.
 pub fn set_hdr(monitor_id: &str, enable: bool) -> Result<(), String> {
     backend().set_hdr(monitor_id, enable)
