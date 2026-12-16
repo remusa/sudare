@@ -118,8 +118,9 @@ impl DisplayBackend for WindowsBackend {
         set.header.size = std::mem::size_of::<DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE>() as u32;
         set.header.adapterId = t.adapter_id;
         set.header.id = t.target_id;
-        // Bit 0 = enableAdvancedColor (MSDN).
-        set.Anonymous.Anonymous._bitfield = u32::from(enable);
+        // Bit 0 = enableAdvancedColor (MSDN). The wrapper is a union, so the
+        // field write is unsafe; the value is fully initialised just below.
+        unsafe { set.Anonymous.Anonymous._bitfield = u32::from(enable) };
         // SAFETY: fully initialised request packet for a known active target.
         let rc = unsafe { DisplayConfigSetDeviceInfo(&set.header) };
         if rc == 0 {
@@ -229,7 +230,9 @@ fn target_entry(path: &DISPLAYCONFIG_PATH_INFO) -> Option<TargetEntry> {
     // SAFETY: valid request packet for this target.
     let (mut hdr_supported, mut hdr_enabled) = (false, false);
     if unsafe { DisplayConfigGetDeviceInfo(&mut aci.header) } == 0 {
-        let bits = aci.Anonymous.Anonymous._bitfield;
+        // SAFETY: the call above succeeded, so the union field was filled by
+        // DisplayConfigGetDeviceInfo. Bits (MSDN): 0 supported, 1 enabled.
+        let bits = unsafe { aci.Anonymous.Anonymous._bitfield };
         hdr_supported = bits & 0x1 != 0; // advancedColorSupported
         hdr_enabled = bits & 0x2 != 0; // advancedColorEnabled
     }
