@@ -36,10 +36,26 @@ pub struct MonitorInfo {
     /// for now — findings-doc recipe upgrades this to DisplayConfig identity
     /// + EDID product/UID so re-detect cycles cannot mis-match.
     pub id: String,
+    /// Identity that survives re-detect cycles: Windows uses the
+    /// DisplayConfig monitor device path (EDID-derived), resolved live on
+    /// every enumeration. Settings persist THIS, never the GDI name — the
+    /// findings recipe (`display-dpi-350.md`). Falls back to `id`.
+    pub stable_id: String,
+    /// Friendly name from the monitor's EDID, e.g. "Odyssey G81SF".
+    pub name: String,
     pub primary: bool,
     pub current: Option<Mode>,
+    /// HDR: `None` = not supported/unknown, `Some(enabled)` = supported.
+    pub hdr: Option<bool>,
     /// All unique modes the driver reports for this display.
     pub modes: Vec<Mode>,
+}
+
+/// Resolve a persisted identity back to the currently attached monitor.
+/// Re-detect cycles reorder GDI names (ghost/virtual displays come and go),
+/// so `stable_id` is the only safe join key.
+pub fn resolve_monitor<'a>(monitors: &'a [MonitorInfo], stable_id: &str) -> Option<&'a MonitorInfo> {
+    monitors.iter().find(|m| m.stable_id == stable_id)
 }
 
 /// The platform display backend. Object-safe. Phase 1: query + apply the
@@ -51,6 +67,13 @@ pub trait DisplayBackend: Send + Sync {
     fn apply_mode(&self, monitor_id: &str, mode: Mode) -> Result<(), String> {
         let _ = (monitor_id, mode);
         Err("applying modes is not supported on this platform yet".to_string())
+    }
+
+    /// Turn HDR on/off for one monitor (`id` is the live GDI name; the
+    /// backend resolves the DisplayConfig target itself). Default: unsupported.
+    fn set_hdr(&self, monitor_id: &str, enable: bool) -> Result<(), String> {
+        let _ = (monitor_id, enable);
+        Err("HDR switching is not supported on this platform yet".to_string())
     }
 }
 
@@ -98,14 +121,21 @@ impl DisplayBackend for FixtureBackend {
     fn apply_mode(&self, _monitor_id: &str, _mode: Mode) -> Result<(), String> {
         Ok(())
     }
+
+    fn set_hdr(&self, _monitor_id: &str, _enable: bool) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Apollo-shaped fixture: primary 4K240 + secondary 1080p60 (iGPU).
 pub fn apollo_fixture() -> FixtureBackend {
     let m = |id: &str, primary: bool, cur: Mode, modes: Vec<Mode>| MonitorInfo {
         id: id.to_string(),
+        stable_id: format!("{id}#stable"),
+        name: if primary { "Odyssey G81SF" } else { "Second screen" }.to_string(),
         primary,
         current: Some(cur),
+        hdr: if primary { Some(true) } else { None },
         modes: dedupe_sort_modes(modes),
     };
     FixtureBackend(vec![
@@ -182,6 +212,16 @@ pub fn fixture_apply_mode(monitor_id: &str, mode: Mode) -> Result<(), String> {
     apollo_fixture().apply_mode(monitor_id, mode)
 }
 
+/// Toggle HDR on the real backend.
+pub fn set_hdr(monitor_id: &str, enable: bool) -> Result<(), String> {
+    backend().set_hdr(monitor_id, enable)
+}
+
+/// Toggle HDR against the fixture backend (always Ok; no hardware).
+pub fn fixture_set_hdr(monitor_id: &str, enable: bool) -> Result<(), String> {
+    apollo_fixture().set_hdr(monitor_id, enable)
+}
+
 /// One-line summary of the primary display's current mode, for status text.
 pub fn current_mode_summary() -> String {
     summarize(&monitors())
@@ -209,7 +249,32 @@ mod tests {
     }
 
     fn mon(id: &str, primary: bool, cur: Option<Mode>) -> MonitorInfo {
-        MonitorInfo { id: id.to_string(), primary, current: cur, modes: vec![] }
+        MonitorInfo {
+            id: id.to_string(),
+            stable_id: id.to_string(),
+            name: String::new(),
+            primary,
+            current: cur,
+            hdr: None,
+            modes: vec![],
+        }
+    }
+
+    #[test]
+    fn resolve_monitor_joins_on_stable_id_across_reorder() {
+        // Two cycles of the same hardware with a ghost display inserted and
+        // GDI names swapped: only stable_id finds the right monitor.
+        let before = vec![mon(r"\\.\DISPLAY1", true, None), mon(r"\\.\DISPLAY2", false, None)];
+        let mut after = vec![
+            MonitorInfo { id: r"\\.\DISPLAY3".into(), stable_id: "ghost".into(), ..mon("x", false, None) },
+            MonitorInfo { id: r"\\.\DISPLAY1".into(), stable_id: r"\\.\DISPLAY2".into(), ..mon("y", false, None) },
+            MonitorInfo { id: r"\\.\DISPLAY2".into(), stable_id: r"\\.\DISPLAY1".into(), ..mon("z", true, None) },
+        ];
+        after.retain(|m| m.stable_id != "ghost");
+        let target = resolve_monitor(&before, r"\\.\DISPLAY1").expect("found");
+        let now = resolve_monitor(&after, &target.stable_id).expect("still found");
+        assert!(now.primary);
+        assert_eq!(now.id, r"\\.\DISPLAY2"); // GDI name moved; identity did not
     }
 
     #[test]

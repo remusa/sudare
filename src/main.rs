@@ -67,6 +67,32 @@ fn apply_mode(id: &str, mode: display_core::Mode) -> Result<(), String> {
     }
 }
 
+fn set_hdr(id: &str, enable: bool) -> Result<(), String> {
+    if fixture_enabled() {
+        display_core::fixture_set_hdr(id, enable)
+    } else {
+        display_core::set_hdr(id, enable)
+    }
+}
+
+/// Human label for one monitor row: identity, mode, HDR state.
+fn monitor_label(m: &display_core::MonitorInfo) -> String {
+    let name = if m.name.is_empty() { &m.id } else { &m.name };
+    let hdr = match m.hdr {
+        Some(true) => " HDR",
+        Some(false) => " SDR",
+        None => "",
+    };
+    let cur = m
+        .current
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    format!(
+        "{} {name} {cur}{hdr}",
+        if m.primary { "●" } else { "○" }
+    )
+}
+
 /// The mode currently highlighted in the display list UI.
 fn selected_mode(s: &State) -> Option<display_core::Mode> {
     s.monitors.get(s.selected)?.modes.get(s.mode_idx).copied()
@@ -186,14 +212,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .key("displays")
                 .gap(space::S1)
                 .children(s.monitors.iter().enumerate().map(|(i, m)| {
-                    let label = format!(
-                        "{} {} {}",
-                        if m.primary { "●" } else { "○" },
-                        m.id,
-                        m.current
-                            .map(|c| c.to_string())
-                            .unwrap_or_else(|| "unknown".to_string())
-                    );
+                    let label = monitor_label(m);
                     let active = i == s.selected;
                     row()
                         .key(format!("mon-{i}"))
@@ -253,6 +272,24 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 // No hardware: show the effect by updating our copy.
                                 if let Some(m) = s.monitors.get_mut(s.selected) {
                                     m.current = Some(mode);
+                                }
+                            } else {
+                                s.monitors = monitors();
+                            }
+                        }
+                        Err(e) => s.apply_msg = e,
+                    }
+                }))
+                .child(button("toggle-hdr", "HDR", t, |s, _| {
+                    let Some(m) = s.monitors.get(s.selected) else { return };
+                    let id = m.id.clone();
+                    let enable = !m.hdr.unwrap_or(false);
+                    match set_hdr(&id, enable) {
+                        Ok(()) => {
+                            s.apply_msg = format!("HDR {} on {id}", if enable { "on" } else { "off" });
+                            if fixture_enabled() {
+                                if let Some(m) = s.monitors.get_mut(s.selected) {
+                                    m.hdr = Some(enable);
                                 }
                             } else {
                                 s.monitors = monitors();
@@ -456,12 +493,26 @@ fn main() {
                 "monitors" => {
                     for m in monitors() {
                         eprintln!(
-                            "sudare: {} primary={} current={:?} modes={}",
+                            "sudare: {} stable={} name={:?} primary={} current={:?} hdr={:?} modes={}",
                             m.id,
+                            m.stable_id,
+                            m.name,
                             m.primary,
                             m.current,
+                            m.hdr,
                             m.modes.len()
                         );
+                    }
+                }
+                other if other.starts_with("hdr ") => {
+                    let enable = matches!(&other[4..], "on" | "1" | "true");
+                    let target = monitors().into_iter().find(|m| m.primary).map(|m| m.id);
+                    match target {
+                        Some(id) => match set_hdr(&id, enable) {
+                            Ok(()) => eprintln!("sudare: HDR {} on {id}", if enable { "on" } else { "off" }),
+                            Err(e) => eprintln!("sudare: HDR failed: {e}"),
+                        },
+                        None => eprintln!("sudare: no monitor for HDR"),
                     }
                 }
                 other if other.starts_with("apply ") => match parse_mode(&other[6..]) {

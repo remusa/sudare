@@ -4,8 +4,18 @@
 
 use super::{ChangeCallback, DisplayBackend, Mode, MonitorInfo, dedupe_sort_modes};
 use std::sync::Mutex;
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+    DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes,
+    QueryDisplayConfig, QDC_ONLY_ACTIVE_PATHS,
+};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LUID};
 use windows::Win32::Graphics::Gdi::{
-    CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODE_FIELD_FLAGS, DEVMODEW,
+    CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
     DISP_CHANGE_BADMODE, DISP_CHANGE_FAILED, DISP_CHANGE_RESTART, DISP_CHANGE_SUCCESSFUL,
     DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
     EnumDisplayMonitors, EnumDisplaySettingsExW, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
@@ -34,9 +44,12 @@ impl DisplayBackend for WindowsBackend {
                 windows::Win32::Foundation::LPARAM(&mut handles as *mut _ as isize),
             );
         }
+        // One DisplayConfig query for the whole enumeration (identity, EDID
+        // name, HDR state) rather than one per monitor.
+        let targets = query_active_targets();
         handles
             .iter()
-            .filter_map(|&h| monitor_info(h))
+            .filter_map(|&h| monitor_info(h, &targets))
             .collect()
     }
 
@@ -87,6 +100,34 @@ impl DisplayBackend for WindowsBackend {
             Err(format!("ChangeDisplaySettingsExW returned {}", rc.0))
         }
     }
+
+    /// HDR = advanced-color state (the Win10 mechanism; DISPLAYCONFIG
+    /// GET/SET_ADVANCED_COLOR_INFO/STATE). The GDI name is resolved to the
+    /// DisplayConfig target live — never persisted.
+    fn set_hdr(&self, monitor_id: &str, enable: bool) -> Result<(), String> {
+        let targets = query_active_targets();
+        let t = targets
+            .iter()
+            .find(|t| t.gdi_name == monitor_id)
+            .ok_or_else(|| format!("{monitor_id} not found in DisplayConfig"))?;
+        if !t.hdr_supported {
+            return Err(format!("{} does not support HDR", t.friendly_name));
+        }
+        let mut set = DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE::default();
+        set.header.r#type = DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE;
+        set.header.size = std::mem::size_of::<DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE>() as u32;
+        set.header.adapterId = t.adapter_id;
+        set.header.id = t.target_id;
+        // Bit 0 = enableAdvancedColor (MSDN).
+        set.Anonymous.Anonymous._bitfield = u32::from(enable);
+        // SAFETY: fully initialised request packet for a known active target.
+        let rc = unsafe { DisplayConfigSetDeviceInfo(&set.header) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format!("DisplayConfigSetDeviceInfo(HDR) failed with code {rc}"))
+        }
+    }
 }
 
 unsafe extern "system" fn enum_proc(
@@ -100,7 +141,111 @@ unsafe extern "system" fn enum_proc(
     true.into()
 }
 
-fn monitor_info(h: HMONITOR) -> Option<MonitorInfo> {
+fn wide_str(buf: &[u16]) -> String {
+    buf.iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| char::from_u32(c as u32).unwrap_or('?'))
+        .collect()
+}
+
+// -- DisplayConfig identity + HDR --------------------------------------------
+// Live identity per active path: GDI name (apply handle) -> EDID monitor
+// device path (persisted identity), friendly name, HDR support/state.
+
+struct TargetEntry {
+    gdi_name: String,
+    monitor_device_path: String,
+    friendly_name: String,
+    hdr_supported: bool,
+    hdr_enabled: bool,
+    adapter_id: LUID,
+    target_id: u32,
+}
+
+fn query_active_targets() -> Vec<TargetEntry> {
+    // GetDisplayConfigBufferSizes then QueryDisplayConfig can race with a
+    // hotplug; on ERROR_INSUFFICIENT_BUFFER re-read the sizes (MSDN).
+    for _ in 0..5 {
+        let mut num_paths: u32 = 0;
+        let mut num_modes: u32 = 0;
+        // SAFETY: out-params are valid locals.
+        let rc = unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes) };
+        if rc != ERROR_SUCCESS {
+            return Vec::new();
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes as usize];
+        // SAFETY: buffers sized from the call above; counts are in/out.
+        let rc = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut num_paths,
+                paths.as_mut_ptr(),
+                &mut num_modes,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if rc == ERROR_INSUFFICIENT_BUFFER {
+            continue;
+        }
+        if rc != ERROR_SUCCESS {
+            return Vec::new();
+        }
+        paths.truncate(num_paths as usize);
+        return paths.iter().filter_map(target_entry).collect();
+    }
+    Vec::new()
+}
+
+fn target_entry(path: &DISPLAYCONFIG_PATH_INFO) -> Option<TargetEntry> {
+    let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+    src.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+    src.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+    src.header.adapterId = path.sourceInfo.adapterId;
+    src.header.id = path.sourceInfo.id;
+    // SAFETY: valid request packet for this path's source.
+    if unsafe { DisplayConfigGetDeviceInfo(&mut src.header) } != 0 {
+        return None;
+    }
+
+    let adapter_id = path.targetInfo.adapterId;
+    let target_id = path.targetInfo.id;
+    let mut tgt = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+    tgt.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+    tgt.header.size = std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+    tgt.header.adapterId = adapter_id;
+    tgt.header.id = target_id;
+    // SAFETY: valid request packet for this path's target.
+    if unsafe { DisplayConfigGetDeviceInfo(&mut tgt.header) } != 0 {
+        return None;
+    }
+
+    let mut aci = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+    aci.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+    aci.header.size = std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32;
+    aci.header.adapterId = adapter_id;
+    aci.header.id = target_id;
+    // SAFETY: valid request packet for this target.
+    let (mut hdr_supported, mut hdr_enabled) = (false, false);
+    if unsafe { DisplayConfigGetDeviceInfo(&mut aci.header) } == 0 {
+        let bits = aci.Anonymous.Anonymous._bitfield;
+        hdr_supported = bits & 0x1 != 0; // advancedColorSupported
+        hdr_enabled = bits & 0x2 != 0; // advancedColorEnabled
+    }
+
+    Some(TargetEntry {
+        gdi_name: wide_str(&src.viewGdiDeviceName),
+        monitor_device_path: wide_str(&tgt.monitorDevicePath),
+        friendly_name: wide_str(&tgt.monitorFriendlyDeviceName),
+        hdr_supported,
+        hdr_enabled,
+        adapter_id,
+        target_id,
+    })
+}
+
+fn monitor_info(h: HMONITOR, targets: &[TargetEntry]) -> Option<MonitorInfo> {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
     // SAFETY: info is a valid zeroed MONITORINFOEXW with cbSize set;
@@ -114,17 +259,21 @@ fn monitor_info(h: HMONITOR) -> Option<MonitorInfo> {
     if !ok.as_bool() {
         return None;
     };
-    let device_name = info
-        .szDevice
-        .iter()
-        .take_while(|&&c| c != 0)
-        .map(|&c| char::from_u32(c as u32).unwrap_or('?'))
-        .collect::<String>();
+    let device_name = wide_str(&info.szDevice);
     // MONITORINFOF_PRIMARY (dwFlags bit 0)
     let primary = info.monitorInfo.dwFlags & 0x1 != 0;
     let modes = enumerate_modes(&device_name);
     let current = current_mode(&device_name);
-    Some(MonitorInfo { id: device_name, primary, current, modes })
+    // Identity from DisplayConfig when the path is active; GDI name only as
+    // a last-resort fallback (e.g. during 640x480 fallback enumeration).
+    let target = targets.iter().find(|t| t.gdi_name == device_name);
+    let stable_id = target
+        .map(|t| t.monitor_device_path.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| device_name.clone());
+    let name = target.map(|t| t.friendly_name.clone()).unwrap_or_default();
+    let hdr = target.and_then(|t| t.hdr_supported.then_some(t.hdr_enabled));
+    Some(MonitorInfo { id: device_name, stable_id, name, primary, current, hdr, modes })
 }
 
 fn device_arg(name: &str) -> Vec<u16> {
