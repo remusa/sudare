@@ -21,6 +21,8 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, EnumDisplaySettingsExW, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
 
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
 pub struct WindowsBackend;
 
 fn devmode_to_mode(dm: &DEVMODEW) -> Mode {
@@ -267,6 +269,7 @@ fn monitor_info(h: HMONITOR, targets: &[TargetEntry]) -> Option<MonitorInfo> {
     let primary = info.monitorInfo.dwFlags & 0x1 != 0;
     let modes = enumerate_modes(&device_name);
     let current = current_mode(&device_name);
+    let scale_percent = scale_percent(h);
     // Identity from DisplayConfig when the path is active; GDI name only as
     // a last-resort fallback (e.g. during 640x480 fallback enumeration).
     let target = targets.iter().find(|t| t.gdi_name == device_name);
@@ -276,7 +279,17 @@ fn monitor_info(h: HMONITOR, targets: &[TargetEntry]) -> Option<MonitorInfo> {
         .unwrap_or_else(|| device_name.clone());
     let name = target.map(|t| t.friendly_name.clone()).unwrap_or_default();
     let hdr = target.and_then(|t| t.hdr_supported.then_some(t.hdr_enabled));
-    Some(MonitorInfo { id: device_name, stable_id, name, primary, current, hdr, modes })
+    Some(MonitorInfo { id: device_name, stable_id, name, primary, current, scale_percent, hdr, modes })
+}
+
+/// Live effective scale from the OS (per-monitor DPI / 96).
+fn scale_percent(h: HMONITOR) -> Option<u32> {
+    let mut x: u32 = 0;
+    let mut y: u32 = 0;
+    // SAFETY: valid monitor handle and out-params; shcore is always present
+    // on Win8.1+. Fails only for an invalid handle, which we map to None.
+    unsafe { GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut x, &mut y).ok()? };
+    Some((x * 100 + 48) / 96)
 }
 
 fn device_arg(name: &str) -> Vec<u16> {

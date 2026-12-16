@@ -83,12 +83,16 @@ fn monitor_label(m: &display_core::MonitorInfo) -> String {
         Some(false) => " SDR",
         None => "",
     };
+    let scale = m
+        .scale_percent
+        .map(|p| format!(" {p}%"))
+        .unwrap_or_default();
     let cur = m
         .current
         .map(|c| c.to_string())
         .unwrap_or_else(|| "unknown".to_string());
     format!(
-        "{} {name} {cur}{hdr}",
+        "{} {name} {cur}{scale}{hdr}",
         if m.primary { "●" } else { "○" }
     )
 }
@@ -493,12 +497,13 @@ fn main() {
                 "monitors" => {
                     for m in monitors() {
                         eprintln!(
-                            "sudare: {} stable={} name={:?} primary={} current={:?} hdr={:?} modes={}",
+                            "sudare: {} stable={} name={:?} primary={} current={:?} scale={:?} hdr={:?} modes={}",
                             m.id,
                             m.stable_id,
                             m.name,
                             m.primary,
                             m.current,
+                            m.scale_percent,
                             m.hdr,
                             m.modes.len()
                         );

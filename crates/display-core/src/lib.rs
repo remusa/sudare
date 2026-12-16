@@ -45,10 +45,40 @@ pub struct MonitorInfo {
     pub name: String,
     pub primary: bool,
     pub current: Option<Mode>,
+    /// Live effective scale in percent (150 = 150%), from the OS.
+    pub scale_percent: Option<u32>,
     /// HDR: `None` = not supported/unknown, `Some(enabled)` = supported.
     pub hdr: Option<bool>,
     /// All unique modes the driver reports for this display.
     pub modes: Vec<Mode>,
+}
+
+/// Windows per-monitor scale steps, in order (the list Settings cycles).
+pub const SCALE_STEPS: &[u32] = &[100, 125, 150, 175, 200, 225, 250, 300, 350];
+
+/// Index of `percent` in [`SCALE_STEPS`], if it is a standard step.
+pub fn scale_index(percent: u32) -> Option<usize> {
+    SCALE_STEPS.iter().position(|&p| p == percent)
+}
+
+/// The value Windows stores in `PerMonitorSettings\<monitor>\DpiValue` is a
+/// step RELATIVE to the display's recommended scale (0 = recommended). This
+/// is the encoding whose absolute-DPI confusion caused the 350% clamp bug
+/// (homelab `hosts/apollo/findings/display-dpi-350.md`).
+pub fn relative_step(target_percent: u32, recommended_percent: u32) -> Option<i32> {
+    let t = scale_index(target_percent)? as i32;
+    let r = scale_index(recommended_percent)? as i32;
+    Some(t - r)
+}
+
+/// Inverse: the scale percent a stored step means for a display whose
+/// recommended scale is `recommended_percent`. Out-of-range steps (the old
+/// builds wrote raw DPI like 144/192) return `None` instead of clamping.
+pub fn scale_from_relative(recommended_percent: u32, step: i32) -> Option<u32> {
+    let r = scale_index(recommended_percent)? as i32;
+    let idx = r + step;
+    let idx = usize::try_from(idx).ok()?;
+    SCALE_STEPS.get(idx).copied()
 }
 
 /// Resolve a persisted identity back to the currently attached monitor.
@@ -135,6 +165,7 @@ pub fn apollo_fixture() -> FixtureBackend {
         name: if primary { "Odyssey G81SF" } else { "Second screen" }.to_string(),
         primary,
         current: Some(cur),
+        scale_percent: Some(if primary { 150 } else { 100 }),
         hdr: if primary { Some(true) } else { None },
         modes: dedupe_sort_modes(modes),
     };
@@ -255,6 +286,7 @@ mod tests {
             name: String::new(),
             primary,
             current: cur,
+            scale_percent: None,
             hdr: None,
             modes: vec![],
         }
@@ -334,6 +366,26 @@ mod tests {
             .apply_mode(r"\\.\DISPLAY1", Mode { width: 800, height: 600, refresh_hz: 60 })
             .unwrap_err();
         assert!(err.contains("not supported"));
+    }
+
+    #[test]
+    fn scale_step_is_recommended_relative() {
+        // 4K on the Odyssey recommends 150%; numbers from
+        // hosts/apollo/findings/display-dpi-350.md.
+        assert_eq!(relative_step(150, 150), Some(0));
+        assert_eq!(relative_step(175, 150), Some(1)); // observed DpiValue = 0x1
+        assert_eq!(relative_step(350, 150), Some(6)); // the clamp target (maxRel=+6)
+        assert_eq!(relative_step(100, 150), Some(-2)); // minRel=-2
+        assert_eq!(scale_from_relative(150, 0), Some(150));
+        assert_eq!(scale_from_relative(150, 1), Some(175));
+        assert_eq!(scale_from_relative(150, 6), Some(350));
+        assert_eq!(scale_from_relative(150, -2), Some(100));
+        // Raw DPI written by old builds is not a valid step: never clamp it
+        // into a fake scale (that clamping is the 350% bug itself).
+        assert_eq!(scale_from_relative(150, 144), None);
+        assert_eq!(scale_from_relative(150, -5), None);
+        // Non-standard percentages are refused rather than snapped silently.
+        assert_eq!(relative_step(160, 150), None);
     }
 
     #[test]
