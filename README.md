@@ -34,8 +34,9 @@ macos on every push (`.github/workflows/build.yml`).
 | Legacy settings fallback read | implemented + unit tests | `com.zpix1.windisplay/settings.json` |
 | Headless render/test | verified macOS | `--snap` PNG renders window; frame cpu ~99ms first frame, gpu init ~300ms (debug, headless) |
 | CI build windows+macos | green | GH Actions: build + test + headless snap on both runners |
-| Binary size | 217MB macOS debug | unoptimized wgpu stack; release TBD |
-| Foreground invariant vs Vanquish | **pending apollo probe** | session-1: spike tray alive, launch game (real mode switch), fg must stay `VANQUISH` |
+| Apollo MSVC build | green | VS2022 BuildTools env (manual INCLUDE/LIB; VsDevCmd.bat exits caller batch); debug exe 101MB |
+| Binary size | 101MB Windows debug / 217MB macOS debug | unoptimized; release TBD |
+| Spike coexistence on apollo | verified (partial) | spike tray alive in session 1 alongside Vanquish: fg stayed `VANQUISH`, game never iconic. Monitor was off (640x480 fallback, GPU display disabled) so no exclusive mode switch fired; forced 800x600 = BADMODE (single-mode adapter). Same-mode restore (rc=0) showed no steal. **Exclusive-switch foreground test still pending a monitor-on session.** |
 
 ## What this spike is not
 
