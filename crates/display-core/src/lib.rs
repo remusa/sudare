@@ -42,10 +42,16 @@ pub struct MonitorInfo {
     pub modes: Vec<Mode>,
 }
 
-/// The platform display backend. Object-safe; query-only in Phase 1 —
-/// apply operations land with the parity screens.
+/// The platform display backend. Object-safe. Phase 1: query + apply the
+/// resolution/refresh of one monitor. Scale and HDR are later units.
 pub trait DisplayBackend: Send + Sync {
     fn monitors(&self) -> Vec<MonitorInfo>;
+
+    /// Switch one monitor to `mode`. Default: unsupported platform.
+    fn apply_mode(&self, monitor_id: &str, mode: Mode) -> Result<(), String> {
+        let _ = (monitor_id, mode);
+        Err("applying modes is not supported on this platform yet".to_string())
+    }
 }
 
 /// Dedupe + sort modes: largest first, then highest refresh. Pure; the
@@ -85,6 +91,12 @@ pub struct FixtureBackend(pub Vec<MonitorInfo>);
 impl DisplayBackend for FixtureBackend {
     fn monitors(&self) -> Vec<MonitorInfo> {
         self.0.clone()
+    }
+
+    /// Fixture applies always succeed; the app updates its own copy so the
+    /// UI shows the effect without hardware.
+    fn apply_mode(&self, _monitor_id: &str, _mode: Mode) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -150,9 +162,29 @@ pub fn spawn_display_watcher(on_change: ChangeCallback) {
     }
 }
 
+/// All monitors reported by the real backend.
+pub fn monitors() -> Vec<MonitorInfo> {
+    backend().monitors()
+}
+
+/// All monitors from the canned Apollo fixture (SUDARE_FIXTURE=1).
+pub fn fixture_monitors() -> Vec<MonitorInfo> {
+    apollo_fixture().monitors()
+}
+
+/// Apply a mode on the real backend (resolution + refresh).
+pub fn apply_mode(monitor_id: &str, mode: Mode) -> Result<(), String> {
+    backend().apply_mode(monitor_id, mode)
+}
+
+/// Apply a mode against the fixture backend (always Ok; no hardware).
+pub fn fixture_apply_mode(monitor_id: &str, mode: Mode) -> Result<(), String> {
+    apollo_fixture().apply_mode(monitor_id, mode)
+}
+
 /// One-line summary of the primary display's current mode, for status text.
 pub fn current_mode_summary() -> String {
-    summarize(&backend().monitors())
+    summarize(&monitors())
 }
 
 /// Summary from the canned Apollo fixture (SUDARE_FIXTURE=1 dev/test mode).
@@ -227,6 +259,16 @@ mod tests {
         let cur = primary.current.expect("fixture current");
         assert!(primary.modes.contains(&cur), "current mode must be offered");
         assert_eq!(fixture_mode_summary(), r"\\.\DISPLAY1 3840x2160@240 (2 monitors)");
+    }
+
+    #[test]
+    fn fixture_apply_succeeds_and_stub_refuses() {
+        assert_eq!(fixture_apply_mode(r"\\.\DISPLAY1", Mode { width: 800, height: 600, refresh_hz: 60 }), Ok(()));
+        // Default trait impl: platforms without a backend refuse, never panic.
+        let err = StubBackend
+            .apply_mode(r"\\.\DISPLAY1", Mode { width: 800, height: 600, refresh_hz: 60 })
+            .unwrap_err();
+        assert!(err.contains("not supported"));
     }
 
     #[test]

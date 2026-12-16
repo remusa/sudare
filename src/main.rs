@@ -31,6 +31,10 @@ struct State {
     shortcut: String,
     source: &'static str,
     login_on: bool,
+    monitors: Vec<display_core::MonitorInfo>,
+    selected: usize,
+    mode_idx: usize,
+    apply_msg: String,
 }
 
 /// Dev/test fixture mode: canned Apollo topology instead of hardware, so
@@ -47,8 +51,38 @@ fn mode_summary() -> String {
     }
 }
 
+fn monitors() -> Vec<display_core::MonitorInfo> {
+    if fixture_enabled() {
+        display_core::fixture_monitors()
+    } else {
+        display_core::monitors()
+    }
+}
+
+fn apply_mode(id: &str, mode: display_core::Mode) -> Result<(), String> {
+    if fixture_enabled() {
+        display_core::fixture_apply_mode(id, mode)
+    } else {
+        display_core::apply_mode(id, mode)
+    }
+}
+
+/// The mode currently highlighted in the display list UI.
+fn selected_mode(s: &State) -> Option<display_core::Mode> {
+    s.monitors.get(s.selected)?.modes.get(s.mode_idx).copied()
+}
+
 fn init() -> State {
     let (settings, source) = settings::load();
+    let monitors = monitors();
+    // Start the mode selector on the monitor's current mode when possible.
+    let mode_idx = monitors
+        .first()
+        .and_then(|m| {
+            let cur = m.current?;
+            m.modes.iter().position(|x| *x == cur)
+        })
+        .unwrap_or(0);
     State {
         mode: mode_summary(),
         changes: 0,
@@ -57,6 +91,10 @@ fn init() -> State {
         shortcut: settings.keyboard_brightness_shortcut,
         source: source.label(),
         login_on: rune::login_item_status().is_enabled(),
+        monitors,
+        selected: 0,
+        mode_idx,
+        apply_msg: String::new(),
     }
 }
 
@@ -133,6 +171,93 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .color(t.text_secondary),
         )
         .child(
+            col()
+                .key("displays")
+                .gap(space::S1)
+                .children(s.monitors.iter().enumerate().map(|(i, m)| {
+                    let label = format!(
+                        "{} {} {}",
+                        if m.primary { "●" } else { "○" },
+                        m.id,
+                        m.current
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "unknown".to_string())
+                    );
+                    let active = i == s.selected;
+                    row()
+                        .key(format!("mon-{i}"))
+                        .role("button")
+                        .label(label.clone())
+                        .h(24.0)
+                        .px(space::S2)
+                        .center()
+                        .radius(radius::SM)
+                        .fill(if active { t.indicator } else { t.card })
+                        .on_press(move |s: &mut State, _tx: &mut Tx| {
+                            s.selected = i;
+                            s.mode_idx = 0;
+                            s.apply_msg.clear();
+                        })
+                        .child(text(label).font(type_::LABEL).color(t.text))
+                })),
+        )
+        .child(
+            row()
+                .key("apply-row")
+                .gap(space::S2)
+                .child(
+                    text(format!(
+                        "mode: {}",
+                        selected_mode(s)
+                            .map(|m| m.to_string())
+                            .unwrap_or_else(|| "-".to_string())
+                    ))
+                    .key("mode-sel")
+                    .font(type_::BODY)
+                    .color(t.text_secondary),
+                )
+                .child(button("mode-prev", "◀", t, |s, _| {
+                    let n = s.monitors.get(s.selected).map(|m| m.modes.len()).unwrap_or(0);
+                    if n > 0 {
+                        s.mode_idx = (s.mode_idx + n - 1) % n;
+                    }
+                }))
+                .child(button("mode-next", "▶", t, |s, _| {
+                    let n = s.monitors.get(s.selected).map(|m| m.modes.len()).unwrap_or(0);
+                    if n > 0 {
+                        s.mode_idx = (s.mode_idx + 1) % n;
+                    }
+                }))
+                .child(button("apply-mode", "Apply", t, |s, _| {
+                    // Win32 ChangeDisplaySettingsExW is synchronous; it can
+                    // stall briefly during the switch. Move off-thread when
+                    // the UI grows a spinner.
+                    let Some(m) = s.monitors.get(s.selected) else { return };
+                    let Some(mode) = m.modes.get(s.mode_idx).copied() else { return };
+                    let id = m.id.clone();
+                    match apply_mode(&id, mode) {
+                        Ok(()) => {
+                            s.apply_msg = format!("applied {mode} on {id}");
+                            if fixture_enabled() {
+                                // No hardware: show the effect by updating our copy.
+                                if let Some(m) = s.monitors.get_mut(s.selected) {
+                                    m.current = Some(mode);
+                                }
+                            } else {
+                                s.monitors = monitors();
+                            }
+                        }
+                        Err(e) => s.apply_msg = e,
+                    }
+                }))
+                .child(
+                    text(s.apply_msg.clone())
+                        .key("apply-msg")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
+        )
+        .child(
             row()
                 .key("actions")
                 .gap(space::S2)
@@ -204,7 +329,7 @@ fn main() {
     let mut app = App::new(rune::AppSpec::<State> {
         scenes: &[("main", |s| s.mode = mode_summary())],
         on_key: Some(on_key),
-        ..rune::AppSpec::new("Sudare", (480.0, 360.0), init, view)
+        ..rune::AppSpec::new("Sudare", (560.0, 520.0), init, view)
     })
     .keep_running();
     if !open_at_start {

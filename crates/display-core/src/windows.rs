@@ -5,8 +5,10 @@
 use super::{ChangeCallback, DisplayBackend, Mode, MonitorInfo, dedupe_sort_modes};
 use std::sync::Mutex;
 use windows::Win32::Graphics::Gdi::{
-    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsExW, GetMonitorInfoW,
-    HDC, HMONITOR, MONITORINFOEXW,
+    CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODE_FIELD_FLAGS, DEVMODEW,
+    DISP_CHANGE_BADMODE, DISP_CHANGE_FAILED, DISP_CHANGE_RESTART, DISP_CHANGE_SUCCESSFUL,
+    DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
+    EnumDisplayMonitors, EnumDisplaySettingsExW, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
 
 pub struct WindowsBackend;
@@ -36,6 +38,54 @@ impl DisplayBackend for WindowsBackend {
             .iter()
             .filter_map(|&h| monitor_info(h))
             .collect()
+    }
+
+    /// Resolution + refresh only: `ChangeDisplaySettingsExW` with
+    /// CDS_UPDATEREGISTRY so the mode survives reboot. Field-mask approach
+    /// (MSDN): read the current DEVMODE first, then override only the three
+    /// fields we change, so orientation/position/colour depth are preserved.
+    fn apply_mode(&self, monitor_id: &str, mode: Mode) -> Result<(), String> {
+        let dev = device_arg(monitor_id);
+        let mut dm = DEVMODEW::default();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        // SAFETY: dm is valid with dmSize set; fills with current settings.
+        let ok = unsafe {
+            EnumDisplaySettingsExW(
+                windows::core::PCWSTR(dev.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut dm as *mut _,
+                Default::default(),
+            )
+            .as_bool()
+        };
+        if !ok {
+            return Err(format!("could not read current mode of {monitor_id}"));
+        }
+        dm.dmPelsWidth = mode.width;
+        dm.dmPelsHeight = mode.height;
+        dm.dmDisplayFrequency = mode.refresh_hz;
+        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+        // SAFETY: valid device name and DEVMODEW; synchronous apply.
+        let rc = unsafe {
+            ChangeDisplaySettingsExW(
+                windows::core::PCWSTR(dev.as_ptr()),
+                Some(&dm as *const _),
+                None,
+                CDS_UPDATEREGISTRY,
+                None,
+            )
+        };
+        if rc == DISP_CHANGE_SUCCESSFUL {
+            Ok(())
+        } else if rc == DISP_CHANGE_BADMODE {
+            Err(format!("{mode} is not supported by the driver"))
+        } else if rc == DISP_CHANGE_RESTART {
+            Err(format!("{mode} requires a restart"))
+        } else if rc == DISP_CHANGE_FAILED {
+            Err(format!("the driver refused {mode}"))
+        } else {
+            Err(format!("ChangeDisplaySettingsExW returned {}", rc.0))
+        }
     }
 }
 
