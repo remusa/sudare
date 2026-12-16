@@ -84,7 +84,8 @@ fn device_arg(name: &str) -> Vec<u16> {
 fn current_mode(device: &str) -> Option<Mode> {
     let dev = device_arg(device);
     let mut dm = DEVMODEW::default();
-    // SAFETY: dm is a valid zeroed struct; EnumDisplaySettingsExW fills it.
+    dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+    // SAFETY: dm is a valid zeroed struct with dmSize set; EnumDisplaySettingsExW fills it.
     let ok = unsafe {
         EnumDisplaySettingsExW(
             windows::core::PCWSTR(dev.as_ptr()),
@@ -106,8 +107,9 @@ fn enumerate_modes(device: &str) -> Vec<Mode> {
     let mut i: u32 = 0;
     loop {
         let mut dm = DEVMODEW::default();
-        // SAFETY: dm is a valid zeroed struct; EnumDisplaySettingsExW fills it
-        // or returns Err when the mode index is out of range.
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        // SAFETY: dm is a valid zeroed struct with dmSize set; EnumDisplaySettingsExW
+        // fills it or returns FALSE when the mode index is out of range.
         let ok = unsafe {
             EnumDisplaySettingsExW(
                 windows::core::PCWSTR(dev.as_ptr()),
