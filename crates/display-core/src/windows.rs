@@ -52,9 +52,18 @@ unsafe extern "system" fn enum_proc(
 
 fn monitor_info(h: HMONITOR) -> Option<MonitorInfo> {
     let mut info = MONITORINFOEXW::default();
-    info.monitor.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-    // SAFETY: info is a valid zeroed struct with cbSize set; GetMonitorInfoW fills it.
-    unsafe { GetMonitorInfoW(h, &mut info.monitor).ok()? };
+    info.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: info is a valid zeroed MONITORINFOEXW with cbSize set;
+    // GetMonitorInfoW fills it through the MONITORINFO base prefix.
+    let res = unsafe {
+        GetMonitorInfoW(
+            h,
+            &mut info as *mut _ as *mut windows::Win32::Graphics::Gdi::MONITORINFO,
+        )
+    };
+    if res.is_err() {
+        return None;
+    };
     let device_name = info
         .szDevice
         .iter()
@@ -62,7 +71,7 @@ fn monitor_info(h: HMONITOR) -> Option<MonitorInfo> {
         .map(|&c| char::from_u32(c as u32).unwrap_or('?'))
         .collect::<String>();
     // MONITORINFOF_PRIMARY (dwFlags bit 0)
-    let primary = info.monitor.dwFlags & 0x1 != 0;
+    let primary = info.dwFlags & 0x1 != 0;
     let modes = enumerate_modes(&device_name);
     let current = current_mode(&device_name);
     Some(MonitorInfo { id: device_name, primary, current, modes })
@@ -76,14 +85,17 @@ fn current_mode(device: &str) -> Option<Mode> {
     let dev = device_arg(device);
     let mut dm = DEVMODEW::default();
     // SAFETY: dm is a valid zeroed struct; EnumDisplaySettingsExW fills it.
-    unsafe {
+    let ok = unsafe {
         EnumDisplaySettingsExW(
             windows::core::PCWSTR(dev.as_ptr()),
             ENUM_CURRENT_SETTINGS,
             &mut dm as *mut _,
             Default::default(),
         )
-        .ok()?;
+        .as_bool()
+    };
+    if !ok {
+        return None;
     }
     Some(devmode_to_mode(&dm))
 }
@@ -103,7 +115,7 @@ fn enumerate_modes(device: &str) -> Vec<Mode> {
                 &mut dm as *mut _,
                 Default::default(),
             )
-            .is_ok()
+            .as_bool()
         };
         if !ok {
             break;
