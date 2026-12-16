@@ -36,6 +36,7 @@ macos on every push (`.github/workflows/build.yml`).
 | Legacy settings fallback read | implemented + unit tests | `com.zpix1.windisplay/settings.json` |
 | Headless render/test | verified macOS | `--snap` PNG renders window; frame cpu ~99ms first frame, gpu init ~300ms (debug, headless) |
 | CI build windows+macos | green | GH Actions: build + test + headless snap on both runners |
+| Phase 1 rename + display-core | done (v0.1.0) | crate/binary `sudare`; `display-core` trait + Windows backend (monitors/modes/watcher); verified on apollo (`3840x2160@240`, legacy settings read, scoop install+launch OK). Monitor-list apply UI + DGXI/HDR/scale pending = next Phase 1 units |
 | Apollo MSVC build | green | VS2022 BuildTools env (manual INCLUDE/LIB; VsDevCmd.bat exits caller batch); debug exe 101MB |
 | Binary size | 101MB Windows debug / 217MB macOS debug | unoptimized; release TBD |
 | Foreground invariant on apollo | **verified (monitor-on differential)** | 2026-12-15: forced real mode switches (800x600 rc=0, restore 3840x2160 rc=0) with spike tray alive + Vanquish fg: fg went `VANQUISH` -> shell (`EarTrumpet`) during switch, **never** to wd-spike, across 16 samples; game never iconic. GPUI spike under identical stimulus stole fg within 1s. Caveat: game was borderless; stimulus was forced `ChangeDisplaySettingsEx`, not the game's own exclusive switch. |
