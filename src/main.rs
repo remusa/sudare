@@ -33,10 +33,24 @@ struct State {
     login_on: bool,
 }
 
+/// Dev/test fixture mode: canned Apollo topology instead of hardware, so
+/// the UI can be exercised with Apollo asleep or the monitor off.
+fn fixture_enabled() -> bool {
+    std::env::var_os("SUDARE_FIXTURE").is_some()
+}
+
+fn mode_summary() -> String {
+    if fixture_enabled() {
+        display_core::fixture_mode_summary()
+    } else {
+        display_core::current_mode_summary()
+    }
+}
+
 fn init() -> State {
     let (settings, source) = settings::load();
     State {
-        mode: display_core::current_mode_summary(),
+        mode: mode_summary(),
         changes: 0,
         revealed: 0,
         show_on_change: settings.show_ui_on_monitor_change,
@@ -51,7 +65,7 @@ fn init() -> State {
 /// spike's core invariant under test.
 fn note_display_change(s: &mut State) -> bool {
     s.changes += 1;
-    s.mode = display_core::current_mode_summary();
+    s.mode = mode_summary();
     if s.show_on_change {
         s.revealed += 1;
         true
@@ -188,7 +202,7 @@ fn main() {
 
     let open_at_start = std::env::args().any(|a| a == "--open");
     let mut app = App::new(rune::AppSpec::<State> {
-        scenes: &[("main", |s| s.mode = display_core::current_mode_summary())],
+        scenes: &[("main", |s| s.mode = mode_summary())],
         on_key: Some(on_key),
         ..rune::AppSpec::new("Sudare", (480.0, 360.0), init, view)
     })
@@ -198,7 +212,9 @@ fn main() {
     }
 
     // Display-change watcher → shared handler. Reveal = show() only.
+    // Skipped in fixture mode (there is no hardware to change).
     let watcher_handle = app.handle();
+    if !fixture_enabled() {
     display_core::spawn_display_watcher(Arc::new(move || {
         let reveal = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reveal_in = reveal.clone();
@@ -211,6 +227,7 @@ fn main() {
             watcher_handle.show();
         }
     }));
+    }
 
     // Tray (skipped in headless snap/tree/script modes, like the reference example).
     let headless = std::env::args().any(|a| {

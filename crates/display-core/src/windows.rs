@@ -2,7 +2,7 @@
 //! `GetMonitorInfoW`, `EnumDisplaySettingsExW`) plus a message-only
 //! `WM_DISPLAYCHANGE` watcher window. Written from Win32 docs.
 
-use super::{ChangeCallback, DisplayBackend, Mode, MonitorInfo};
+use super::{ChangeCallback, DisplayBackend, Mode, MonitorInfo, dedupe_sort_modes};
 use std::sync::Mutex;
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsExW, GetMonitorInfoW,
@@ -122,19 +122,13 @@ fn enumerate_modes(device: &str) -> Vec<Mode> {
         if !ok {
             break;
         }
-        let mode = devmode_to_mode(&dm);
-        if mode.width > 0 && mode.height > 0 && !modes.contains(&mode) {
-            modes.push(mode);
-        }
+        modes.push(devmode_to_mode(&dm));
         i += 1;
         if i > 1024 {
             break; // sane cap; real drivers report far fewer
         }
     }
-    modes.sort_by(|a, b| {
-        (b.width * b.height, b.refresh_hz).cmp(&(a.width * a.height, a.refresh_hz))
-    });
-    modes
+    dedupe_sort_modes(modes)
 }
 
 // -- WM_DISPLAYCHANGE watcher -------------------------------------------------

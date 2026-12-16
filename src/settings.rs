@@ -103,6 +103,10 @@ pub fn save(settings: &Settings) -> std::io::Result<()> {
     let Some(path) = new_settings_path() else {
         return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no config base dir"));
     };
+    save_to(&path, settings)
+}
+
+fn save_to(path: &std::path::Path, settings: &Settings) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -151,6 +155,31 @@ mod tests {
         let (s, src) = load_from(Some(&dir.join("missing.json")), Some(&dir.join("also-missing.json")));
         assert_eq!(src, Source::Default);
         assert!(!s.show_ui_on_monitor_change);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn save_then_load_roundtrips_and_new_wins_over_legacy() {
+        let dir = std::env::temp_dir().join(format!("sudare-test-{}-rt", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let new_path = dir.join("new-settings.json");
+        let legacy = dir.join("legacy-settings.json");
+        std::fs::write(&legacy, LEGACY_JSON).unwrap();
+
+        // Legacy says show=true; saved new says false. New must win.
+        save_to(
+            &new_path,
+            &Settings {
+                show_ui_on_monitor_change: false,
+                keyboard_brightness_shortcut: "f14".to_string(),
+            },
+        )
+        .unwrap();
+        let (s, src) = load_from(Some(&new_path), Some(&legacy));
+        assert_eq!(src, Source::New);
+        assert!(!s.show_ui_on_monitor_change);
+        assert_eq!(s.keyboard_brightness_shortcut, "f14");
 
         std::fs::remove_dir_all(&dir).ok();
     }

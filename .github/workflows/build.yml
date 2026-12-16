@@ -24,3 +24,8 @@ jobs:
       - name: Headless snap (debug binary)
         shell: bash
         run: ./target/debug/sudare --snap /tmp/sudare.png && ls -l /tmp/sudare.png
+      - name: Headless snap with fixture backend (no hardware)
+        shell: bash
+        env:
+          SUDARE_FIXTURE: "1"
+        run: ./target/debug/sudare --snap /tmp/sudare-fixture.png && ls -l /tmp/sudare-fixture.png

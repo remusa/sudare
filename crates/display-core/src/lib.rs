@@ -48,6 +48,75 @@ pub trait DisplayBackend: Send + Sync {
     fn monitors(&self) -> Vec<MonitorInfo>;
 }
 
+/// Dedupe + sort modes: largest first, then highest refresh. Pure; the
+/// Windows enumeration and every test/fixture share this.
+pub fn dedupe_sort_modes(mut modes: Vec<Mode>) -> Vec<Mode> {
+    modes.retain(|m| m.width > 0 && m.height > 0);
+    modes.sort();
+    modes.dedup();
+    modes.sort_by(|a, b| {
+        (b.width * b.height, b.refresh_hz).cmp(&(a.width * a.height, a.refresh_hz))
+    });
+    modes
+}
+
+/// One-line summary of the primary (or first) monitor's current mode.
+/// Pure; exercised by tests for the monitor-off and 640x480-fallback cases.
+pub fn summarize(monitors: &[MonitorInfo]) -> String {
+    let primary = monitors.iter().find(|m| m.primary).or_else(|| monitors.first());
+    match primary {
+        Some(m) => match m.current {
+            Some(mode) => format!(
+                "{} {mode} ({} monitor{})",
+                m.id,
+                monitors.len(),
+                if monitors.len() == 1 { "" } else { "s" }
+            ),
+            None => format!("{} mode unknown", m.id),
+        },
+        None => "no displays".to_string(),
+    }
+}
+
+/// Canned backend for development/testing without hardware (Apollo asleep,
+/// monitor off, CI runners). Also the fixture the UI renders in tests.
+pub struct FixtureBackend(pub Vec<MonitorInfo>);
+
+impl DisplayBackend for FixtureBackend {
+    fn monitors(&self) -> Vec<MonitorInfo> {
+        self.0.clone()
+    }
+}
+
+/// Apollo-shaped fixture: primary 4K240 + secondary 1080p60 (iGPU).
+pub fn apollo_fixture() -> FixtureBackend {
+    let m = |id: &str, primary: bool, cur: Mode, modes: Vec<Mode>| MonitorInfo {
+        id: id.to_string(),
+        primary,
+        current: Some(cur),
+        modes: dedupe_sort_modes(modes),
+    };
+    FixtureBackend(vec![
+        m(
+            r"\\.\DISPLAY1",
+            true,
+            Mode { width: 3840, height: 2160, refresh_hz: 240 },
+            vec![
+                Mode { width: 3840, height: 2160, refresh_hz: 240 },
+                Mode { width: 3840, height: 2160, refresh_hz: 60 },
+                Mode { width: 2560, height: 1440, refresh_hz: 240 },
+                Mode { width: 3840, height: 2160, refresh_hz: 240 },
+            ],
+        ),
+        m(
+            r"\\.\DISPLAY2",
+            false,
+            Mode { width: 1920, height: 1080, refresh_hz: 60 },
+            vec![Mode { width: 1920, height: 1080, refresh_hz: 60 }],
+        ),
+    ])
+}
+
 /// Backend for platforms without an implementation yet (Linux/macOS phases).
 pub struct StubBackend;
 
@@ -56,6 +125,8 @@ impl DisplayBackend for StubBackend {
         Vec::new()
     }
 }
+
+/// Apollo-shaped fixture when writing tests is overkill; env-gated in the app.
 
 pub fn backend() -> Box<dyn DisplayBackend> {
     #[cfg(windows)]
@@ -81,20 +152,12 @@ pub fn spawn_display_watcher(on_change: ChangeCallback) {
 
 /// One-line summary of the primary display's current mode, for status text.
 pub fn current_mode_summary() -> String {
-    let monitors = backend().monitors();
-    let primary = monitors.iter().find(|m| m.primary).or_else(|| monitors.first());
-    match primary {
-        Some(m) => match m.current {
-            Some(mode) => format!(
-                "{} {mode} ({} monitor{})",
-                m.id,
-                monitors.len(),
-                if monitors.len() == 1 { "" } else { "s" }
-            ),
-            None => format!("{} mode unknown", m.id),
-        },
-        None => "no displays".to_string(),
-    }
+    summarize(&backend().monitors())
+}
+
+/// Summary from the canned Apollo fixture (SUDARE_FIXTURE=1 dev/test mode).
+pub fn fixture_mode_summary() -> String {
+    summarize(&apollo_fixture().monitors())
 }
 
 #[cfg(test)]
@@ -111,6 +174,59 @@ mod tests {
                 assert!(cur.width > 0 && cur.height > 0);
             }
         }
+    }
+
+    fn mon(id: &str, primary: bool, cur: Option<Mode>) -> MonitorInfo {
+        MonitorInfo { id: id.to_string(), primary, current: cur, modes: vec![] }
+    }
+
+    #[test]
+    fn dedupe_sort_modes_orders_largest_first() {
+        let out = dedupe_sort_modes(vec![
+            Mode { width: 1920, height: 1080, refresh_hz: 60 },
+            Mode { width: 3840, height: 2160, refresh_hz: 60 },
+            Mode { width: 3840, height: 2160, refresh_hz: 240 },
+            Mode { width: 3840, height: 2160, refresh_hz: 240 },
+            Mode { width: 0, height: 0, refresh_hz: 0 },
+        ]);
+        assert_eq!(
+            out,
+            vec![
+                Mode { width: 3840, height: 2160, refresh_hz: 240 },
+                Mode { width: 3840, height: 2160, refresh_hz: 60 },
+                Mode { width: 1920, height: 1080, refresh_hz: 60 },
+            ]
+        );
+    }
+
+    #[test]
+    fn summarize_handles_monitor_off_and_fallback() {
+        // monitor off / nothing enumerated
+        assert_eq!(summarize(&[]), "no displays");
+        // 640x480 fallback enumeration (cold boot, display not yet up)
+        let fb = vec![mon(
+            r"\\.\DISPLAY1",
+            true,
+            Some(Mode { width: 640, height: 480, refresh_hz: 60 }),
+        )];
+        assert_eq!(summarize(&fb), r"\\.\DISPLAY1 640x480@60 (1 monitor)");
+        // primary wins over first-listed
+        let two = vec![
+            mon(r"\\.\DISPLAY2", false, Some(Mode { width: 1920, height: 1080, refresh_hz: 60 })),
+            mon(r"\\.\DISPLAY1", true, Some(Mode { width: 3840, height: 2160, refresh_hz: 240 })),
+        ];
+        assert_eq!(summarize(&two), r"\\.\DISPLAY1 3840x2160@240 (2 monitors)");
+    }
+
+    #[test]
+    fn fixture_mirrors_apollo_topology() {
+        let f = apollo_fixture();
+        let ms = f.monitors();
+        assert_eq!(ms.len(), 2);
+        let primary = ms.iter().find(|m| m.primary).expect("fixture has primary");
+        let cur = primary.current.expect("fixture current");
+        assert!(primary.modes.contains(&cur), "current mode must be offered");
+        assert_eq!(fixture_mode_summary(), r"\\.\DISPLAY1 3840x2160@240 (2 monitors)");
     }
 
     #[test]
