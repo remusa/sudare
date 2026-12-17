@@ -948,12 +948,17 @@ fn main() {
             // Reveal without activating: the same invariant as the watcher.
             reveal.show();
         });
-        let results =
-            display_core::spawn_hotkey_listener(hotkey_bindings(&settings::load().0), on_hotkey);
+        let bindings = hotkey_bindings(&settings::load().0);
+        // Chord text in the status line, so a rebind can be confirmed by eye.
+        let chords: std::collections::HashMap<String, String> = bindings
+            .iter()
+            .map(|(name, chord)| (name.clone(), chord.to_string()))
+            .collect();
+        let results = display_core::spawn_hotkey_listener(bindings, on_hotkey);
         let status = results
             .iter()
             .map(|(name, r)| match r {
-                Ok(()) => format!("{name}=ok"),
+                Ok(()) => format!("{name}={}=ok", chords[name]),
                 Err(e) => format!("{name}=FAIL({e})"),
             })
             .collect::<Vec<_>>()
@@ -1091,6 +1096,14 @@ fn main() {
                     eprintln!("sudare: pinned={p}");
                 }
                 "status" => eprintln!("sudare: visible={}", commands.is_visible()),
+                "hotkeys" => {
+                    // Round-trip the app-thread status back out (same Arc pattern
+                    // as the pin command).
+                    let out = Arc::new(Mutex::new(String::new()));
+                    let out_in = out.clone();
+                    commands.update(move |s, _| *out_in.lock().unwrap() = s.hotkey_status.clone());
+                    eprintln!("sudare: hotkeys {}", out.lock().unwrap());
+                }
                 other if other == "profile list" => {
                     let names: Vec<String> =
                         settings::load().0.profiles.keys().cloned().collect();
@@ -1113,7 +1126,7 @@ fn main() {
                     commands.show();
                 }
                 other => eprintln!(
-                    "sudare: unknown command {other:?} (status | monitors | brightness [pct] | apply WxH@Hz | hdr on|off | hotkey <name> <chord> | profile <name> | profile save <name> | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit)"
+                    "sudare: unknown command {other:?} (status | monitors | brightness [pct] | apply WxH@Hz | hdr on|off | hotkey <name> <chord> | hotkeys | profile <name> | profile save <name> | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit)"
                 ),
             }
         }
