@@ -223,7 +223,16 @@ impl DisplayBackend for WindowsBackend {
 
     fn brightness(&self, monitor_id: &str) -> Result<Option<u32>, String> {
         with_physical_monitor(monitor_id, |h| {
-            Ok(read_brightness_raw(h).map(|(min, cur, max)| super::brightness_percent(cur, min, max)))
+            // DDC reads intermittently fail on real panels (a successful set
+            // can be followed by a FALSE read); retry before concluding the
+            // panel has no control.
+            for _ in 0..3 {
+                if let Some((min, cur, max)) = read_brightness_raw(h) {
+                    return Ok(Some(super::brightness_percent(cur, min, max)));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(None)
         })
     }
 
