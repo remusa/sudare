@@ -13,6 +13,7 @@
 
 // Platform display calls go through display-core (crates/display-core); unsafe stays there.
 
+mod power;
 mod settings;
 
 use std::io::BufRead;
@@ -61,6 +62,13 @@ struct State {
     apply_msg: String,
     /// RegisterHotKey results ("gaming=ok office=FAIL(...)"), empty when off.
     hotkey_status: String,
+    /// AC sleep/display-off timeouts (None when unreadable).
+    sleep: Option<power::SleepSettings>,
+    /// Standby value at startup: the Restore target.
+    sleep_original: Option<u32>,
+    /// Armed change waiting for Confirm; nothing is written while this is set.
+    pending_sleep: Option<u32>,
+    sleep_msg: String,
 }
 
 /// Dev/test fixture mode: canned Apollo topology instead of hardware, so
@@ -106,6 +114,58 @@ fn make_primary(id: &str) -> Result<(), String> {
         display_core::fixture_make_primary(id)
     } else {
         display_core::make_primary(id)
+    }
+}
+
+fn sleep_settings() -> Result<power::SleepSettings, String> {
+    if fixture_enabled() {
+        // Canned, apollo-shaped: 15 min standby, 10 min screen off.
+        return Ok(power::SleepSettings { standby_min: 15, display_off_min: 10 });
+    }
+    power::read()
+}
+
+fn set_standby(min: u32) -> Result<(), String> {
+    if fixture_enabled() {
+        return Ok(());
+    }
+    power::write_standby(min)
+}
+
+/// Arm a standby change. Nothing is written until Confirm.
+fn arm_sleep(s: &mut State, delta: i32) {
+    let Some(sl) = s.sleep else { return };
+    let next = (sl.standby_min as i64 + delta as i64).clamp(0, 24 * 60) as u32;
+    s.pending_sleep = Some(next);
+    s.sleep_msg = format!(
+        "set standby to {next} min? (now {} min) — press Confirm",
+        sl.standby_min
+    );
+}
+
+fn confirm_sleep(s: &mut State) {
+    let Some(next) = s.pending_sleep.take() else { return };
+    match set_standby(next) {
+        Ok(()) => {
+            if let Some(sl) = &mut s.sleep {
+                sl.standby_min = next;
+            }
+            s.sleep_msg = format!("standby set to {next} min (AC)");
+        }
+        Err(e) => s.sleep_msg = e,
+    }
+}
+
+fn restore_sleep(s: &mut State) {
+    let Some(orig) = s.sleep_original else { return };
+    match set_standby(orig) {
+        Ok(()) => {
+            if let Some(sl) = &mut s.sleep {
+                sl.standby_min = orig;
+            }
+            s.sleep_msg = format!("standby restored to {orig} min (AC)");
+        }
+        Err(e) => s.sleep_msg = e,
     }
 }
 
@@ -271,6 +331,7 @@ fn init() -> State {
             m.modes.iter().position(|x| *x == cur)
         })
         .unwrap_or(0);
+    let sleep = sleep_settings().ok();
     State {
         mode: mode_summary(),
         changes: 0,
@@ -286,6 +347,10 @@ fn init() -> State {
         mode_idx,
         apply_msg: String::new(),
         hotkey_status: String::new(),
+        sleep,
+        sleep_original: sleep.map(|s| s.standby_min),
+        pending_sleep: None,
+        sleep_msg: String::new(),
     }
 }
 
@@ -392,6 +457,35 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .key("hotkeys")
             .font(type_::BODY)
             .color(t.text_secondary),
+        )
+        .child(
+            // System sleep: current values first; a change is armed then
+            // confirmed, and the startup value stays one Restore away (#893).
+            row()
+                .key("sleep-row")
+                .gap(space::S2)
+                .child(
+                    text(match s.sleep {
+                        Some(sl) => format!(
+                            "sleep (AC): standby {} min, screen off {} min",
+                            sl.standby_min, sl.display_off_min
+                        ),
+                        None => "sleep (AC): unavailable".to_string(),
+                    })
+                    .key("sleep")
+                    .font(type_::BODY)
+                    .color(t.text_secondary),
+                )
+                .child(button("sleep-dec", "-15", t, |s, _| arm_sleep(s, -15)))
+                .child(button("sleep-inc", "+15", t, |s, _| arm_sleep(s, 15)))
+                .child(button("sleep-apply", "Confirm", t, |s, _| confirm_sleep(s)))
+                .child(button("sleep-restore", "Restore", t, |s, _| restore_sleep(s))),
+        )
+        .child(
+            text(s.sleep_msg.clone())
+                .key("sleep-msg")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
         )
         .child(
             col()

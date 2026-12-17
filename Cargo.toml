@@ -18,6 +18,13 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "62d28a389b5c0dda28a37
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_System_Power",
+  "Win32_System_Registry",
+] }
+
 # Rune external-consumption rule: every patch at the same rev as the rune dep.
 # Verify when bumping: `git show <rev>:Cargo.toml` patch list must match.
 [patch.crates-io]
