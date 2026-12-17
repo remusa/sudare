@@ -248,29 +248,46 @@ impl DisplayBackend for WindowsBackend {
             }
         })
     }
+
+    fn contrast(&self, monitor_id: &str) -> Result<Option<u32>, String> {
+        with_physical_monitor(monitor_id, |h| {
+            for _ in 0..3 {
+                if let Some((min, cur, max)) = read_vcp_raw(h, VCP_CONTRAST) {
+                    return Ok(Some(super::brightness_percent(cur, min, max)));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(None)
+        })
+    }
+
+    fn set_contrast(&self, monitor_id: &str, percent: u32) -> Result<(), String> {
+        with_physical_monitor(monitor_id, |h| {
+            let (min, _, max) = read_vcp_raw(h, VCP_CONTRAST)
+                .ok_or_else(|| format!("{monitor_id} has no DDC contrast control"))?;
+            let raw = super::brightness_raw(percent, min, max);
+            if write_vcp_raw(h, VCP_CONTRAST, raw) {
+                Ok(())
+            } else {
+                Err(format!("writing contrast failed on {monitor_id}"))
+            }
+        })
+    }
 }
 
-/// MCCS VCP code for panel brightness.
+/// MCCS VCP codes for the panel controls we drive.
 const VCP_BRIGHTNESS: u8 = 0x10;
+const VCP_CONTRAST: u8 = 0x12;
 
 /// Raw (min, current, max) brightness; `GetMonitorBrightness` first, then the
-/// generic VCP 0x10 query because some panels answer one but not the other.
+/// generic VCP query because some panels answer one but not the other.
 fn read_brightness_raw(h: windows::Win32::Foundation::HANDLE) -> Option<(u32, u32, u32)> {
     let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
     // SAFETY: h is a live physical monitor handle; out-params are valid.
     if unsafe { GetMonitorBrightness(h, &mut min, &mut cur, &mut max) } != 0 {
         return Some((min, cur, max));
     }
-    let mut code_type = MC_VCP_CODE_TYPE(0);
-    let (mut vcur, mut vmax) = (0u32, 0u32);
-    // SAFETY: same live handle; out-params valid. VCP brightness is absolute, min is 0.
-    if unsafe {
-        GetVCPFeatureAndVCPFeatureReply(h, VCP_BRIGHTNESS, Some(&mut code_type), &mut vcur, Some(&mut vmax))
-    } != 0
-    {
-        return Some((0, vcur, vmax));
-    }
-    None
+    read_vcp_raw(h, VCP_BRIGHTNESS)
 }
 
 /// Write raw brightness; same two-step fallback as the read.
@@ -279,8 +296,26 @@ fn write_brightness_raw(h: windows::Win32::Foundation::HANDLE, raw: u32) -> bool
     if unsafe { SetMonitorBrightness(h, raw) } != 0 {
         return true;
     }
-    // SAFETY: same live handle.
-    (unsafe { SetVCPFeature(h, VCP_BRIGHTNESS, raw) }) != 0
+    write_vcp_raw(h, VCP_BRIGHTNESS, raw)
+}
+
+/// Generic MCCS VCP read: (0, current, max) or None when the panel refuses.
+fn read_vcp_raw(h: windows::Win32::Foundation::HANDLE, code: u8) -> Option<(u32, u32, u32)> {
+    let mut code_type = MC_VCP_CODE_TYPE(0);
+    let (mut cur, mut max) = (0u32, 0u32);
+    // SAFETY: h is a live handle; out-params valid. VCP values are absolute, min is 0.
+    if unsafe {
+        GetVCPFeatureAndVCPFeatureReply(h, code, Some(&mut code_type), &mut cur, Some(&mut max))
+    } != 0
+    {
+        return Some((0, cur, max));
+    }
+    None
+}
+
+fn write_vcp_raw(h: windows::Win32::Foundation::HANDLE, code: u8, raw: u32) -> bool {
+    // SAFETY: h is a live handle; raw is inside the panel's range for this code.
+    (unsafe { SetVCPFeature(h, code, raw) }) != 0
 }
 
 /// HMONITOR of the monitor whose GDI name is `id`.

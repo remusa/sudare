@@ -150,6 +150,19 @@ pub trait DisplayBackend: Send + Sync {
         let _ = (monitor_id, percent);
         Err("brightness control is not supported on this platform yet".to_string())
     }
+
+    /// Monitor contrast in percent (DDC/CI VCP 0x12); `None` when unsupported.
+    /// Default: unsupported.
+    fn contrast(&self, monitor_id: &str) -> Result<Option<u32>, String> {
+        let _ = monitor_id;
+        Err("contrast control is not supported on this platform yet".to_string())
+    }
+
+    /// Set monitor contrast in percent. Default: unsupported.
+    fn set_contrast(&self, monitor_id: &str, percent: u32) -> Result<(), String> {
+        let _ = (monitor_id, percent);
+        Err("contrast control is not supported on this platform yet".to_string())
+    }
 }
 
 // -- Profiles ----------------------------------------------------------------
@@ -399,9 +412,19 @@ impl DisplayBackend for FixtureBackend {
         FIXTURE_BRIGHTNESS.store(percent.min(100), std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
+
+    fn contrast(&self, _monitor_id: &str) -> Result<Option<u32>, String> {
+        Ok(Some(FIXTURE_CONTRAST.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+
+    fn set_contrast(&self, _monitor_id: &str, percent: u32) -> Result<(), String> {
+        FIXTURE_CONTRAST.store(percent.min(100), std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 static FIXTURE_BRIGHTNESS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(60);
+static FIXTURE_CONTRAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(50);
 
 /// Two-monitor fixture: primary 4K240 + secondary 1080p60.
 pub fn sample_fixture() -> FixtureBackend {
@@ -512,6 +535,16 @@ pub fn brightness(monitor_id: &str) -> Result<Option<u32>, String> {
 /// Set a monitor's brightness (percent) on the real backend.
 pub fn set_brightness(monitor_id: &str, percent: u32) -> Result<(), String> {
     backend().set_brightness(monitor_id, percent)
+}
+
+/// Read a monitor's contrast (percent) on the real backend.
+pub fn contrast(monitor_id: &str) -> Result<Option<u32>, String> {
+    backend().contrast(monitor_id)
+}
+
+/// Set a monitor's contrast (percent) on the real backend.
+pub fn set_contrast(monitor_id: &str, percent: u32) -> Result<(), String> {
+    backend().set_contrast(monitor_id, percent)
 }
 
 /// Brightness helpers; `min`/`max` are the panel's own raw range.
@@ -768,6 +801,14 @@ mod tests {
         // Degenerate range must not divide by zero.
         assert_eq!(brightness_percent(5, 5, 5), 100);
         assert_eq!(brightness_raw(5, 5, 5), 5);
+    }
+
+    #[test]
+    fn fixture_contrast_roundtrips() {
+        let fb = sample_fixture();
+        fb.set_contrast("\\\\.\\DISPLAY1", 35).unwrap();
+        assert_eq!(fb.contrast("\\\\.\\DISPLAY1").unwrap(), Some(35));
+        fb.set_contrast("\\\\.\\DISPLAY1", 50).unwrap();
     }
 
     #[test]

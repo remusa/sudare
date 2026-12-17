@@ -64,6 +64,8 @@ struct State {
     mode_idx: usize,
     /// DDC/CI brightness (percent) of the selected monitor; None = no control.
     brightness: Option<u32>,
+    /// DDC/CI contrast (percent) of the selected monitor; None = no control.
+    contrast: Option<u32>,
     apply_msg: String,
     /// RegisterHotKey results ("gaming=ok office=FAIL(...)"), empty when off.
     hotkey_status: String,
@@ -142,6 +144,29 @@ fn set_brightness(id: &str, pct: u32) -> Result<(), String> {
     }
 }
 
+fn contrast_of(id: &str) -> Option<u32> {
+    let r = if fixture_enabled() {
+        display_core::sample_fixture().contrast(id)
+    } else {
+        display_core::contrast(id)
+    };
+    match r {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("sudare: contrast {e}");
+            None
+        }
+    }
+}
+
+fn set_contrast(id: &str, pct: u32) -> Result<(), String> {
+    if fixture_enabled() {
+        display_core::sample_fixture().set_contrast(id, pct)
+    } else {
+        display_core::set_contrast(id, pct)
+    }
+}
+
 /// Step the selected monitor's brightness; applies immediately (a brightness
 /// change is expected to be live, unlike a mode switch which re-detects).
 fn adjust_brightness(s: &mut State, delta: i32) {
@@ -153,6 +178,20 @@ fn adjust_brightness(s: &mut State, delta: i32) {
         Ok(()) => {
             s.brightness = Some(next);
             s.apply_msg = format!("brightness {next}% on {id}");
+        }
+        Err(e) => s.apply_msg = e,
+    }
+}
+
+fn adjust_contrast(s: &mut State, delta: i32) {
+    let Some(m) = s.monitors.get(s.selected) else { return };
+    let id = m.id.clone();
+    let now = s.contrast.unwrap_or(50) as i32;
+    let next = (now + delta).clamp(0, 100) as u32;
+    match set_contrast(&id, next) {
+        Ok(()) => {
+            s.contrast = Some(next);
+            s.apply_msg = format!("contrast {next}% on {id}");
         }
         Err(e) => s.apply_msg = e,
     }
@@ -383,6 +422,7 @@ fn init() -> State {
         .unwrap_or(0);
     let sleep = sleep_settings().ok();
     let brightness = monitors.first().and_then(|m| brightness_of(&m.id));
+    let contrast = monitors.first().and_then(|m| contrast_of(&m.id));
     // Chord rows start from the effective binding (saved text if it parses,
     // else the default) so the UI never shows a chord that is not in force.
     let mut hotkeys = settings.hotkeys.clone();
@@ -412,6 +452,7 @@ fn init() -> State {
         selected: 0,
         mode_idx,
         brightness,
+        contrast,
         apply_msg: String::new(),
         hotkey_status: String::new(),
         hotkeys,
@@ -629,6 +670,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             s.apply_msg.clear();
                             let id = s.monitors.get(i).map(|m| m.id.clone());
                             s.brightness = id.as_deref().and_then(brightness_of);
+                            s.contrast = id.as_deref().and_then(contrast_of);
                         })
                         .child(text(label).font(type_::LABEL).color(t.text))
                 })),
@@ -720,7 +762,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ),
         )
         .child(
-            // DDC/CI brightness of the selected monitor (#894); applies live.
+            // DDC/CI brightness + contrast of the selected monitor; apply live.
             row()
                 .key("brightness-row")
                 .gap(space::S2)
@@ -735,6 +777,22 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 )
                 .child(button("brightness-dec", "-10", t, |s, _| adjust_brightness(s, -10)))
                 .child(button("brightness-inc", "+10", t, |s, _| adjust_brightness(s, 10))),
+        )
+        .child(
+            row()
+                .key("contrast-row")
+                .gap(space::S2)
+                .child(
+                    text(match s.contrast {
+                        Some(c) => format!("contrast: {c}%"),
+                        None => "contrast: no DDC control".to_string(),
+                    })
+                    .key("contrast")
+                    .font(type_::BODY)
+                    .color(t.text_secondary),
+                )
+                .child(button("contrast-dec", "-10", t, |s, _| adjust_contrast(s, -10)))
+                .child(button("contrast-inc", "+10", t, |s, _| adjust_contrast(s, 10))),
         )
         .child(
             row()
@@ -1054,6 +1112,23 @@ fn main() {
                         ),
                     }
                 }
+                "contrast" => {
+                    for m in monitors() {
+                        eprintln!("sudare: {} contrast={:?}", m.id, contrast_of(&m.id));
+                    }
+                }
+                other if other.starts_with("contrast ") => {
+                    match other[9..].trim().parse::<u32>() {
+                        Ok(pct) => match monitors().into_iter().find(|m| m.primary).map(|m| m.id) {
+                            Some(id) => match set_contrast(&id, pct) {
+                                Ok(()) => eprintln!("sudare: contrast {}% on {id}", pct.min(100)),
+                                Err(e) => eprintln!("sudare: contrast failed: {e}"),
+                            },
+                            None => eprintln!("sudare: no primary monitor"),
+                        },
+                        Err(_) => eprintln!("sudare: bad contrast {:?} (want 0-100)", &other[9..]),
+                    }
+                }
                 other if other.starts_with("hdr ") => {
                     let enable = matches!(&other[4..], "on" | "1" | "true");
                     let target = monitors().into_iter().find(|m| m.primary).map(|m| m.id);
@@ -1135,7 +1210,7 @@ fn main() {
                     commands.show();
                 }
                 other => eprintln!(
-                    "sudare: unknown command {other:?} (status | monitors | brightness [pct] | apply WxH@Hz | hdr on|off | hotkey <name> <chord> | hotkeys | profile <name> | profile save <name> | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit)"
+                    "sudare: unknown command {other:?} (status | monitors | brightness [pct] | contrast [pct] | apply WxH@Hz | hdr on|off | hotkey <name> <chord> | hotkeys | profile <name> | profile save <name> | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit)"
                 ),
             }
         }

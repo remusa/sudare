@@ -15,10 +15,12 @@ pub struct SleepSettings {
 }
 
 /// Firmware/OS values are in seconds; the UI talks minutes.
+#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows backend and tests
 pub fn secs_to_min(secs: u32) -> u32 {
     secs / 60
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn min_to_secs(min: u32) -> u32 {
     min.saturating_mul(60)
 }
