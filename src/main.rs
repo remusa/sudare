@@ -25,7 +25,8 @@ use std::sync::{Arc, Mutex};
 
 use rune::tok::{self, radius, space, type_};
 use rune::{
-    App, Cx, El, Key, KeyEvent, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, col, row, text,
+    App, Cx, Drag, El, Key, KeyEvent, Phase, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, col,
+    row, text,
 };
 
 const APP_ID: &str = "dev.remusa.sudare";
@@ -96,6 +97,8 @@ struct State {
     audio_default: Option<String>,
     /// A profile apply waiting to be kept; it reverts when the timer expires.
     confirm: Option<Confirm>,
+    /// A slider gesture in flight: its value shows until the release commits it.
+    drag: Option<DragState>,
     /// The mode list is expanded (it is long; collapsed by default).
     modes_open: bool,
     /// Diagnostics block expanded (hidden by default).
@@ -111,6 +114,22 @@ struct Confirm {
     deadline: f64,
     /// Whole seconds left, refreshed by `poll` for the countdown.
     left: u32,
+}
+
+/// A slider gesture in flight: only the shown value moves while dragging,
+/// because a DDC write takes tens of milliseconds and a drag moves per pixel.
+struct DragState {
+    knob: Knob,
+    value: u32,
+}
+
+/// Which control a slider drives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Knob {
+    Brightness,
+    Contrast,
+    Volume,
+    Standby,
 }
 
 /// Seconds a profile apply waits for Keep before reverting.
@@ -307,10 +326,14 @@ fn set_contrast(id: &str, pct: u32) -> Result<(), String> {
 /// Step the selected monitor's brightness; applies immediately (a brightness
 /// change is expected to be live, unlike a mode switch which re-detects).
 fn adjust_brightness(s: &mut State, delta: i32) {
+    let now = s.brightness.unwrap_or(50) as i32;
+    set_brightness_now(s, (now + delta).clamp(0, 100) as u32);
+}
+
+/// Write one brightness value (the slider's commit).
+fn set_brightness_now(s: &mut State, next: u32) {
     let Some(m) = s.monitors.get(s.selected) else { return };
     let id = m.id.clone();
-    let now = s.brightness.unwrap_or(50) as i32;
-    let next = (now + delta).clamp(0, 100) as u32;
     match set_brightness(&id, next) {
         Ok(()) => {
             s.brightness = Some(next);
@@ -321,10 +344,14 @@ fn adjust_brightness(s: &mut State, delta: i32) {
 }
 
 fn adjust_contrast(s: &mut State, delta: i32) {
+    let now = s.contrast.unwrap_or(50) as i32;
+    set_contrast_now(s, (now + delta).clamp(0, 100) as u32);
+}
+
+/// Write one contrast value (the slider's commit).
+fn set_contrast_now(s: &mut State, next: u32) {
     let Some(m) = s.monitors.get(s.selected) else { return };
     let id = m.id.clone();
-    let now = s.contrast.unwrap_or(50) as i32;
-    let next = (now + delta).clamp(0, 100) as u32;
     match set_contrast(&id, next) {
         Ok(()) => {
             s.contrast = Some(next);
@@ -380,14 +407,21 @@ fn write_vcp(id: &str, code: u8, raw: u32) -> Result<(), String> {
 /// Step the selected monitor's volume; discrete +10 steps, so no debounce is
 /// needed (a slider would need one).
 fn adjust_volume(s: &mut State, delta: i32) {
-    let Some(m) = s.monitors.get(s.selected) else { return };
-    let id = m.id.clone();
     let Some((cur, max)) = s.volume else {
         s.apply_msg = "volume: no DDC control".to_string();
         return;
     };
-    let pct = display_core::vcp_percent(cur, max) as i32;
-    let next = (pct + delta).clamp(0, 100) as u32;
+    set_volume_now(s, (display_core::vcp_percent(cur, max) as i32 + delta).clamp(0, 100) as u32);
+}
+
+/// Write one volume percentage (the slider's commit).
+fn set_volume_now(s: &mut State, next: u32) {
+    let Some(m) = s.monitors.get(s.selected) else { return };
+    let id = m.id.clone();
+    let Some((_, max)) = s.volume else {
+        s.apply_msg = "volume: no DDC control".to_string();
+        return;
+    };
     let raw = display_core::vcp_raw(next, max);
     match write_vcp(&id, display_core::vcp::VOLUME, raw) {
         Ok(()) => {
@@ -442,6 +476,23 @@ fn confirm_sleep(s: &mut State) {
             s.sleep_msg = format!("standby set to {next} min (AC)");
         }
         Err(e) => s.sleep_msg = e,
+    }
+}
+
+/// Apply a slider's value once the drag is released.
+fn commit_knob(s: &mut State, knob: Knob, value: u32) {
+    match knob {
+        Knob::Brightness => set_brightness_now(s, value),
+        Knob::Contrast => set_contrast_now(s, value),
+        Knob::Volume => set_volume_now(s, value),
+        // Sleep is only armed here: Confirm still does the one real write.
+        Knob::Standby => {
+            s.pending_sleep = Some(value);
+            s.sleep_msg = format!(
+                "set standby to {value} min? (now {} min) - press Confirm",
+                s.sleep.map(|sl| sl.standby_min).unwrap_or(0)
+            );
+        }
     }
 }
 
@@ -881,6 +932,7 @@ fn init() -> State {
         pending_sleep: None,
         sleep_msg: String::new(),
         profiles,
+        drag: None,
         modes_open: false,
         details_open: false,
         audio_endpoints,
@@ -991,8 +1043,48 @@ fn toggle(
         .child(track.child(rune::el().w(16.0).h(16.0).radius(8.0).fill(t.knob)))
 }
 
+/// A horizontal 0..=max slider. Dragging moves only the shown value; the
+/// release commits it (a DDC write takes tens of milliseconds, far too slow
+/// to run per pixel).
+fn slider(key: &str, knob: Knob, value: Option<u32>, max: u32, t: tok::Theme) -> El {
+    const W: f32 = 200.0;
+    let frac = value.map(|v| v.min(max) as f32 / max.max(1) as f32).unwrap_or(0.0);
+    row()
+        .key(format!("{key}-track"))
+        .w(W)
+        .h(18.0)
+        .radius(9.0)
+        .fill(t.control_track)
+        .on_drag(move |s: &mut State, d: &mut Drag, _tx: &mut Tx| {
+            if d.w <= 0.0 {
+                return;
+            }
+            let v = ((d.x / d.w).clamp(0.0, 1.0) * max as f32).round() as u32;
+            if d.phase == Phase::Up {
+                s.drag = None;
+                if !d.cancelled() {
+                    commit_knob(s, knob, v);
+                }
+            } else {
+                s.drag = Some(DragState { knob, value: v });
+            }
+        })
+        .child(
+            row()
+                .w((frac * W).max(2.0))
+                .h(18.0)
+                .radius(9.0)
+                .fill(if value.is_some() { t.indicator } else { t.control_off }),
+        )
+}
+
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = tok::theme(cx.system_dark());
+    // A slider shows the in-flight drag value, else the live one.
+    let shown = |knob: Knob, current: Option<u32>| match &s.drag {
+        Some(d) if d.knob == knob => Some(d.value),
+        _ => current,
+    };
     // Modes of the selected monitor, cloned so the row closures can be 'static.
     let modes: Vec<display_core::Mode> = s
         .monitors
@@ -1281,6 +1373,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .color(t.text_secondary),
                         )
                         .child(button("brightness-dec", "-10", t, |s, _| adjust_brightness(s, -10)))
+                        .child(slider("brightness", Knob::Brightness, shown(Knob::Brightness, s.brightness), 100, t))
                         .child(button("brightness-inc", "+10", t, |s, _| adjust_brightness(s, 10))),
                 ),
                 field(
@@ -1298,6 +1391,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .color(t.text_secondary),
                         )
                         .child(button("contrast-dec", "-10", t, |s, _| adjust_contrast(s, -10)))
+                        .child(slider("contrast", Knob::Contrast, shown(Knob::Contrast, s.contrast), 100, t))
                         .child(button("contrast-inc", "+10", t, |s, _| adjust_contrast(s, 10))),
                 ),
                 field(
@@ -1317,6 +1411,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .color(t.text_secondary),
                         )
                         .child(button("volume-dec", "-10", t, |s, _| adjust_volume(s, -10)))
+                        .child(slider(
+                            "volume",
+                            Knob::Volume,
+                            shown(Knob::Volume, s.volume.map(|(c, m)| display_core::vcp_percent(c, m))),
+                            100,
+                            t,
+                        ))
                         .child(button("volume-inc", "+10", t, |s, _| adjust_volume(s, 10))),
                 ),
                 // Read-only here: an input switch can blank the screen, so those
@@ -1390,6 +1491,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .color(t.text_secondary),
                         )
                         .child(button("sleep-dec", "-15", t, |s, _| arm_sleep(s, -15)))
+                        .child(slider(
+                            "sleep",
+                            Knob::Standby,
+                            shown(
+                                Knob::Standby,
+                                s.pending_sleep.or_else(|| s.sleep.map(|sl| sl.standby_min)),
+                            ),
+                            120,
+                            t,
+                        ))
                         .child(button("sleep-inc", "+15", t, |s, _| arm_sleep(s, 15)))
                         .child(button("sleep-apply", "Confirm", t, |s, _| confirm_sleep(s)))
                         .child(button("sleep-restore", "Restore", t, |s, _| restore_sleep(s))),
