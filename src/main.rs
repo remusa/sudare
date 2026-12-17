@@ -340,6 +340,12 @@ fn button(
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = tok::theme(cx.system_dark());
+    // Modes of the selected monitor, cloned so the row closures can be 'static.
+    let modes: Vec<display_core::Mode> = s
+        .monitors
+        .get(s.selected)
+        .map(|m| m.modes.clone())
+        .unwrap_or_default();
     col()
         .key("window")
         .fill(t.bg)
@@ -412,6 +418,30 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 })),
         )
         .child(
+            // Every driver mode of the selected monitor; click to select, Apply
+            // commits. A list, not a slider: modes are an enumeration (Rune
+            // ships no slider widget anyway).
+            col()
+                .key("mode-list")
+                .h(150.0)
+                .scroll(rune::ScrollSpec::default())
+                .gap(space::S1)
+                .children(modes.into_iter().enumerate().map(|(j, mode)| {
+                    let active = j == s.mode_idx;
+                    row()
+                        .key(format!("mode-{j}"))
+                        .role("button")
+                        .label(mode.to_string())
+                        .h(22.0)
+                        .px(space::S2)
+                        .center()
+                        .radius(radius::SM)
+                        .fill(if active { t.indicator } else { t.card })
+                        .on_press(move |s: &mut State, _tx: &mut Tx| s.mode_idx = j)
+                        .child(text(mode.to_string()).font(type_::LABEL).color(t.text))
+                })),
+        )
+        .child(
             row()
                 .key("apply-row")
                 .gap(space::S2)
@@ -426,18 +456,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .font(type_::BODY)
                     .color(t.text_secondary),
                 )
-                .child(button("mode-prev", "◀", t, |s, _| {
-                    let n = s.monitors.get(s.selected).map(|m| m.modes.len()).unwrap_or(0);
-                    if n > 0 {
-                        s.mode_idx = (s.mode_idx + n - 1) % n;
-                    }
-                }))
-                .child(button("mode-next", "▶", t, |s, _| {
-                    let n = s.monitors.get(s.selected).map(|m| m.modes.len()).unwrap_or(0);
-                    if n > 0 {
-                        s.mode_idx = (s.mode_idx + 1) % n;
-                    }
-                }))
                 .child(button("apply-mode", "Apply", t, |s, _| {
                     // Win32 ChangeDisplaySettingsExW is synchronous; it can
                     // stall briefly during the switch. Move off-thread when
