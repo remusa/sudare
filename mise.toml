@@ -1,0 +1,5 @@
+# Per-repo toolchain pins: `mise install` gets everything into mise's own
+# store instead of touching the global rustup/mise scope. Keep the version in
+# sync with rust-toolchain.toml (what rustup and CI read).
+[tools]
+rust = "1.99.1"
