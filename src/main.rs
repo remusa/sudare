@@ -1102,7 +1102,16 @@ fn main() {
                     let out = Arc::new(Mutex::new(String::new()));
                     let out_in = out.clone();
                     commands.update(move |s, _| *out_in.lock().unwrap() = s.hotkey_status.clone());
-                    eprintln!("sudare: hotkeys {}", out.lock().unwrap());
+                    // update() is queued on the app thread; wait briefly for it.
+                    let mut msg = String::new();
+                    for _ in 0..50 {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        msg = out.lock().unwrap().clone();
+                        if !msg.is_empty() {
+                            break;
+                        }
+                    }
+                    eprintln!("sudare: hotkeys {msg}");
                 }
                 other if other == "profile list" => {
                     let names: Vec<String> =
