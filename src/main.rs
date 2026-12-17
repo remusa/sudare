@@ -16,6 +16,9 @@
 mod power;
 mod settings;
 
+// Trait methods on the backends (brightness on the fixture, for instance).
+use display_core::DisplayBackend;
+
 use std::io::BufRead;
 use std::sync::{Arc, Mutex};
 
@@ -59,6 +62,8 @@ struct State {
     monitors: Vec<display_core::MonitorInfo>,
     selected: usize,
     mode_idx: usize,
+    /// DDC/CI brightness (percent) of the selected monitor; None = no control.
+    brightness: Option<u32>,
     apply_msg: String,
     /// RegisterHotKey results ("gaming=ok office=FAIL(...)"), empty when off.
     hotkey_status: String,
@@ -106,6 +111,45 @@ fn set_hdr(id: &str, enable: bool) -> Result<(), String> {
         display_core::fixture_set_hdr(id, enable)
     } else {
         display_core::set_hdr(id, enable)
+    }
+}
+
+fn brightness_of(id: &str) -> Option<u32> {
+    let r = if fixture_enabled() {
+        display_core::apollo_fixture().brightness(id)
+    } else {
+        display_core::brightness(id)
+    };
+    match r {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("sudare: brightness {e}");
+            None
+        }
+    }
+}
+
+fn set_brightness(id: &str, pct: u32) -> Result<(), String> {
+    if fixture_enabled() {
+        display_core::apollo_fixture().set_brightness(id, pct)
+    } else {
+        display_core::set_brightness(id, pct)
+    }
+}
+
+/// Step the selected monitor's brightness; applies immediately (a brightness
+/// change is expected to be live, unlike a mode switch which re-detects).
+fn adjust_brightness(s: &mut State, delta: i32) {
+    let Some(m) = s.monitors.get(s.selected) else { return };
+    let id = m.id.clone();
+    let now = s.brightness.unwrap_or(50) as i32;
+    let next = (now + delta).clamp(0, 100) as u32;
+    match set_brightness(&id, next) {
+        Ok(()) => {
+            s.brightness = Some(next);
+            s.apply_msg = format!("brightness {next}% on {id}");
+        }
+        Err(e) => s.apply_msg = e,
     }
 }
 
@@ -332,6 +376,7 @@ fn init() -> State {
         })
         .unwrap_or(0);
     let sleep = sleep_settings().ok();
+    let brightness = monitors.first().and_then(|m| brightness_of(&m.id));
     State {
         mode: mode_summary(),
         changes: 0,
@@ -345,6 +390,7 @@ fn init() -> State {
         monitors,
         selected: 0,
         mode_idx,
+        brightness,
         apply_msg: String::new(),
         hotkey_status: String::new(),
         sleep,
@@ -507,6 +553,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             s.selected = i;
                             s.mode_idx = 0;
                             s.apply_msg.clear();
+                            let id = s.monitors.get(i).map(|m| m.id.clone());
+                            s.brightness = id.as_deref().and_then(brightness_of);
                         })
                         .child(text(label).font(type_::LABEL).color(t.text))
                 })),
@@ -596,6 +644,23 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .font(type_::LABEL)
                         .color(t.text_secondary),
                 ),
+        )
+        .child(
+            // DDC/CI brightness of the selected monitor (#894); applies live.
+            row()
+                .key("brightness-row")
+                .gap(space::S2)
+                .child(
+                    text(match s.brightness {
+                        Some(b) => format!("brightness: {b}%"),
+                        None => "brightness: no DDC control".to_string(),
+                    })
+                    .key("brightness")
+                    .font(type_::BODY)
+                    .color(t.text_secondary),
+                )
+                .child(button("brightness-dec", "-10", t, |s, _| adjust_brightness(s, -10)))
+                .child(button("brightness-inc", "+10", t, |s, _| adjust_brightness(s, 10))),
         )
         .child(
             row()
@@ -873,6 +938,23 @@ fn main() {
                         );
                     }
                 }
+                "brightness" => {
+                    for m in monitors() {
+                        eprintln!("sudare: {} brightness={:?}", m.id, brightness_of(&m.id));
+                    }
+                }
+                other if other.starts_with("brightness ") => {
+                    match other[11..].trim().parse::<u32>() {
+                        Ok(pct) => match monitors().into_iter().find(|m| m.primary).map(|m| m.id) {
+                            Some(id) => match set_brightness(&id, pct) {
+                                Ok(()) => eprintln!("sudare: brightness {}% on {id}", pct.min(100)),
+                                Err(e) => eprintln!("sudare: brightness failed: {e}"),
+                            },
+                            None => eprintln!("sudare: no primary monitor"),
+                        },
+                        Err(_) => eprintln!("sudare: bad brightness {:?} (want 0-100)", &other[11..]),
+                    }
+                }
                 other if other.starts_with("hdr ") => {
                     let enable = matches!(&other[4..], "on" | "1" | "true");
                     let target = monitors().into_iter().find(|m| m.primary).map(|m| m.id);
@@ -937,7 +1019,7 @@ fn main() {
                     commands.show();
                 }
                 other => eprintln!(
-                    "sudare: unknown command {other:?} (status | monitors | apply WxH@Hz | hdr on|off | profile <name> | profile save <name> | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit)"
+                    "sudare: unknown command {other:?} (status | monitors | brightness [pct] | apply WxH@Hz | hdr on|off | profile <name> | profile save <name> | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit)"
                 ),
             }
         }

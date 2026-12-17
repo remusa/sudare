@@ -138,6 +138,20 @@ pub trait DisplayBackend: Send + Sync {
         let _ = monitor_id;
         Err("primary switching is not supported on this platform yet".to_string())
     }
+
+    /// Monitor brightness in percent (DDC/CI); `None` when the panel exposes
+    /// no brightness control (many TVs over HDMI). Default: unsupported.
+    fn brightness(&self, monitor_id: &str) -> Result<Option<u32>, String> {
+        let _ = monitor_id;
+        Err("brightness control is not supported on this platform yet".to_string())
+    }
+
+    /// Set monitor brightness in percent, mapped onto the panel's own range.
+    /// Default: unsupported.
+    fn set_brightness(&self, monitor_id: &str, percent: u32) -> Result<(), String> {
+        let _ = (monitor_id, percent);
+        Err("brightness control is not supported on this platform yet".to_string())
+    }
 }
 
 // -- Profiles ----------------------------------------------------------------
@@ -376,7 +390,20 @@ impl DisplayBackend for FixtureBackend {
     fn make_primary(&self, _monitor_id: &str) -> Result<(), String> {
         Ok(())
     }
+
+    /// Canned brightness so the UI flow works headless; the value sticks
+    /// across calls within a test so set/get roundtrips.
+    fn brightness(&self, _monitor_id: &str) -> Result<Option<u32>, String> {
+        Ok(Some(FIXTURE_BRIGHTNESS.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+
+    fn set_brightness(&self, _monitor_id: &str, percent: u32) -> Result<(), String> {
+        FIXTURE_BRIGHTNESS.store(percent.min(100), std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
 }
+
+static FIXTURE_BRIGHTNESS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(60);
 
 /// Apollo-shaped fixture: primary 4K240 + secondary 1080p60 (iGPU).
 pub fn apollo_fixture() -> FixtureBackend {
@@ -477,6 +504,30 @@ pub fn set_hdr(monitor_id: &str, enable: bool) -> Result<(), String> {
 /// Make one monitor primary on the real backend.
 pub fn make_primary(monitor_id: &str) -> Result<(), String> {
     backend().make_primary(monitor_id)
+}
+
+/// Read a monitor's brightness (percent) on the real backend.
+pub fn brightness(monitor_id: &str) -> Result<Option<u32>, String> {
+    backend().brightness(monitor_id)
+}
+
+/// Set a monitor's brightness (percent) on the real backend.
+pub fn set_brightness(monitor_id: &str, percent: u32) -> Result<(), String> {
+    backend().set_brightness(monitor_id, percent)
+}
+
+/// Brightness helpers; `min`/`max` are the panel's own raw range.
+pub fn brightness_percent(current: u32, min: u32, max: u32) -> u32 {
+    if max <= min {
+        // Degenerate range: any value is the whole range.
+        return 100;
+    }
+    ((current.saturating_sub(min)) as u64 * 100 / (max - min) as u64).min(100) as u32
+}
+
+pub fn brightness_raw(percent: u32, min: u32, max: u32) -> u32 {
+    let p = percent.min(100) as u64;
+    (min as u64 + p * max.saturating_sub(min) as u64 / 100) as u32
 }
 
 /// Toggle HDR against the fixture backend (always Ok; no hardware).
@@ -704,5 +755,33 @@ mod tests {
         assert_eq!(m.to_string(), "2560x1440@120");
         assert!("2560x1440".parse::<Mode>().is_err());
         assert!("axb@c".parse::<Mode>().is_err());
+    }
+
+    #[test]
+    fn brightness_percent_and_raw_roundtrip() {
+        // A typical panel: raw 0..100.
+        assert_eq!(brightness_percent(60, 0, 100), 60);
+        assert_eq!(brightness_raw(60, 0, 100), 60);
+        // Panels often have a nonzero floor; percent is relative to min..max.
+        assert_eq!(brightness_percent(30, 20, 120), 10);
+        assert_eq!(brightness_raw(50, 20, 120), 70);
+        // Clamped at both ends.
+        assert_eq!(brightness_percent(0, 20, 120), 0);
+        assert_eq!(brightness_raw(150, 0, 100), 100);
+        // Degenerate range must not divide by zero.
+        assert_eq!(brightness_percent(5, 5, 5), 100);
+        assert_eq!(brightness_raw(5, 5, 5), 5);
+    }
+
+    #[test]
+    fn fixture_brightness_roundtrips() {
+        let fb = apollo_fixture();
+        fb.set_brightness("\\\\.\\DISPLAY1", 42).unwrap();
+        assert_eq!(fb.brightness("\\\\.\\DISPLAY1").unwrap(), Some(42));
+        // Clamped to a percentage.
+        fb.set_brightness("\\\\.\\DISPLAY1", 250).unwrap();
+        assert_eq!(fb.brightness("\\\\.\\DISPLAY1").unwrap(), Some(100));
+        // Back to the canned default so other tests see the documented value.
+        fb.set_brightness("\\\\.\\DISPLAY1", 60).unwrap();
     }
 }

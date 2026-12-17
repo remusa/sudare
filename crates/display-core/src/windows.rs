@@ -10,8 +10,10 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE,
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
-    DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes,
-    QueryDisplayConfig, QDC_ONLY_ACTIVE_PATHS,
+    DestroyPhysicalMonitor, DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo,
+    GetDisplayConfigBufferSizes, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
+    GetPhysicalMonitorsFromHMONITOR, PHYSICAL_MONITOR, QueryDisplayConfig, QDC_ONLY_ACTIVE_PATHS,
+    SetMonitorBrightness,
 };
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LUID};
 use windows::Win32::Graphics::Gdi::{
@@ -218,6 +220,98 @@ impl DisplayBackend for WindowsBackend {
         }
         Err("display configuration kept changing; try again".to_string())
     }
+
+    fn brightness(&self, monitor_id: &str) -> Result<Option<u32>, String> {
+        with_physical_monitor(monitor_id, |h| {
+            let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
+            // SAFETY: h is a live physical monitor handle; out-params valid.
+            // A zero return means the panel exposes no DDC brightness.
+            if unsafe { GetMonitorBrightness(h, &mut min, &mut cur, &mut max) } == 0 {
+                return Ok(None);
+            }
+            Ok(Some(super::brightness_percent(cur, min, max)))
+        })
+    }
+
+    fn set_brightness(&self, monitor_id: &str, percent: u32) -> Result<(), String> {
+        with_physical_monitor(monitor_id, |h| {
+            let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
+            // SAFETY: same live handle; read the panel's range first.
+            if unsafe { GetMonitorBrightness(h, &mut min, &mut cur, &mut max) } == 0 {
+                return Err(format!("{monitor_id} has no DDC brightness control"));
+            }
+            let raw = super::brightness_raw(percent, min, max);
+            // SAFETY: same live handle, value inside the panel's own range.
+            if unsafe { SetMonitorBrightness(h, raw) } == 0 {
+                return Err(format!("SetMonitorBrightness failed on {monitor_id}"));
+            }
+            Ok(())
+        })
+    }
+}
+
+/// HMONITOR of the monitor whose GDI name is `id`.
+fn hmonitor_for(id: &str) -> Option<HMONITOR> {
+    struct Ctx<'a> {
+        target: &'a str,
+        found: Option<HMONITOR>,
+    }
+    unsafe extern "system" fn cb(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut windows::Win32::Foundation::RECT,
+        lparam: windows::Win32::Foundation::LPARAM,
+    ) -> windows::core::BOOL {
+        // SAFETY: lparam is the Ctx pointer passed below; the call is synchronous.
+        let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: info is sized and valid for the call.
+        if unsafe { GetMonitorInfoW(hmon, &mut info.monitorInfo) }.as_bool()
+            && wide_str(&info.szDevice) == ctx.target
+        {
+            ctx.found = Some(hmon);
+            return false.into();
+        }
+        true.into()
+    }
+    let mut ctx = Ctx { target: id, found: None };
+    // SAFETY: ctx outlives the synchronous enumeration; cb matches MONITORENUMPROC.
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(cb),
+            windows::Win32::Foundation::LPARAM(&mut ctx as *mut _ as isize),
+        );
+    }
+    ctx.found
+}
+
+/// Run `f` on the first physical monitor behind the GDI name, destroying the
+/// handle afterwards. DDC calls are slow (tens of ms) and can fail on cables
+/// without a DDC line; that is reported, never silent.
+fn with_physical_monitor<T>(
+    id: &str,
+    f: impl FnOnce(windows::Win32::Foundation::HANDLE) -> Result<T, String>,
+) -> Result<T, String> {
+    let hmon = hmonitor_for(id).ok_or_else(|| format!("no HMONITOR for {id}"))?;
+    let mut n = 0u32;
+    // SAFETY: hmon is live; n is an out-param.
+    unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut n) }
+        .map_err(|e| format!("no physical monitors for {id}: {e}"))?;
+    if n == 0 {
+        return Err(format!("no physical monitors for {id}"));
+    }
+    let mut pms = vec![PHYSICAL_MONITOR::default(); n as usize];
+    // SAFETY: pms has exactly n entries, as the API requires.
+    unsafe { GetPhysicalMonitorsFromHMONITOR(hmon, &mut pms) }.map_err(|e| e.to_string())?;
+    let result = f(pms[0].hPhysicalMonitor);
+    for pm in &pms {
+        // SAFETY: handles came from the call above and are destroyed once.
+        let _ = unsafe { DestroyPhysicalMonitor(pm.hPhysicalMonitor) };
+    }
+    result
 }
 
 unsafe extern "system" fn enum_proc(
