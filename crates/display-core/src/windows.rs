@@ -12,8 +12,8 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
     DestroyPhysicalMonitor, DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo,
     GetDisplayConfigBufferSizes, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
-    GetPhysicalMonitorsFromHMONITOR, PHYSICAL_MONITOR, QueryDisplayConfig, QDC_ONLY_ACTIVE_PATHS,
-    SetMonitorBrightness,
+    GetPhysicalMonitorsFromHMONITOR, GetVCPFeatureAndVCPFeatureReply, MC_VCP_CODE_TYPE,
+    PHYSICAL_MONITOR, QueryDisplayConfig, QDC_ONLY_ACTIVE_PATHS, SetMonitorBrightness, SetVCPFeature,
 };
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LUID};
 use windows::Win32::Graphics::Gdi::{
@@ -223,31 +223,55 @@ impl DisplayBackend for WindowsBackend {
 
     fn brightness(&self, monitor_id: &str) -> Result<Option<u32>, String> {
         with_physical_monitor(monitor_id, |h| {
-            let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
-            // SAFETY: h is a live physical monitor handle; out-params valid.
-            // A zero return means the panel exposes no DDC brightness.
-            if unsafe { GetMonitorBrightness(h, &mut min, &mut cur, &mut max) } == 0 {
-                return Ok(None);
-            }
-            Ok(Some(super::brightness_percent(cur, min, max)))
+            Ok(read_brightness_raw(h).map(|(min, cur, max)| super::brightness_percent(cur, min, max)))
         })
     }
 
     fn set_brightness(&self, monitor_id: &str, percent: u32) -> Result<(), String> {
         with_physical_monitor(monitor_id, |h| {
-            let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
-            // SAFETY: same live handle; read the panel's range first.
-            if unsafe { GetMonitorBrightness(h, &mut min, &mut cur, &mut max) } == 0 {
-                return Err(format!("{monitor_id} has no DDC brightness control"));
-            }
+            let (min, _, max) = read_brightness_raw(h)
+                .ok_or_else(|| format!("{monitor_id} has no DDC brightness control"))?;
             let raw = super::brightness_raw(percent, min, max);
-            // SAFETY: same live handle, value inside the panel's own range.
-            if unsafe { SetMonitorBrightness(h, raw) } == 0 {
-                return Err(format!("SetMonitorBrightness failed on {monitor_id}"));
+            if write_brightness_raw(h, raw) {
+                Ok(())
+            } else {
+                Err(format!("writing brightness failed on {monitor_id}"))
             }
-            Ok(())
         })
     }
+}
+
+/// MCCS VCP code for panel brightness.
+const VCP_BRIGHTNESS: u8 = 0x10;
+
+/// Raw (min, current, max) brightness; `GetMonitorBrightness` first, then the
+/// generic VCP 0x10 query because some panels answer one but not the other.
+fn read_brightness_raw(h: windows::Win32::Foundation::HANDLE) -> Option<(u32, u32, u32)> {
+    let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
+    // SAFETY: h is a live physical monitor handle; out-params are valid.
+    if unsafe { GetMonitorBrightness(h, &mut min, &mut cur, &mut max) } != 0 {
+        return Some((min, cur, max));
+    }
+    let mut code_type = MC_VCP_CODE_TYPE(0);
+    let (mut vcur, mut vmax) = (0u32, 0u32);
+    // SAFETY: same live handle; out-params valid. VCP brightness is absolute, min is 0.
+    if unsafe {
+        GetVCPFeatureAndVCPFeatureReply(h, VCP_BRIGHTNESS, Some(&mut code_type), &mut vcur, Some(&mut vmax))
+    } != 0
+    {
+        return Some((0, vcur, vmax));
+    }
+    None
+}
+
+/// Write raw brightness; same two-step fallback as the read.
+fn write_brightness_raw(h: windows::Win32::Foundation::HANDLE, raw: u32) -> bool {
+    // SAFETY: h is a live physical monitor handle; raw is inside the panel's range.
+    if unsafe { SetMonitorBrightness(h, raw) } != 0 {
+        return true;
+    }
+    // SAFETY: same live handle.
+    (unsafe { SetVCPFeature(h, VCP_BRIGHTNESS, raw) }) != 0
 }
 
 /// HMONITOR of the monitor whose GDI name is `id`.
