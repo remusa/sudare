@@ -77,6 +77,8 @@ pub struct MonitorEntry {
 pub struct ProfileEntry {
     /// Apply the rest of the profile when a saved monitor is detached.
     pub ignore_missing: bool,
+    /// Default playback endpoint id; `None` leaves audio alone.
+    pub audio: Option<String>,
     pub monitors: Vec<MonitorEntry>,
 }
 
@@ -84,6 +86,7 @@ pub struct ProfileEntry {
 pub fn profile_to_entry(p: &display_core::Profile) -> ProfileEntry {
     ProfileEntry {
         ignore_missing: p.ignore_missing,
+        audio: p.audio.clone(),
         monitors: p
             .monitors
             .iter()
@@ -102,6 +105,7 @@ pub fn entry_to_profile(name: &str, e: &ProfileEntry) -> display_core::Profile {
     display_core::Profile {
         name: name.to_string(),
         ignore_missing: e.ignore_missing,
+        audio: e.audio.clone(),
         monitors: e
             .monitors
             .iter()
@@ -267,6 +271,7 @@ mod tests {
         let profile = display_core::Profile {
             name: "gaming".into(),
             ignore_missing: true,
+            audio: Some("hdmi-tv".into()),
             monitors: vec![display_core::MonitorSetting {
                 stable_id: "uid-1".into(),
                 mode: Some(display_core::Mode { width: 2560, height: 1440, refresh_hz: 120 }),

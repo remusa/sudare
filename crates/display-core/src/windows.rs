@@ -2,7 +2,11 @@
 //! `GetMonitorInfoW`, `EnumDisplaySettingsExW`) plus a message-only
 //! `WM_DISPLAYCHANGE` watcher window. Written from Win32 docs.
 
-use super::{ChangeCallback, Chord, DisplayBackend, HotkeyResults, Mode, MonitorInfo, dedupe_sort_modes};
+use super::{
+    AudioEndpoint, ChangeCallback, Chord, DisplayBackend, HotkeyResults, Mode, MonitorInfo,
+    dedupe_sort_modes,
+};
+use std::ffi::c_void;
 use std::sync::Mutex;
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
@@ -17,6 +21,16 @@ use windows::Win32::Devices::Display::{
     PHYSICAL_MONITOR, QueryDisplayConfig, QDC_ONLY_ACTIVE_PATHS, SetMonitorBrightness, SetVCPFeature,
 };
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, LUID};
+use windows::Win32::Media::Audio::{
+    DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATEMASK_ALL, IMMDeviceEnumerator,
+    MMDeviceEnumerator, eConsole, eRender,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoInitializeEx, STGM_READ,
+};
+use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Graphics::Gdi::{
     CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
     DISP_CHANGE_BADMODE, DISP_CHANGE_FAILED, DISP_CHANGE_RESTART, DISP_CHANGE_SUCCESSFUL,
@@ -32,6 +46,148 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SAM_FLAGS,
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
+
+
+// -- Audio ------------------------------------------------------------------
+// Core Audio (documented) enumerates endpoints and reads the default one.
+// Changing the default has no documented API: IPolicyConfig is the
+// long-stable COM interface every tool uses, reached through its raw vtable.
+
+/// `CoInitializeEx` for this thread; STA, and already-initialized is fine.
+fn com_init() -> Result<(), String> {
+    // SAFETY: no pointers; RPC_E_CHANGED_MODE means COM is up in another mode,
+    // which is still usable for these calls.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if hr.is_ok() || hr == windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+        Ok(())
+    } else {
+        Err(format!("CoInitializeEx failed: {}", hr.0))
+    }
+}
+
+fn device_enumerator() -> Result<IMMDeviceEnumerator, String> {
+    com_init()?;
+    // SAFETY: MMDeviceEnumerator is a documented COM class of this interface.
+    unsafe { windows::Win32::System::Com::CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+        .map_err(|e| format!("audio device enumerator: {e}"))
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Endpoint id + friendly name of one device, or nothing if it has no id.
+fn endpoint_of(dev: &windows::Win32::Media::Audio::IMMDevice) -> Option<(String, String)> {
+    // SAFETY: both calls return owned buffers on a valid device.
+    let id = unsafe { dev.GetId() }.ok()?;
+    let id = unsafe { id.to_string() }.unwrap_or_default();
+    let store: IPropertyStore = unsafe { dev.OpenPropertyStore(STGM_READ) }.ok()?;
+    // SAFETY: the key exists on every endpoint; the variant is freed below.
+    let name = unsafe {
+        let v = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
+        let s = PropVariantToStringAlloc(&v).ok()?;
+        let out = s.to_string().unwrap_or_default();
+        windows::Win32::System::Com::CoTaskMemFree(Some(s.0 as *const _));
+        out
+    };
+    Some((id, name))
+}
+
+fn enumerate_audio_endpoints() -> Vec<AudioEndpoint> {
+    let Ok(en) = device_enumerator() else {
+        return Vec::new();
+    };
+    // All states: a profile may reference a TV's HDMI output while it is off.
+    // SAFETY: valid enumerator; COM pointers released by Drop.
+    let Ok(coll) = (unsafe { en.EnumAudioEndpoints(eRender, DEVICE_STATE(DEVICE_STATEMASK_ALL)) }) else {
+        return Vec::new();
+    };
+    let count = unsafe { coll.GetCount() }.unwrap_or(0);
+    let mut out = Vec::new();
+    for i in 0..count {
+        // SAFETY: index in range of the collection.
+        let Ok(dev) = (unsafe { coll.Item(i) }) else { continue };
+        let available = unsafe { dev.GetState() }
+            .map(|s| s.0 & DEVICE_STATE_ACTIVE.0 != 0)
+            .unwrap_or(false);
+        if let Some((id, name)) = endpoint_of(&dev) {
+            out.push(AudioEndpoint { id, name, available });
+        }
+    }
+    out
+}
+
+fn read_default_audio_endpoint() -> Option<String> {
+    let en = device_enumerator().ok()?;
+    // SAFETY: console role only - the communications device is never touched.
+    let dev = unsafe { en.GetDefaultAudioEndpoint(eRender, eConsole) }.ok()?;
+    let id = unsafe { dev.GetId() }.ok()?;
+    unsafe { id.to_string() }.ok()
+}
+
+// Changing the default endpoint has no documented API. IPolicyConfig is the
+// COM interface every tool uses for it: undocumented, but unchanged since
+// Vista. Only its SetDefaultEndpoint slot is called, so the vtable is laid
+// out by position, per the published PolicyConfig.h.
+const CLSID_POLICY_CONFIG_CLIENT: windows::core::GUID =
+    windows::core::GUID::from_u128(0x870AF99C_171D_4F9E_AF0D_E63DF40C2BC9);
+const IID_IPOLICYCONFIG: windows::core::GUID =
+    windows::core::GUID::from_u128(0xF8679F50_850A_41CF_9C72_430F290290C8);
+
+#[repr(C)]
+struct PolicyConfigVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const windows::core::GUID, *mut *mut c_void) -> windows::core::HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    // GetMixFormat, GetDeviceFormat, ResetDeviceFormat, SetDeviceFormat,
+    // GetProcessingPeriod, SetProcessingPeriod, GetShareMode, SetShareMode,
+    // GetPropertyValue, SetPropertyValue: never called, only their slots matter.
+    skipped: [usize; 10],
+    set_default_endpoint: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> windows::core::HRESULT,
+    set_endpoint_visibility: usize,
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CoCreateInstance(
+        rclsid: *const windows::core::GUID,
+        punkouter: *mut c_void,
+        dwclscontext: u32,
+        riid: *const windows::core::GUID,
+        ppv: *mut *mut c_void,
+    ) -> windows::core::HRESULT;
+}
+
+/// Make one endpoint the default playback device for the console role.
+/// Volume and the communications device are untouched.
+fn switch_default_audio_endpoint(endpoint_id: &str) -> Result<(), String> {
+    com_init()?;
+    let mut obj: *mut c_void = std::ptr::null_mut();
+    // SAFETY: valid class/interface ids; obj is an owned COM pointer released
+    // below. The vtable layout is asserted by the call succeeding.
+    let hr = unsafe {
+        CoCreateInstance(
+            &CLSID_POLICY_CONFIG_CLIENT,
+            std::ptr::null_mut(),
+            CLSCTX_ALL.0,
+            &IID_IPOLICYCONFIG,
+            &mut obj,
+        )
+    };
+    if hr.is_err() || obj.is_null() {
+        return Err(format!("IPolicyConfig unavailable: {}", hr.0));
+    }
+    // SAFETY: a COM object's first word is its vtable pointer.
+    let vtbl = unsafe { &*(*(obj as *mut *const PolicyConfigVtbl)) };
+    let id = wide(endpoint_id);
+    // eConsole = 0: the default device for normal playback.
+    let hr = unsafe { (vtbl.set_default_endpoint)(obj, id.as_ptr(), 0) };
+    unsafe { (vtbl.release)(obj) };
+    if hr.is_err() {
+        return Err(format!("setting default endpoint failed: {}", hr.0));
+    }
+    Ok(())
+}
 
 pub struct WindowsBackend;
 
@@ -251,6 +407,18 @@ impl DisplayBackend for WindowsBackend {
     ) -> Result<String, String> {
         let stable = stable_id_of(monitor_id)?;
         restore_scale_step(&stable, backup)
+    }
+
+    fn audio_endpoints(&self) -> Vec<AudioEndpoint> {
+        enumerate_audio_endpoints()
+    }
+
+    fn default_audio_endpoint(&self) -> Option<String> {
+        read_default_audio_endpoint()
+    }
+
+    fn set_default_audio_endpoint(&self, endpoint_id: &str) -> Result<(), String> {
+        switch_default_audio_endpoint(endpoint_id)
     }
 
     fn brightness(&self, monitor_id: &str) -> Result<Option<u32>, String> {

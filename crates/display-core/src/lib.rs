@@ -196,6 +196,24 @@ pub trait DisplayBackend: Send + Sync {
         Err("scale settings are not supported on this platform yet".to_string())
     }
 
+    /// Playback endpoints the OS knows about (available or not). Default:
+    /// none, on a platform without audio support.
+    fn audio_endpoints(&self) -> Vec<AudioEndpoint> {
+        Vec::new()
+    }
+
+    /// Id of the current default playback endpoint. Default: unknown.
+    fn default_audio_endpoint(&self) -> Option<String> {
+        None
+    }
+
+    /// Make one endpoint the default playback device. Never touches the
+    /// communications device or the volume. Default: unsupported.
+    fn set_default_audio_endpoint(&self, endpoint_id: &str) -> Result<(), String> {
+        let _ = endpoint_id;
+        Err("audio endpoints are not supported on this platform yet".to_string())
+    }
+
     /// Monitor brightness in percent (DDC/CI); `None` when the panel exposes
     /// no brightness control (many TVs over HDMI). Default: unsupported.
     fn brightness(&self, monitor_id: &str) -> Result<Option<u32>, String> {
@@ -313,6 +331,55 @@ pub fn vcp_raw(percent: u32, max: u32) -> u32 {
     (percent.min(100) * max + 50) / 100
 }
 
+// -- Audio -------------------------------------------------------------------
+// A profile can carry a playback endpoint. Endpoints are joined by the OS's
+// stable device id, never by display name, so a profile may reference a
+// detached TV's HDMI output in advance and match it when it comes back.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioEndpoint {
+    /// Stable device id (persisted in profiles).
+    pub id: String,
+    pub name: String,
+    /// false when the device exists but is unplugged, disabled or absent.
+    pub available: bool,
+}
+
+/// Resolve a user-supplied endpoint query against the endpoint list: an exact
+/// id wins, then a unique id prefix, then a unique name (case-insensitive).
+/// Anything ambiguous or unknown is an explicit error, never a guess.
+pub fn resolve_endpoint<'a>(
+    list: &'a [AudioEndpoint],
+    query: &str,
+) -> Result<&'a AudioEndpoint, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("empty endpoint query".to_string());
+    }
+    if let Some(exact) = list.iter().find(|e| e.id == q) {
+        return Ok(exact);
+    }
+    let lower = q.to_ascii_lowercase();
+    // Most specific first: id prefix, then exact name, then name substring.
+    let matchers: [fn(&AudioEndpoint, &str) -> bool; 3] = [
+        |e, l| e.id.to_ascii_lowercase().starts_with(l),
+        |e, l| e.name.to_ascii_lowercase() == l,
+        |e, l| e.name.to_ascii_lowercase().contains(l),
+    ];
+    for m in matchers {
+        let hits: Vec<&AudioEndpoint> = list.iter().filter(|e| m(e, &lower)).collect();
+        match hits.len() {
+            0 => continue,
+            1 => return Ok(hits[0]),
+            n => {
+                let names: Vec<&str> = hits.iter().map(|e| e.name.as_str()).collect();
+                return Err(format!("{q:?} is ambiguous ({n} matches: {})", names.join(", ")));
+            }
+        }
+    }
+    Err(format!("no endpoint matches {q:?}"))
+}
+
 // -- Profiles ----------------------------------------------------------------
 // A profile is a named set of per-monitor settings joined by stable_id
 // (never the GDI name, which reorders across re-detect cycles). External
@@ -332,14 +399,18 @@ pub struct Profile {
     /// Apply the rest of the profile when a saved monitor is detached
     /// (default off: a missing monitor is an explicit error).
     pub ignore_missing: bool,
+    /// Default playback endpoint to switch to, by stable endpoint id.
+    /// `None` leaves the audio device alone.
+    pub audio: Option<String>,
     pub monitors: Vec<MonitorSetting>,
 }
 
 /// Capture the live state as a profile (`sudare profile save <name>`).
-pub fn capture_profile(monitors: &[MonitorInfo], name: &str) -> Profile {
+pub fn capture_profile(monitors: &[MonitorInfo], name: &str, audio: Option<String>) -> Profile {
     Profile {
         name: name.to_string(),
         ignore_missing: false,
+        audio,
         monitors: monitors
             .iter()
             .map(|m| MonitorSetting {
@@ -398,7 +469,63 @@ pub fn apply_profile(
             }
         }
     }
+    // Displays first: an HDMI endpoint only appears after the display does.
+    if let Some(want) = &profile.audio {
+        let label = backend
+            .audio_endpoints()
+            .into_iter()
+            .find(|e| &e.id == want)
+            .map(|e| e.name)
+            .unwrap_or_else(|| want.clone());
+        out.push((format!("audio {label}"), apply_audio(backend, want, AUDIO_WAIT)));
+    }
     out
+}
+
+/// How long to wait for a just-attached endpoint to appear, and for the
+/// default-device change to be visible afterwards.
+pub const AUDIO_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Point the default playback device at `want`, then verify it. On failure the
+/// previous default is put back, so a half-applied profile never leaves the
+/// machine on the wrong output. Never touches volume or the communications
+/// device.
+pub fn apply_audio(
+    backend: &dyn DisplayBackend,
+    want: &str,
+    wait: std::time::Duration,
+) -> Result<(), String> {
+    let available = |id: &str| backend.audio_endpoints().into_iter().any(|e| e.id == id && e.available);
+    // A detached TV's HDMI endpoint may show up seconds after its display.
+    let deadline = std::time::Instant::now() + wait;
+    while !available(want) {
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("endpoint {want} is not available"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let before = backend.default_audio_endpoint();
+    if before.as_deref() == Some(want) {
+        return Ok(());
+    }
+    if let Err(e) = backend.set_default_audio_endpoint(want) {
+        return Err(e);
+    }
+    let deadline = std::time::Instant::now() + wait;
+    while backend.default_audio_endpoint().as_deref() != Some(want) {
+        if std::time::Instant::now() >= deadline {
+            let rollback = match &before {
+                Some(b) => match backend.set_default_audio_endpoint(b) {
+                    Ok(()) => format!("rolled back to {b}"),
+                    Err(e) => format!("rollback to {b} failed: {e}"),
+                },
+                None => "no previous default to roll back to".to_string(),
+            };
+            return Err(format!("default endpoint did not change; {rollback}"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Ok(())
 }
 
 // -- Hotkeys -----------------------------------------------------------------
@@ -574,6 +701,32 @@ impl DisplayBackend for FixtureBackend {
 
     /// Canned step 0 (= recommended) for every fixture monitor; writes are
     /// simulated so the guarded flow is exercisable headless.
+    fn audio_endpoints(&self) -> Vec<AudioEndpoint> {
+        fixture_audio_endpoints()
+    }
+
+    fn default_audio_endpoint(&self) -> Option<String> {
+        let i = FIXTURE_AUDIO_DEFAULT.load(std::sync::atomic::Ordering::Relaxed);
+        fixture_audio_endpoints().get(i).map(|e| e.id.clone())
+    }
+
+    fn set_default_audio_endpoint(&self, endpoint_id: &str) -> Result<(), String> {
+        // An endpoint id starting with "fail" exercises the rollback path.
+        if endpoint_id.starts_with("fail") {
+            return Err("fixture refuses this endpoint".to_string());
+        }
+        let list = fixture_audio_endpoints();
+        let i = list
+            .iter()
+            .position(|e| e.id == endpoint_id)
+            .ok_or_else(|| format!("no endpoint {endpoint_id}"))?;
+        if !list[i].available {
+            return Err(format!("endpoint {} is not available", list[i].name));
+        }
+        FIXTURE_AUDIO_DEFAULT.store(i, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
     fn scale_setting(&self, monitor_id: &str) -> Result<Option<(String, i32)>, String> {
         Ok(self.0.iter().find(|m| m.id == monitor_id).map(|m| {
             (
@@ -663,6 +816,19 @@ static FIXTURE_BRIGHTNESS: std::sync::atomic::AtomicU32 = std::sync::atomic::Ato
 /// Canned per-monitor scale step; `set_scale_step` stores here so the read
 /// path reflects a write within one process, like a real sign-in would.
 static FIXTURE_SCALE_STEP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Canned playback endpoints: one HDMI output, one headset that is not
+/// plugged in. Index of the current default is a static so a set is visible to
+/// the next read within a test.
+static FIXTURE_AUDIO_DEFAULT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn fixture_audio_endpoints() -> Vec<AudioEndpoint> {
+    vec![
+        AudioEndpoint { id: "hdmi-tv".into(), name: "TV (HDMI)".into(), available: true },
+        AudioEndpoint { id: "speakers".into(), name: "Speakers".into(), available: true },
+        AudioEndpoint { id: "headset".into(), name: "Headset".into(), available: false },
+    ]
+}
 static FIXTURE_CONTRAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(50);
 
 /// Two-monitor fixture: primary 4K240 + secondary 1080p60.
@@ -976,7 +1142,7 @@ mod tests {
     fn profile_roundtrip_applies_only_differences() {
         let fixture = sample_fixture();
         let ms = fixture.monitors();
-        let saved = capture_profile(&ms, "gaming");
+        let saved = capture_profile(&ms, "gaming", None);
         assert_eq!(saved.monitors.len(), ms.len());
         // Saved from the live state: applying it changes nothing.
         assert!(apply_profile(&fixture, &ms, &saved).is_empty());
@@ -1021,7 +1187,7 @@ mod tests {
     fn profile_ignore_missing_still_fails_without_displays_or_on_ambiguity() {
         let fixture = sample_fixture();
         let ms = fixture.monitors();
-        let mut saved = capture_profile(&ms, "gaming");
+        let mut saved = capture_profile(&ms, "gaming", None);
         saved.ignore_missing = true;
 
         // No connected display: an error even when missing ones are ignored.
@@ -1185,6 +1351,94 @@ mod tests {
         // Not one of ours.
         assert_eq!(super::parse_scale_backup("hello"), None);
         assert_eq!(super::parse_scale_backup("[HKEY_CURRENT_USER\\Other]\r\n\"DpiValue\"=dword:0\r\n"), None);
+    }
+
+
+    #[test]
+    fn endpoint_query_resolves_only_unambiguous_matches() {
+        let list = fixture_audio_endpoints();
+        // Exact id, id prefix, exact name, name substring.
+        assert_eq!(super::resolve_endpoint(&list, "hdmi-tv").unwrap().name, "TV (HDMI)");
+        assert_eq!(super::resolve_endpoint(&list, "hdm").unwrap().id, "hdmi-tv");
+        // A prefix shared by two ids is ambiguous, not "first wins".
+        assert!(super::resolve_endpoint(&list, "h").is_err());
+        assert_eq!(super::resolve_endpoint(&list, "speakers").unwrap().id, "speakers");
+        assert_eq!(super::resolve_endpoint(&list, "head").unwrap().id, "headset");
+        assert!(super::resolve_endpoint(&list, "nope").is_err());
+        assert!(super::resolve_endpoint(&list, "").is_err());
+        // Two endpoints sharing a name fragment: ambiguity is an error.
+        let twin = vec![
+            AudioEndpoint { id: "a1".into(), name: "Speakers".into(), available: true },
+            AudioEndpoint { id: "a2".into(), name: "Speakers 2".into(), available: true },
+        ];
+        assert!(super::resolve_endpoint(&twin, "speaker").is_err());
+    }
+
+    #[test]
+    fn apply_audio_sets_and_verifies_the_default() {
+        let fixture = sample_fixture();
+        FIXTURE_AUDIO_DEFAULT.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(super::apply_audio(&fixture, "speakers", super::AUDIO_WAIT), Ok(()));
+        assert_eq!(fixture.default_audio_endpoint().as_deref(), Some("speakers"));
+        // Already the default: a no-op that still succeeds.
+        assert_eq!(super::apply_audio(&fixture, "speakers", super::AUDIO_WAIT), Ok(()));
+        // Unavailable endpoint: refused without touching the default.
+        let err = super::apply_audio(&fixture, "headset", std::time::Duration::ZERO).unwrap_err();
+        assert!(err.contains("not available"), "{err}");
+        assert_eq!(fixture.default_audio_endpoint().as_deref(), Some("speakers"));
+    }
+
+    #[test]
+    fn apply_audio_rolls_back_when_the_change_does_not_stick() {
+        // A backend that accepts the call but never changes the default: the
+        // verify step must time out and put the old endpoint back.
+        struct Sticky(std::sync::atomic::AtomicUsize);
+        impl DisplayBackend for Sticky {
+            fn monitors(&self) -> Vec<MonitorInfo> {
+                Vec::new()
+            }
+            fn audio_endpoints(&self) -> Vec<AudioEndpoint> {
+                fixture_audio_endpoints()
+            }
+            fn default_audio_endpoint(&self) -> Option<String> {
+                let i = self.0.load(std::sync::atomic::Ordering::Relaxed);
+                fixture_audio_endpoints().get(i).map(|e| e.id.clone())
+            }
+            fn set_default_audio_endpoint(&self, id: &str) -> Result<(), String> {
+                // "speakers" never sticks: pretend the OS ignored it.
+                if id == "speakers" {
+                    return Ok(());
+                }
+                let i = fixture_audio_endpoints().iter().position(|e| e.id == id).unwrap();
+                self.0.store(i, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+        }
+        let backend = Sticky(std::sync::atomic::AtomicUsize::new(0));
+        let short = std::time::Duration::from_millis(150);
+        let err = super::apply_audio(&backend, "speakers", short).unwrap_err();
+        assert!(err.contains("did not change"), "{err}");
+        // Rolled back: still the TV endpoint.
+        assert_eq!(backend.default_audio_endpoint().as_deref(), Some("hdmi-tv"));
+    }
+
+    #[test]
+    fn profile_applies_audio_after_the_monitors() {
+        let fixture = sample_fixture();
+        FIXTURE_AUDIO_DEFAULT.store(0, std::sync::atomic::Ordering::Relaxed);
+        let ms = fixture.monitors();
+        let mut saved = capture_profile(&ms, "gaming", Some("speakers".to_string()));
+        saved.monitors[0].mode = Some(Mode { width: 1920, height: 1080, refresh_hz: 60 });
+        let out = apply_profile(&fixture, &ms, &saved);
+        // The display change comes first, the audio switch last.
+        assert_eq!(out.len(), 2);
+        assert!(out[0].0.contains("mode"), "{}", out[0].0);
+        assert!(out[1].0.starts_with("audio"), "{}", out[1].0);
+        assert_eq!(out[1].1, Ok(()));
+        assert_eq!(fixture.default_audio_endpoint().as_deref(), Some("speakers"));
+        // No audio in the profile: nothing audio-shaped is reported.
+        let plain = capture_profile(&ms, "plain", None);
+        assert!(apply_profile(&fixture, &ms, &plain).is_empty());
     }
 
 }

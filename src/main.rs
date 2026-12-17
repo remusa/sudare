@@ -10,6 +10,7 @@
 //! - stdin commands for scripted driving: status | displaychange | open | show | hide | focus | quit
 //! - named display profiles + RegisterHotkey chords: `profile <name>`, `profile save <name>`,
 //!   `primary`; external scripts call the CLI
+//! - a profile can carry a playback endpoint: `audio` lists, `profile audio <name> <endpoint>`
 
 // Platform display calls go through display-core (crates/display-core); unsafe stays there.
 
@@ -90,6 +91,9 @@ struct State {
     sleep_msg: String,
     /// Saved profiles shown in the window (settings entries as profiles).
     profiles: Vec<display_core::Profile>,
+    /// Playback endpoints (available or not) and the current default.
+    audio_endpoints: Vec<display_core::AudioEndpoint>,
+    audio_default: Option<String>,
     /// A profile apply waiting to be kept; it reverts when the timer expires.
     confirm: Option<Confirm>,
 }
@@ -144,6 +148,78 @@ fn set_hdr(id: &str, enable: bool) -> Result<(), String> {
     } else {
         display_core::set_hdr(id, enable)
     }
+}
+
+fn audio_endpoints() -> Vec<display_core::AudioEndpoint> {
+    if fixture_enabled() {
+        display_core::sample_fixture().audio_endpoints()
+    } else {
+        display_core::backend().audio_endpoints()
+    }
+}
+
+fn default_audio() -> Option<String> {
+    if fixture_enabled() {
+        display_core::sample_fixture().default_audio_endpoint()
+    } else {
+        display_core::backend().default_audio_endpoint()
+    }
+}
+
+fn set_default_audio(id: &str) -> Result<(), String> {
+    if fixture_enabled() {
+        display_core::sample_fixture().set_default_audio_endpoint(id)
+    } else {
+        display_core::backend().set_default_audio_endpoint(id)
+    }
+}
+
+/// Endpoint label: friendly name, falling back to the id.
+fn endpoint_name(list: &[display_core::AudioEndpoint], id: &str) -> String {
+    list.iter()
+        .find(|e| e.id == id)
+        .map(|e| e.name.clone())
+        .unwrap_or_else(|| id.to_string())
+}
+
+/// One line per endpoint, available ones first, the default marked. A profile
+/// may still reference an unavailable endpoint (a TV that is off).
+fn audio_lines() -> Vec<String> {
+    let list = audio_endpoints();
+    let cur = default_audio();
+    let mut sorted = list.clone();
+    sorted.sort_by_key(|e| (!e.available, e.name.to_lowercase()));
+    sorted
+        .iter()
+        .map(|e| {
+            format!(
+                "{}{}{}  [{}]",
+                e.name,
+                if e.id == cur.as_deref().unwrap_or_default() { "  (default)" } else { "" },
+                if e.available { "" } else { "  (unavailable)" },
+                e.id
+            )
+        })
+        .collect()
+}
+
+/// Switch the default playback endpoint now, resolving `query` against the
+/// live list. Refuses an endpoint the OS reports as unavailable.
+fn set_audio_now(query: &str) -> Result<String, String> {
+    let list = audio_endpoints();
+    let ep = display_core::resolve_endpoint(&list, query)?;
+    if !ep.available {
+        return Err(format!("{} is not available", ep.name));
+    }
+    set_default_audio(&ep.id)?;
+    let now = default_audio();
+    if now.as_deref() != Some(ep.id.as_str()) {
+        return Err(format!(
+            "default endpoint did not change (still {})",
+            now.unwrap_or_else(|| "unknown".into())
+        ));
+    }
+    Ok(format!("default audio -> {} [{}]", ep.name, ep.id))
 }
 
 fn brightness_of(id: &str) -> Option<u32> {
@@ -488,11 +564,43 @@ fn profile_summary(out: &[(String, Result<(), String>)]) -> String {
     }
 }
 
+/// Switch to the next available playback endpoint (the UI's only audio
+/// action: the full list belongs to the CLI, where profiles are edited).
+fn cycle_audio(s: &mut State) {
+    let avail: Vec<String> = s
+        .audio_endpoints
+        .iter()
+        .filter(|e| e.available)
+        .map(|e| e.id.clone())
+        .collect();
+    if avail.is_empty() {
+        s.apply_msg = "audio: no available output".to_string();
+        return;
+    }
+    let cur = s.audio_default.as_deref();
+    let i = avail
+        .iter()
+        .position(|id| Some(id.as_str()) == cur)
+        .map(|i| (i + 1) % avail.len())
+        .unwrap_or(0);
+    match set_default_audio(&avail[i]) {
+        Ok(()) => {
+            s.audio_endpoints = audio_endpoints();
+            s.audio_default = default_audio();
+            s.apply_msg = format!(
+                "audio: {}",
+                endpoint_name(&s.audio_endpoints, &avail[i])
+            );
+        }
+        Err(e) => s.apply_msg = format!("audio: {e}"),
+    }
+}
+
 /// Apply a saved profile from the window and arm the revert timer. Scripted
 /// applies (CLI, stdin) stay auto-confirmed: a prompt would hang a pipeline.
 fn apply_profile_ui(s: &mut State, tx: &mut Tx, idx: usize) {
     let Some(p) = s.profiles.get(idx).cloned() else { return };
-    let before = display_core::capture_profile(&s.monitors, "before");
+    let before = display_core::capture_profile(&s.monitors, "before", s.audio_default.clone());
     let out = apply_profile_to(&s.monitors, &p);
     s.apply_msg = format!("profile {}: {}", p.name, profile_summary(&out));
     // Every monitor failed: nothing changed, so nothing to revert.
@@ -568,12 +676,34 @@ fn set_ignore_missing(name: &str, on: bool) -> Result<(), String> {
     settings::save(&st).map_err(|e| e.to_string())
 }
 
+/// Point a saved profile's audio at an endpoint (`none` clears it: leave the
+/// audio device alone). The endpoint may be unavailable - a TV that is off is
+/// exactly why the field exists - but it must resolve unambiguously.
+fn set_profile_audio(name: &str, query: &str) -> Result<String, String> {
+    let mut st = settings::load().0;
+    let entry = st
+        .profiles
+        .get_mut(name)
+        .ok_or_else(|| format!("no profile named {name:?}"))?;
+    if query == "none" || query == "unchanged" {
+        entry.audio = None;
+        settings::save(&st).map_err(|e| e.to_string())?;
+        return Ok(format!("profile {name} audio: leave unchanged"));
+    }
+    let list = audio_endpoints();
+    let ep = display_core::resolve_endpoint(&list, query)?;
+    let (id, label) = (ep.id.clone(), ep.name.clone());
+    entry.audio = Some(id.clone());
+    settings::save(&st).map_err(|e| e.to_string())?;
+    Ok(format!("profile {name} audio -> {label} [{id}]"))
+}
+
 /// Capture the live state as a named profile.
 fn save_named_profile(name: &str) -> Result<(), String> {
     if name == "primary" {
         return Err("\"primary\" is reserved for the primary-toggle action".to_string());
     }
-    let profile = display_core::capture_profile(&monitors(), name);
+    let profile = display_core::capture_profile(&monitors(), name, default_audio());
     if profile.monitors.is_empty() {
         return Err("no monitors to capture".to_string());
     }
@@ -615,11 +745,30 @@ fn run_profile_cli(args: &[String]) -> bool {
     match args {
         [one] if one == "list" => {
             for (k, e) in &settings::load().0.profiles {
-                println!("{k}{}", if e.ignore_missing { " (ignore missing)" } else { "" });
+                println!(
+                    "{k}{}{}",
+                    if e.ignore_missing { " (ignore missing)" } else { "" },
+                    match &e.audio {
+                        Some(a) => format!(" audio={a}"),
+                        None => String::new(),
+                    }
+                );
             }
             true
         }
         [one] => report_profile(apply_named_profile(one), one),
+        [cmd, name, query] if cmd == "audio" => {
+            match set_profile_audio(name, query) {
+                Ok(msg) => {
+                    println!("sudare: {msg}");
+                    true
+                }
+                Err(e) => {
+                    eprintln!("sudare: {e}");
+                    false
+                }
+            }
+        }
         [cmd, name, flag] if cmd == "ignore-missing" => {
             let on = match flag.as_str() {
                 "on" => true,
@@ -677,6 +826,8 @@ fn init() -> State {
     let input_src = vcp_first(display_core::vcp::INPUT_SOURCE);
     let color_temp = vcp_first(display_core::vcp::COLOR_TEMPERATURE);
     let power_state = vcp_first(display_core::vcp::POWER_STATE);
+    let audio_endpoints = audio_endpoints();
+    let audio_default = default_audio();
     let profiles: Vec<display_core::Profile> = settings
         .profiles
         .iter()
@@ -726,6 +877,8 @@ fn init() -> State {
         pending_sleep: None,
         sleep_msg: String::new(),
         profiles,
+        audio_endpoints,
+        audio_default,
         confirm: None,
     }
 }
@@ -1093,6 +1246,24 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .color(t.text_secondary),
         )
         .child(
+            // Playback output: a readout and a cycle button. Which endpoint a
+            // profile carries is edited from the CLI (`profile audio`), so a
+            // detached TV's output can be named in advance.
+            row()
+                .key("audio-row")
+                .gap(space::S2)
+                .child(
+                    text(match &s.audio_default {
+                        Some(id) => format!("audio: {}", endpoint_name(&s.audio_endpoints, id)),
+                        None => "audio: unknown".to_string(),
+                    })
+                    .key("audio")
+                    .font(type_::BODY)
+                    .color(t.text_secondary),
+                )
+                .child(button("audio-next", "next output", t, |s, _| cycle_audio(s))),
+        )
+        .child(
             // Saved profiles: Apply arms a 15 s revert unless kept.
             row()
                 .key("profiles-row")
@@ -1201,6 +1372,25 @@ fn main() {
     if args.first().map(String::as_str) == Some("profile") {
         if !run_profile_cli(&args[1..]) {
             std::process::exit(1);
+        }
+        return;
+    }
+
+    // `sudare audio` lists endpoints, `sudare audio <query>` switches now.
+    if args.first().map(String::as_str) == Some("audio") {
+        match args.get(1) {
+            None => {
+                for line in audio_lines() {
+                    println!("{line}");
+                }
+            }
+            Some(query) => match set_audio_now(query) {
+                Ok(msg) => println!("sudare: {msg}"),
+                Err(e) => {
+                    eprintln!("sudare: {e}");
+                    std::process::exit(1);
+                }
+            },
         }
         return;
     }
@@ -1463,6 +1653,15 @@ fn main() {
                         eprintln!("sudare: {} contrast={:?}", m.id, contrast_of(&m.id));
                     }
                 }
+                "audio" => {
+                    for line in audio_lines() {
+                        eprintln!("sudare: {line}");
+                    }
+                }
+                other if other.starts_with("audio ") => match set_audio_now(other[6..].trim()) {
+                    Ok(msg) => eprintln!("sudare: {msg}"),
+                    Err(e) => eprintln!("sudare: {e}"),
+                },
                 "scale" => print_scale(),
                 other if other.starts_with("scale ") => {
                     if let Err(e) = apply_scale(other[6..].trim()) {
@@ -1605,15 +1804,6 @@ fn main() {
                     }
                     eprintln!("sudare: hotkeys {msg}");
                 }
-                other if other == "profile list" => {
-                    let names: Vec<String> = settings::load()
-                        .0
-                        .profiles
-                        .iter()
-                        .map(|(k, e)| if e.ignore_missing { format!("{k} (ignore missing)") } else { k.clone() })
-                        .collect();
-                    eprintln!("sudare: profiles {names:?}");
-                }
                 other if other.starts_with("profile save ") => {
                     let name = other["profile save ".len()..].trim();
                     match save_named_profile(name) {
@@ -1622,16 +1812,25 @@ fn main() {
                     }
                 }
                 other if other.starts_with("profile ") => {
-                    let name = other["profile ".len()..].trim();
-                    report_profile(apply_named_profile(name), name);
-                    commands.show();
+                    let rest = other["profile ".len()..].trim();
+                    let words: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+                    // Editing subcommands share the CLI parser; a bare name applies.
+                    if matches!(
+                        words.first().map(String::as_str),
+                        Some("save" | "list" | "ignore-missing" | "audio")
+                    ) {
+                        run_profile_cli(&words);
+                    } else {
+                        report_profile(apply_named_profile(rest), rest);
+                        commands.show();
+                    }
                 }
                 "primary" => {
                     report_profile(apply_named_profile("primary"), "primary");
                     commands.show();
                 }
                 other => eprintln!(
-                    "sudare: unknown command {other:?} (status | monitors | brightness [pct] | contrast [pct] | volume [pct] | vcp <code> [raw now] | caps | apply WxH@Hz | hdr on|off | hotkey <name> <chord> | hotkeys | profile <name> | profile save <name> | profile ignore-missing <name> on|off | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit)"
+                    "sudare: unknown command {other:?} (status | monitors | brightness [pct] | contrast [pct] | volume [pct] | vcp <code> [raw now] | caps | scale [pct|--step n|restore] | audio [endpoint] | apply WxH@Hz | hdr on|off | hotkey <name> <chord> | hotkeys | profile <name> | profile save <name> | profile ignore-missing <name> on|off | profile audio <name> <endpoint|none> | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit)"
                 ),
             }
         }

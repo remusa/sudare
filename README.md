@@ -24,7 +24,7 @@ light.
 - [x] System sleep / display-off timeout control (AC)
 - [ ] Scale apply (per-monitor step read/write; Windows applies it at sign-in)
 - [x] More DDC/CI controls: volume write, input source, color temperature, power state reads (capability-gated)
-- [ ] Audio output per profile
+- [x] Audio output per profile (endpoint id, applied after the displays, verified with rollback)
 - [x] Confirmation timer with automatic rollback after a profile change
 - [x] "Ignore missing displays" option for profiles
 - [ ] Rotation, identify overlay, startup notification
