@@ -1629,30 +1629,42 @@ fn main() {
     drop(tray_slot.lock().unwrap_or_else(|e| e.into_inner()).take());
 }
 
-/// One line per monitor: effective vs recommended scale and the stored step.
+/// The step to store so `target` percent shows, given the live scale and the
+/// stored step. The step is relative to the recommended scale, which the two
+/// imply; a state that implies a recommended scale off the ladder is refused.
+fn scale_step_for(target: u32, current: u32, stored: i32) -> Result<i32, String> {
+    let Some(t) = display_core::scale_index(target) else {
+        return Err(format!("{target}% is not a standard step"));
+    };
+    let Some(c) = display_core::scale_index(current) else {
+        return Err(format!("current scale {current}% is not a standard step; refusing to guess"));
+    };
+    let rec = c as i32 - stored;
+    if !(0..display_core::SCALE_STEPS.len() as i32).contains(&rec) {
+        return Err(format!(
+            "inconsistent state: {current}% at step {stored} implies recommended index {rec}"
+        ));
+    }
+    Ok(t as i32 - rec)
+}
+
+/// One line per monitor: live scale, the stored step and its registry key.
 fn print_scale() {
     for m in monitors() {
         let eff = m.scale_percent.map(|p| format!("{p}%")).unwrap_or_else(|| "-".into());
-        let rec = m.scale_recommended.map(|p| format!("{p}%")).unwrap_or_else(|| "-".into());
         match scale_setting_of(&m.id) {
             Ok(Some((key, step))) => {
-                let means = m
-                    .scale_recommended
-                    .and_then(|r| display_core::scale_from_relative(r, step));
-                eprintln!(
-                    "sudare: {} scale={eff} recommended={rec} step={step} stored={means:?} key={key}",
-                    m.id
-                );
+                eprintln!("sudare: {} scale={eff} step={step} key={key}", m.id)
             }
-            Ok(None) => eprintln!("sudare: {} scale={eff} recommended={rec} no stored step", m.id),
-            Err(e) => eprintln!("sudare: {} scale={eff} recommended={rec} stored step unreadable: {e}", m.id),
+            Ok(None) => eprintln!("sudare: {} scale={eff} no stored step", m.id),
+            Err(e) => eprintln!("sudare: {} scale={eff} stored step unreadable: {e}", m.id),
         }
     }
 }
 
 /// Set the primary monitor's scale to a standard step. Guarded: only standard
-/// percentages, only when the OS reports a recommended scale, old value backed
-/// up before the write. Applies at the next sign-in.
+/// percentages, a readable stored step, a self-consistent current state, and
+/// the old value backed up before the write. Applies at the next sign-in.
 fn apply_scale(arg: &str) -> Result<(), String> {
     let pct: u32 = arg.parse().map_err(|_| format!("bad scale {arg:?} (want a percent)"))?;
     if display_core::scale_index(pct).is_none() {
@@ -1662,19 +1674,14 @@ fn apply_scale(arg: &str) -> Result<(), String> {
         .into_iter()
         .find(|m| m.primary)
         .ok_or("no primary monitor")?;
-    let rec = m
-        .scale_recommended
-        .ok_or("the OS reports no recommended scale; refusing to guess")?;
-    let step = display_core::relative_step(pct, rec).ok_or_else(|| format!("cannot encode {pct}%"))?;
-    // Show what is stored now before touching it.
-    match scale_setting_of(&m.id) {
-        Ok(Some((key, old))) => eprintln!(
-            "sudare: {} scale now {}% (recommended {rec}%) step={old} key={key}",
-            m.id,
-            m.scale_percent.map(|p| p.to_string()).unwrap_or_else(|| "-".into())
-        ),
-        Ok(None) => eprintln!("sudare: {} no stored step yet", m.id),
-        Err(e) => eprintln!("sudare: {} stored step unreadable: {e}", m.id),
+    let cur = m.scale_percent.ok_or("the OS reports no current scale")?;
+    let (key, old) = scale_setting_of(&m.id)?
+        .ok_or("no stored scale step; refusing to write blind")?;
+    let step = scale_step_for(pct, cur, old)?;
+    eprintln!("sudare: {} scale now {cur}% step={old} key={key}", m.id);
+    if step == old {
+        eprintln!("sudare: already {pct}%");
+        return Ok(());
     }
     let line = set_scale_step_of(&m.id, step, &scale_backup_path())?;
     eprintln!("sudare: {line}");
@@ -1684,7 +1691,7 @@ fn apply_scale(arg: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{confirm_step, hotkey_bindings, parse_mode};
+    use super::{confirm_step, hotkey_bindings, parse_mode, scale_step_for};
 
     #[test]
     fn parse_mode_accepts_wxh_hz_and_rejects_junk() {
@@ -1723,6 +1730,23 @@ mod tests {
         // Expiry reverts, and stays reverted if poll runs late.
         assert_eq!(confirm_step(15.0, 15.0, 1), (None, true, true));
         assert_eq!(confirm_step(15.0, 16.0, 0), (None, true, true));
+    }
+
+
+    #[test]
+    fn scale_step_is_relative_to_the_implied_recommended_scale() {
+        // 150% at step 0 means 150% is recommended: one step up is +1.
+        assert_eq!(scale_step_for(175, 150, 0), Ok(1));
+        assert_eq!(scale_step_for(125, 150, 0), Ok(-1));
+        // Already there.
+        assert_eq!(scale_step_for(150, 150, 0), Ok(0));
+        // 100% at step -3 implies recommended index 3 (175%): no change.
+        assert_eq!(scale_step_for(100, 100, -3), Ok(-3));
+        // A state implying a recommended scale below the ladder is refused.
+        assert!(scale_step_for(175, 100, 1).is_err());
+        // Non-standard inputs are refused, never clamped.
+        assert!(scale_step_for(333, 150, 0).is_err());
+        assert!(scale_step_for(175, 151, 0).is_err());
     }
 
 }
