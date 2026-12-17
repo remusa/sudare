@@ -186,6 +186,14 @@ fn set_scale_step_of(id: &str, step: i32, backup: &std::path::Path) -> Result<St
     }
 }
 
+fn restore_scale_step_of(id: &str, backup: &std::path::Path) -> Result<String, String> {
+    if fixture_enabled() {
+        display_core::sample_fixture().restore_scale_step(id, backup)
+    } else {
+        display_core::backend().restore_scale_step(id, backup)
+    }
+}
+
 /// Where the pre-write PerMonitorSettings backup lands: next to settings.
 fn scale_backup_path() -> std::path::PathBuf {
     settings::new_settings_path()
@@ -1666,10 +1674,6 @@ fn print_scale() {
 /// percentages, a readable stored step, a self-consistent current state, and
 /// the old value backed up before the write. Applies at the next sign-in.
 fn apply_scale(arg: &str) -> Result<(), String> {
-    let pct: u32 = arg.parse().map_err(|_| format!("bad scale {arg:?} (want a percent)"))?;
-    if display_core::scale_index(pct).is_none() {
-        return Err(format!("{pct}% is not a standard step ({:?})", display_core::SCALE_STEPS));
-    }
     let m = monitors()
         .into_iter()
         .find(|m| m.primary)
@@ -1677,15 +1681,46 @@ fn apply_scale(arg: &str) -> Result<(), String> {
     let cur = m.scale_percent.ok_or("the OS reports no current scale")?;
     let (key, old) = scale_setting_of(&m.id)?
         .ok_or("no stored scale step; refusing to write blind")?;
-    let step = scale_step_for(pct, cur, old)?;
     eprintln!("sudare: {} scale now {cur}% step={old} key={key}", m.id);
+
+    // `restore` puts back the backed-up value: the only way back before the
+    // sign-in that makes a written step take effect.
+    if arg == "restore" {
+        let line = restore_scale_step_of(&m.id, &scale_backup_path())?;
+        eprintln!("sudare: {line}");
+        eprintln!("sudare: sign out and back in to apply it");
+        return Ok(());
+    }
+
+    // `--step <n>` writes a step as-is (for the pending state a sign-in has
+    // not resolved yet); a percentage goes through the ladder.
+    let (step, want) = match arg.strip_prefix("--step ") {
+        Some(n) => {
+            let step: i32 = n.trim().parse().map_err(|_| format!("bad step {n:?}"))?;
+            (step, format!("step {step}"))
+        }
+        None => {
+            let pct: u32 = arg
+                .parse()
+                .map_err(|_| format!("bad scale {arg:?} (want a percent, --step <n> or restore)"))?;
+            if display_core::scale_index(pct).is_none() {
+                return Err(format!("{pct}% is not a standard step ({:?})", display_core::SCALE_STEPS));
+            }
+            match scale_step_for(pct, cur, old) {
+                Ok(step) => (step, format!("{pct}%")),
+                Err(e) => {
+                    return Err(format!("{e}; a pending write can be undone with `scale restore`"))
+                }
+            }
+        }
+    };
     if step == old {
-        eprintln!("sudare: already {pct}%");
+        eprintln!("sudare: already at step {old}");
         return Ok(());
     }
     let line = set_scale_step_of(&m.id, step, &scale_backup_path())?;
     eprintln!("sudare: {line}");
-    eprintln!("sudare: sign out and back in to apply {pct}%");
+    eprintln!("sudare: sign out and back in to apply {want}");
     Ok(())
 }
 

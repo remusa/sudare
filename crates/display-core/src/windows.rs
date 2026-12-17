@@ -241,6 +241,15 @@ impl DisplayBackend for WindowsBackend {
         write_scale_step(&stable, step, backup)
     }
 
+    fn restore_scale_step(
+        &self,
+        monitor_id: &str,
+        backup: &std::path::Path,
+    ) -> Result<String, String> {
+        let stable = stable_id_of(monitor_id)?;
+        restore_scale_step(&stable, backup)
+    }
+
     fn brightness(&self, monitor_id: &str) -> Result<Option<u32>, String> {
         with_physical_monitor(monitor_id, |h| {
             // DDC reads intermittently fail on real panels (a successful set
@@ -1003,6 +1012,8 @@ fn read_scale_step(stable_id: &str) -> Result<(String, i32), String> {
 /// first. Returns a before/after line for the log.
 fn write_scale_step(stable_id: &str, step: i32, backup: &std::path::Path) -> Result<String, String> {
     let (name, old) = read_scale_step(stable_id)?;
+    // One backup file per monitor key, so a second display cannot overwrite it.
+    let backup = &crate::backup_path_for(backup, &name);
     let reg = format!(
         "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\{PER_MONITOR}\\{name}]\r\n\"DpiValue\"=dword:{:08x}\r\n",
         old as u32
@@ -1022,4 +1033,26 @@ fn write_scale_step(stable_id: &str, step: i32, backup: &std::path::Path) -> Res
         return Err(format!("cannot write {name}\\DpiValue: {}", rc.0));
     }
     Ok(format!("{name}: DpiValue {old} -> {step} (backup {})", backup.display()))
+}
+
+fn restore_scale_step(stable_id: &str, backup: &std::path::Path) -> Result<String, String> {
+    let (name, cur) = read_scale_step(stable_id)?;
+    let path = crate::backup_path_for(backup, &name);
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("backup {}: {e}", path.display()))?;
+    let (key, step) = crate::parse_scale_backup(&text)
+        .ok_or_else(|| format!("{} is not a sudare backup", path.display()))?;
+    if key != name {
+        return Err(format!("backup is for {key}, not {name}"));
+    }
+    let hkey = reg_open(HKEY_CURRENT_USER, &format!(r"{PER_MONITOR}\{name}"), KEY_SET_VALUE)?;
+    let value = device_arg("DpiValue");
+    let data = step.to_le_bytes();
+    // SAFETY: valid key, NUL-terminated name, 4-byte DWORD buffer.
+    let rc = unsafe {
+        RegSetValueExW(hkey.0, windows::core::PCWSTR(value.as_ptr()), None, REG_DWORD, Some(&data))
+    };
+    if rc.is_err() {
+        return Err(format!(r"cannot write {name}\DpiValue: {}", rc.0));
+    }
+    Ok(format!("{name}: DpiValue {cur} -> {step} restored from {}", path.display()))
 }

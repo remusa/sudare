@@ -94,6 +94,43 @@ pub fn scale_from_relative(recommended_percent: u32, step: i32) -> Option<u32> {
     SCALE_STEPS.get(idx).copied()
 }
 
+/// Backup file for one monitor key: the base name plus a sanitized key, so a
+/// second monitor's write cannot overwrite the first monitor's backup.
+pub fn backup_path_for(base: &std::path::Path, key: &str) -> std::path::PathBuf {
+    let safe: String = key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(96)
+        .collect();
+    let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("backup");
+    let name = format!("{stem}-{safe}.reg");
+    match base.parent() {
+        Some(dir) => dir.join(name),
+        None => std::path::PathBuf::from(name),
+    }
+}
+
+/// Read the monitor key and DpiValue out of a backup `.reg` written by
+/// [`DisplayBackend::set_scale_step`]. `None` when the file is not one of ours.
+pub fn parse_scale_backup(text: &str) -> Option<(String, i32)> {
+    let mut key = None;
+    let mut step = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if key.is_none() {
+            if let Some(rest) = line.strip_prefix('[') {
+                let path = rest.strip_suffix(']')?;
+                let idx = path.rfind("PerMonitorSettings\\")?;
+                key = Some(path[idx + "PerMonitorSettings\\".len()..].to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("\"DpiValue\"=dword:") {
+            // DpiValue is signed; the .reg form is 8 hex digits (two's complement).
+            step = Some(u32::from_str_radix(v.trim(), 16).ok()? as i32);
+        }
+    }
+    Some((key?, step?))
+}
+
 /// Resolve a persisted identity back to the currently attached monitor.
 /// Re-detect cycles reorder GDI names (ghost/virtual displays come and go),
 /// so `stable_id` is the only safe join key.
@@ -148,6 +185,14 @@ pub trait DisplayBackend: Send + Sync {
     /// first. Takes effect at the next sign-in. Default: unsupported.
     fn set_scale_step(&self, monitor_id: &str, step: i32, backup: &std::path::Path) -> Result<String, String> {
         let _ = (monitor_id, step, backup);
+        Err("scale settings are not supported on this platform yet".to_string())
+    }
+
+    /// Put back the `DpiValue` recorded in `backup`. This is the only way back
+    /// before the sign-in that makes a written step take effect. Default:
+    /// unsupported.
+    fn restore_scale_step(&self, monitor_id: &str, backup: &std::path::Path) -> Result<String, String> {
+        let _ = (monitor_id, backup);
         Err("scale settings are not supported on this platform yet".to_string())
     }
 
@@ -530,15 +575,28 @@ impl DisplayBackend for FixtureBackend {
     /// Canned step 0 (= recommended) for every fixture monitor; writes are
     /// simulated so the guarded flow is exercisable headless.
     fn scale_setting(&self, monitor_id: &str) -> Result<Option<(String, i32)>, String> {
-        Ok(self
-            .0
-            .iter()
-            .find(|m| m.id == monitor_id)
-            .map(|m| (format!("{}-key", m.stable_id), 0)))
+        Ok(self.0.iter().find(|m| m.id == monitor_id).map(|m| {
+            (
+                format!("{}-key", m.stable_id),
+                FIXTURE_SCALE_STEP.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        }))
     }
 
     fn set_scale_step(&self, monitor_id: &str, step: i32, backup: &std::path::Path) -> Result<String, String> {
-        Ok(format!("{monitor_id}: fixture DpiValue -> {step} (backup {})", backup.display()))
+        let old = FIXTURE_SCALE_STEP.swap(step, std::sync::atomic::Ordering::Relaxed);
+        Ok(format!(
+            "{monitor_id}: fixture DpiValue {old} -> {step} (backup {})",
+            backup.display()
+        ))
+    }
+
+    fn restore_scale_step(&self, monitor_id: &str, backup: &std::path::Path) -> Result<String, String> {
+        let old = FIXTURE_SCALE_STEP.swap(0, std::sync::atomic::Ordering::Relaxed);
+        Ok(format!(
+            "{monitor_id}: fixture DpiValue {old} -> 0 (restored from {})",
+            backup.display()
+        ))
     }
 
     /// Canned brightness so the UI flow works headless; the value sticks
@@ -602,6 +660,9 @@ fn fixture_vcp() -> &'static std::sync::Mutex<Vec<(u8, u32, u32)>> {
 }
 
 static FIXTURE_BRIGHTNESS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(60);
+/// Canned per-monitor scale step; `set_scale_step` stores here so the read
+/// path reflects a write within one process, like a real sign-in would.
+static FIXTURE_SCALE_STEP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static FIXTURE_CONTRAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(50);
 
 /// Two-monitor fixture: primary 4K240 + secondary 1080p60.
@@ -1085,4 +1146,33 @@ mod tests {
         // Back to the canned default so other tests see the documented value.
         fb.set_brightness("\\\\.\\DISPLAY1", 60).unwrap();
     }
+
+    #[test]
+    fn backup_path_is_per_monitor_key() {
+        let base = std::path::Path::new("/tmp/permonitor-backup.reg");
+        let a = super::backup_path_for(base, "AAA111_01_07E9_0F^1111");
+        let b = super::backup_path_for(base, "BBB222_01_07E9_0F^2222");
+        assert_ne!(a, b);
+        assert_eq!(a.parent(), base.parent());
+        assert!(a.to_string_lossy().ends_with(".reg"));
+        // Separators and carets cannot leak into the file name.
+        assert!(!a.to_string_lossy().contains('^'));
+        assert!(!a.to_string_lossy().contains('/') || a.parent() == base.parent());
+    }
+
+    #[test]
+    fn scale_backup_parses_key_and_step() {
+        let text = "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Control Panel\\Desktop\\PerMonitorSettings\\SAM78B616780800_01_07E9_07^A3F4]\r\n\"DpiValue\"=dword:00000000\r\n";
+        assert_eq!(
+            super::parse_scale_backup(text),
+            Some(("SAM78B616780800_01_07E9_07^A3F4".to_string(), 0))
+        );
+        // A negative step round-trips through the hex form.
+        let neg = "[HKEY_CURRENT_USER\\Control Panel\\Desktop\\PerMonitorSettings\\K1]\r\n\"DpiValue\"=dword:fffffffd\r\n";
+        assert_eq!(super::parse_scale_backup(neg), Some(("K1".to_string(), -3)));
+        // Not one of ours.
+        assert_eq!(super::parse_scale_backup("hello"), None);
+        assert_eq!(super::parse_scale_backup("[HKEY_CURRENT_USER\\Other]\r\n\"DpiValue\"=dword:0\r\n"), None);
+    }
+
 }
