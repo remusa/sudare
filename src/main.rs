@@ -7,9 +7,9 @@
 //! - `WM_DISPLAYCHANGE` watcher thread (windows) feeding the same handler as the Simulate button
 //! - legacy settings fallback read (`settings.rs`)
 //! - single-instance guard, login-item autostart toggle (off UI thread)
-//! - stdin commands for session-1 driving: status | displaychange | open | show | hide | focus | quit
-//! - named display profiles + RegisterHotkey chords (#879): `profile <name>`, `profile save <name>`,
-//!   `primary`; the AHK chords on apollo call the CLI instead of .bat files
+//! - stdin commands for scripted driving: status | displaychange | open | show | hide | focus | quit
+//! - named display profiles + RegisterHotkey chords: `profile <name>`, `profile save <name>`,
+//!   `primary`; external scripts call the CLI
 
 // Platform display calls go through display-core (crates/display-core); unsafe stays there.
 
@@ -81,8 +81,8 @@ struct State {
     sleep_msg: String,
 }
 
-/// Dev/test fixture mode: canned Apollo topology instead of hardware, so
-/// the UI can be exercised with Apollo asleep or the monitor off.
+/// Dev/test fixture mode: canned two-monitor topology instead of hardware,
+/// so the UI can be exercised without a monitor attached.
 fn fixture_enabled() -> bool {
     std::env::var_os("SUDARE_FIXTURE").is_some()
 }
@@ -121,7 +121,7 @@ fn set_hdr(id: &str, enable: bool) -> Result<(), String> {
 
 fn brightness_of(id: &str) -> Option<u32> {
     let r = if fixture_enabled() {
-        display_core::apollo_fixture().brightness(id)
+        display_core::sample_fixture().brightness(id)
     } else {
         display_core::brightness(id)
     };
@@ -136,7 +136,7 @@ fn brightness_of(id: &str) -> Option<u32> {
 
 fn set_brightness(id: &str, pct: u32) -> Result<(), String> {
     if fixture_enabled() {
-        display_core::apollo_fixture().set_brightness(id, pct)
+        display_core::sample_fixture().set_brightness(id, pct)
     } else {
         display_core::set_brightness(id, pct)
     }
@@ -168,7 +168,7 @@ fn make_primary(id: &str) -> Result<(), String> {
 
 fn sleep_settings() -> Result<power::SleepSettings, String> {
     if fixture_enabled() {
-        // Canned, apollo-shaped: 15 min standby, 10 min screen off.
+        // Canned: 15 min standby, 10 min screen off.
         return Ok(power::SleepSettings { standby_min: 15, display_off_min: 10 });
     }
     power::read()
@@ -939,8 +939,8 @@ fn main() {
         }
     }
 
-    // Global hotkeys (RegisterHotKey, Windows only). Conflicts with the AHK
-    // chords still running on apollo are surfaced, never silently dropped.
+    // Global hotkeys (RegisterHotKey, Windows only). Conflicts with other
+    // apps holding the same chord are surfaced, never silently dropped.
     if cfg!(windows) && !headless && !fixture_enabled() {
         let reveal = app.handle();
         let on_hotkey: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |name: &str| {
@@ -974,7 +974,7 @@ fn main() {
         }
     }
 
-    // Stdin commands for session-1 / scripted driving.
+    // Stdin commands for scripted driving.
     let commands = app.handle();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {

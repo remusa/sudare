@@ -1,8 +1,8 @@
 //! Settings load with legacy fallback.
 //!
 //! The Tauri fork stores settings at `<appdata>/com.zpix1.windisplay/settings.json`.
-//! Spike rule (plan decision 3): read order new → legacy, write new only, so the
-//! replacement can take over apollo without losing tuned settings.
+//! Read order new → legacy, write new only, so the replacement can take
+//! over from the previous app without losing tuned settings.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

@@ -1,12 +1,11 @@
 //! Cross-platform display backend for Sudare.
 //!
 //! Trait on day one, backends in platform order: Windows first, then Linux,
-//! then macOS (see homelab `docs/plans/windisplay-rewrite-plan.md`).
+//! then macOS.
 //!
-//! Clean-room: implemented from Win32 documentation/headers and our own
-//! measured findings (`hosts/apollo/findings/display-dpi-350.md` in the
-//! homelab repo). No code from the Tauri fork is reproduced here; see
-//! `PROVENANCE.md` at the repo root.
+//! Independent implementation: written from Win32 documentation/headers and
+//! measured behaviour on Windows hardware. No code from the Tauri fork is
+//! reproduced here; see `PROVENANCE.md` at the repo root.
 
 use std::sync::Arc;
 
@@ -56,7 +55,7 @@ pub struct MonitorInfo {
     /// every enumeration. Settings persist THIS, never the GDI name — the
     /// findings recipe (`display-dpi-350.md`). Falls back to `id`.
     pub stable_id: String,
-    /// Friendly name from the monitor's EDID, e.g. "Odyssey G81SF".
+    /// Friendly name from the monitor's EDID, e.g. "Example 4K panel".
     pub name: String,
     pub primary: bool,
     pub current: Option<Mode>,
@@ -78,8 +77,7 @@ pub fn scale_index(percent: u32) -> Option<usize> {
 
 /// The value Windows stores in `PerMonitorSettings\<monitor>\DpiValue` is a
 /// step RELATIVE to the display's recommended scale (0 = recommended). This
-/// is the encoding whose absolute-DPI confusion caused the 350% clamp bug
-/// (homelab `hosts/apollo/findings/display-dpi-350.md`).
+/// is the encoding whose absolute-DPI confusion caused the 350% clamp bug.
 pub fn relative_step(target_percent: u32, recommended_percent: u32) -> Option<i32> {
     let t = scale_index(target_percent)? as i32;
     let r = scale_index(recommended_percent)? as i32;
@@ -156,8 +154,8 @@ pub trait DisplayBackend: Send + Sync {
 
 // -- Profiles ----------------------------------------------------------------
 // A profile is a named set of per-monitor settings joined by stable_id
-// (never the GDI name, which reorders across re-detect cycles). The AHK
-// chords on apollo call `sudare profile <name>` instead of .bat files.
+// (never the GDI name, which reorders across re-detect cycles). External
+// scripts call `sudare profile <name>`.
 
 /// One monitor's part of a profile. `None` leaves that aspect alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,7 +219,7 @@ pub fn apply_profile(
 }
 
 // -- Hotkeys -----------------------------------------------------------------
-// Chord defaults match apollo's AHK (Hotkeys.ahk): ^+!PgUp gaming,
+// Chord defaults follow the previous AHK setup: ^+!PgUp gaming,
 // ^+!PgDn office, ^+!Home primary. Registered with RegisterHotKey on Windows.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,7 +302,7 @@ pub fn parse_chord(s: &str) -> Option<Chord> {
     Some(chord)
 }
 
-/// Default profile chords, matching apollo's AHK today.
+/// Default profile chords.
 pub fn default_hotkeys() -> Vec<(String, Chord)> {
     let c = |key| Chord { ctrl: true, shift: true, alt: true, key };
     vec![
@@ -368,8 +366,8 @@ pub fn summarize(monitors: &[MonitorInfo]) -> String {
     }
 }
 
-/// Canned backend for development/testing without hardware (Apollo asleep,
-/// monitor off, CI runners). Also the fixture the UI renders in tests.
+/// Canned backend for development/testing without hardware (no monitor
+/// attached, CI runners). Also the fixture the UI renders in tests.
 pub struct FixtureBackend(pub Vec<MonitorInfo>);
 
 impl DisplayBackend for FixtureBackend {
@@ -405,12 +403,12 @@ impl DisplayBackend for FixtureBackend {
 
 static FIXTURE_BRIGHTNESS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(60);
 
-/// Apollo-shaped fixture: primary 4K240 + secondary 1080p60 (iGPU).
-pub fn apollo_fixture() -> FixtureBackend {
+/// Two-monitor fixture: primary 4K240 + secondary 1080p60.
+pub fn sample_fixture() -> FixtureBackend {
     let m = |id: &str, primary: bool, cur: Mode, modes: Vec<Mode>| MonitorInfo {
         id: id.to_string(),
         stable_id: format!("{id}#stable"),
-        name: if primary { "Odyssey G81SF" } else { "Second screen" }.to_string(),
+        name: if primary { "Primary display" } else { "Second screen" }.to_string(),
         primary,
         current: Some(cur),
         scale_percent: Some(if primary { 150 } else { 100 }),
@@ -447,7 +445,7 @@ impl DisplayBackend for StubBackend {
     }
 }
 
-/// Apollo-shaped fixture when writing tests is overkill; env-gated in the app.
+/// Sample fixture for small checks; env-gated in the app.
 
 pub fn backend() -> Box<dyn DisplayBackend> {
     #[cfg(windows)]
@@ -476,9 +474,9 @@ pub fn monitors() -> Vec<MonitorInfo> {
     backend().monitors()
 }
 
-/// All monitors from the canned Apollo fixture (SUDARE_FIXTURE=1).
+/// All monitors from the canned fixture (SUDARE_FIXTURE=1).
 pub fn fixture_monitors() -> Vec<MonitorInfo> {
-    apollo_fixture().monitors()
+    sample_fixture().monitors()
 }
 
 /// Apply a mode on the real backend (resolution + refresh).
@@ -488,12 +486,12 @@ pub fn apply_mode(monitor_id: &str, mode: Mode) -> Result<(), String> {
 
 /// Apply a mode against the fixture backend (always Ok; no hardware).
 pub fn fixture_apply_mode(monitor_id: &str, mode: Mode) -> Result<(), String> {
-    apollo_fixture().apply_mode(monitor_id, mode)
+    sample_fixture().apply_mode(monitor_id, mode)
 }
 
 /// Make one monitor primary against the fixture backend (always Ok).
 pub fn fixture_make_primary(monitor_id: &str) -> Result<(), String> {
-    apollo_fixture().make_primary(monitor_id)
+    sample_fixture().make_primary(monitor_id)
 }
 
 /// Toggle HDR on the real backend.
@@ -532,7 +530,7 @@ pub fn brightness_raw(percent: u32, min: u32, max: u32) -> u32 {
 
 /// Toggle HDR against the fixture backend (always Ok; no hardware).
 pub fn fixture_set_hdr(monitor_id: &str, enable: bool) -> Result<(), String> {
-    apollo_fixture().set_hdr(monitor_id, enable)
+    sample_fixture().set_hdr(monitor_id, enable)
 }
 
 /// One-line summary of the primary display's current mode, for status text.
@@ -540,9 +538,9 @@ pub fn current_mode_summary() -> String {
     summarize(&monitors())
 }
 
-/// Summary from the canned Apollo fixture (SUDARE_FIXTURE=1 dev/test mode).
+/// Summary from the canned fixture (SUDARE_FIXTURE=1 dev/test mode).
 pub fn fixture_mode_summary() -> String {
-    summarize(&apollo_fixture().monitors())
+    summarize(&sample_fixture().monitors())
 }
 
 #[cfg(test)]
@@ -630,8 +628,8 @@ mod tests {
     }
 
     #[test]
-    fn fixture_mirrors_apollo_topology() {
-        let f = apollo_fixture();
+    fn fixture_has_two_monitors() {
+        let f = sample_fixture();
         let ms = f.monitors();
         assert_eq!(ms.len(), 2);
         let primary = ms.iter().find(|m| m.primary).expect("fixture has primary");
@@ -652,8 +650,7 @@ mod tests {
 
     #[test]
     fn scale_step_is_recommended_relative() {
-        // 4K on the Odyssey recommends 150%; numbers from
-        // hosts/apollo/findings/display-dpi-350.md.
+        // A 4K panel commonly recommends 150%.
         assert_eq!(relative_step(150, 150), Some(0));
         assert_eq!(relative_step(175, 150), Some(1)); // observed DpiValue = 0x1
         assert_eq!(relative_step(350, 150), Some(6)); // the clamp target (maxRel=+6)
@@ -678,7 +675,7 @@ mod tests {
 
     #[test]
     fn profile_roundtrip_applies_only_differences() {
-        let fixture = apollo_fixture();
+        let fixture = sample_fixture();
         let ms = fixture.monitors();
         let saved = capture_profile(&ms, "gaming");
         assert_eq!(saved.monitors.len(), ms.len());
@@ -722,7 +719,7 @@ mod tests {
         assert!(parse_chord("pgup").is_none());
         assert!(parse_chord("ctrl+n").is_none());
         assert!(parse_chord("").is_none());
-        // Defaults mirror apollo's AHK (^+!PgUp gaming, ^+!PgDn office, ^+!Home primary).
+        // Defaults: ^+!PgUp gaming, ^+!PgDn office, ^+!Home primary.
         let d = default_hotkeys();
         assert_eq!((d[0].0.as_str(), d[0].1.key), ("gaming", ChordKey::PageUp));
         assert_eq!((d[1].0.as_str(), d[1].1.key), ("office", ChordKey::PageDown));
@@ -775,7 +772,7 @@ mod tests {
 
     #[test]
     fn fixture_brightness_roundtrips() {
-        let fb = apollo_fixture();
+        let fb = sample_fixture();
         fb.set_brightness("\\\\.\\DISPLAY1", 42).unwrap();
         assert_eq!(fb.brightness("\\\\.\\DISPLAY1").unwrap(), Some(42));
         // Clamped to a percentage.

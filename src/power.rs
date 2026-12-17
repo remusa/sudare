@@ -1,4 +1,4 @@
-//! System sleep / display-off timeouts (homelab#893).
+//! System sleep / display-off timeouts.
 //!
 //! Reads the active power scheme's AC values through PowrProf (locale-free,
 //! unlike parsing `powercfg /query` output) and writes one value back.
@@ -119,7 +119,7 @@ mod tests {
 
     #[test]
     fn minutes_and_seconds_roundtrip() {
-        // apollo's standby is 15 min = 0x384 seconds (read back from the OS).
+        // A common standby value: 15 min = 0x384 seconds.
         assert_eq!(min_to_secs(15), 0x384);
         assert_eq!(secs_to_min(0x384), 15);
         // "never" is 0 in both units.
