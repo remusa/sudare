@@ -96,6 +96,10 @@ struct State {
     audio_default: Option<String>,
     /// A profile apply waiting to be kept; it reverts when the timer expires.
     confirm: Option<Confirm>,
+    /// The mode list is expanded (it is long; collapsed by default).
+    modes_open: bool,
+    /// Diagnostics block expanded (hidden by default).
+    details_open: bool,
 }
 
 /// A profile apply waiting for the user to keep it.
@@ -877,6 +881,8 @@ fn init() -> State {
         pending_sleep: None,
         sleep_msg: String::new(),
         profiles,
+        modes_open: false,
+        details_open: false,
         audio_endpoints,
         audio_default,
         confirm: None,
@@ -932,6 +938,59 @@ fn button(
         .child(text(label).font(type_::LABEL).color(t.text))
 }
 
+/// One titled block: a header line with a rule, then the rows.
+fn section(key: &str, title: &str, t: &tok::Theme, rows: Vec<El>) -> El {
+    col()
+        .key(format!("section-{key}"))
+        .gap(space::S2)
+        .child(
+            row()
+                .gap(space::S2)
+                .center_y()
+                .child(text(title).font(type_::LABEL).color(t.text_secondary))
+                .child(rune::rule(0.5, t.separator).grow(1.0)),
+        )
+        .children(rows)
+}
+
+/// A row whose label sits in a fixed-width column, so controls line up down
+/// the page instead of drifting with the label's length.
+fn field(label: &str, t: &tok::Theme, control: El) -> El {
+    row()
+        .gap(space::S2)
+        .center_y()
+        .child(text(label).w(104.0).font(type_::LABEL).color(t.text_secondary))
+        .child(control)
+}
+
+/// An on/off switch: the whole row is the hit target, the track shows state.
+fn toggle(
+    key: &str,
+    label: &str,
+    on: bool,
+    t: tok::Theme,
+    f: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let track = row()
+        .key(format!("{key}-track"))
+        .w(36.0)
+        .h(20.0)
+        .px(2.0)
+        .radius(10.0)
+        .items_center()
+        .fill(if on { t.indicator } else { t.control_track });
+    let track = if on { track.justify_end() } else { track };
+    row()
+        .key(key)
+        .role("button")
+        .label(format!("{label}: {}", if on { "on" } else { "off" }))
+        .gap(space::S2)
+        .center_y()
+        .on_press(f)
+        .child(text(label).w(104.0).font(type_::LABEL).color(t.text))
+        .child(track.child(rune::el().w(16.0).h(16.0).radius(8.0).fill(t.knob)))
+}
+
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = tok::theme(cx.system_dark());
     // Modes of the selected monitor, cloned so the row closures can be 'static.
@@ -940,79 +999,95 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .get(s.selected)
         .map(|m| m.modes.clone())
         .unwrap_or_default();
-    col()
-        .key("window")
-        .fill(t.bg)
-        .px(space::S6)
-        .py(space::S6)
-        .gap(space::S3)
-        .child(
-            text("Sudare")
-                .key("title")
-                .font(type_::TITLE)
-                .color(t.text),
-        )
-        .child(
-            text(format!("mode: {}", s.mode))
-                .key("mode")
-                .font(type_::BODY)
-                .color(t.text_secondary),
-        )
-        .child(
-            text(format!(
-                "display changes: {} (revealed without focus: {})",
-                s.changes, s.revealed
-            ))
-            .key("changes")
-            .font(type_::BODY)
-            .color(t.text_secondary),
-        )
-        .child(
-            text(format!(
-                "settings: source={} showUIOnMonitorChange={} shortcut={} autostart={} pinned={}",
-                s.source, s.show_on_change, s.shortcut, s.login_on, s.pinned
-            ))
-            .key("settings")
-            .font(type_::BODY)
-            .color(t.text_secondary),
-        )
-        .child(
-            // Hotkey registration results; only present when registration ran.
-            text(if s.hotkey_status.is_empty() {
-                "hotkeys: off (fixture/headless) or none registered".to_string()
-            } else {
-                format!("hotkeys: {}", s.hotkey_status)
+
+    // Displays: one row each, the selected one highlighted.
+    let display_rows: Vec<El> = s
+        .monitors
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let label = monitor_label(m);
+            let active = i == s.selected;
+            row()
+                .key(format!("mon-{i}"))
+                .role("button")
+                .label(label.clone())
+                .h(24.0)
+                .px(space::S2)
+                .center()
+                .radius(radius::SM)
+                .fill(if active { t.indicator } else { t.card })
+                .on_press(move |s: &mut State, _tx: &mut Tx| {
+                    s.selected = i;
+                    s.mode_idx = 0;
+                    s.apply_msg.clear();
+                    let id = s.monitors.get(i).map(|m| m.id.clone());
+                    s.brightness = id.as_deref().and_then(brightness_of);
+                    s.contrast = id.as_deref().and_then(contrast_of);
+                    s.volume = id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::VOLUME));
+                    s.input_src =
+                        id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::INPUT_SOURCE));
+                    s.color_temp = id
+                        .as_deref()
+                        .and_then(|i| vcp_of(i, display_core::vcp::COLOR_TEMPERATURE));
+                    s.power_state =
+                        id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::POWER_STATE));
+                })
+                .child(text(label).font(type_::LABEL).color(t.text))
+        })
+        .collect();
+
+    // Modes: the list only expands on request (it is an enumeration, not a
+    // slider, and it is long).
+    let mode_rows: Vec<El> = if s.modes_open {
+        modes
+            .into_iter()
+            .enumerate()
+            .map(|(j, mode)| {
+                let active = j == s.mode_idx;
+                row()
+                    .key(format!("mode-{j}"))
+                    .role("button")
+                    .label(mode.to_string())
+                    .h(22.0)
+                    .px(space::S2)
+                    .center()
+                    .radius(radius::SM)
+                    .fill(if active { t.indicator } else { t.card })
+                    .on_press(move |s: &mut State, _tx: &mut Tx| {
+                        s.mode_idx = j;
+                        s.modes_open = false;
+                    })
+                    .child(text(mode.to_string()).font(type_::LABEL).color(t.text))
             })
-            .key("hotkeys")
-            .font(type_::BODY)
-            .color(t.text_secondary),
-        )
-        .child(
-            // Chord rebinding (#895): saved to settings; RegisterHotKey runs at
-            // startup, so a change says "restart" instead of pretending.
-            col()
-                .key("chords")
-                .gap(space::S1)
-                .children(s.chord_edits.iter().enumerate().map(|(i, (name, edit))| {
-                    let save_key = ["chord-save-0", "chord-save-1", "chord-save-2"][i];
-                    let save_name = name.clone();
-                    row()
-                        .key(format!("chord-{i}"))
-                        .gap(space::S2)
-                        .child(
-                            text(format!("{name}:"))
-                                .key(format!("chord-label-{i}"))
-                                .font(type_::LABEL)
-                                .color(t.text_secondary),
-                        )
-                        .child(
-                            rune::text_input(edit, type_::BODY)
-                                .key(format!("chord-edit-{i}"))
-                                .single_line()
-                                .w(200.0)
-                                .on_edit(move |s: &mut State| &mut s.chord_edits[i].1),
-                        )
-                        .child(button(save_key, "Save", t, move |s, _| {
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let chord_rows: Vec<El> = s
+        .chord_edits
+        .iter()
+        .enumerate()
+        .map(|(i, (name, edit))| {
+            let save_name = name.clone();
+            field(
+                name,
+                &t,
+                row()
+                    .gap(space::S2)
+                    .child(
+                        rune::text_input(edit, type_::BODY)
+                            .key(format!("chord-edit-{i}"))
+                            .single_line()
+                            .w(200.0)
+                            .on_edit(move |s: &mut State| &mut s.chord_edits[i].1),
+                    )
+                    .child(button(
+                        format!("chord-save-{i}"),
+                        "Save",
+                        t,
+                        move |s, _| {
                             let text = s.chord_edits[i].1.text.clone();
                             match display_core::parse_chord(&text) {
                                 Some(chord) => {
@@ -1028,271 +1103,359 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                     );
                                 }
                             }
-                        }))
-                })),
-        )
-        .child(
-            text(s.hotkey_msg.clone())
-                .key("hotkey-msg")
+                        },
+                    )),
+            )
+        })
+        .collect();
+
+    let profile_rows: Vec<El> = vec![
+        row()
+            .key("profiles-row")
+            .gap(space::S2)
+            .center_y()
+            .children(s.profiles.iter().enumerate().map(|(i, p)| {
+                button(p.name.clone(), &p.name, t, move |s, tx| apply_profile_ui(s, tx, i))
+            }))
+            .children(
+                s.confirm
+                    .is_some()
+                    .then(|| button("profile-keep", "keep", t, |s, _| keep_profile(s))),
+            )
+            .children(
+                s.confirm
+                    .is_some()
+                    .then(|| button("profile-revert", "revert", t, |s, _| revert_profile(s))),
+            )
+            .child(
+                text(match &s.confirm {
+                    Some(c) => format!("keep {}? revert in {}s", c.name, c.left),
+                    None if s.profiles.is_empty() => "no saved profiles".to_string(),
+                    None => String::new(),
+                })
+                .key("profiles")
                 .font(type_::LABEL)
                 .color(t.text_secondary),
-        )
-        .child(
-            // System sleep: current values first; a change is armed then
-            // confirmed, and the startup value stays one Restore away (#893).
-            row()
-                .key("sleep-row")
-                .gap(space::S2)
-                .child(
-                    text(match s.sleep {
-                        Some(sl) => format!(
-                            "sleep (AC): standby {} min, screen off {} min",
-                            sl.standby_min, sl.display_off_min
-                        ),
-                        None => "sleep (AC): unavailable".to_string(),
-                    })
-                    .key("sleep")
-                    .font(type_::BODY)
-                    .color(t.text_secondary),
-                )
-                .child(button("sleep-dec", "-15", t, |s, _| arm_sleep(s, -15)))
-                .child(button("sleep-inc", "+15", t, |s, _| arm_sleep(s, 15)))
-                .child(button("sleep-apply", "Confirm", t, |s, _| confirm_sleep(s)))
-                .child(button("sleep-restore", "Restore", t, |s, _| restore_sleep(s))),
-        )
-        .child(
-            text(s.sleep_msg.clone())
-                .key("sleep-msg")
+            ),
+    ];
+
+    // Diagnostics: hidden unless asked for.
+    let detail_rows: Vec<El> = if s.details_open {
+        vec![
+            text(format!("mode: {}", s.mode))
+                .key("mode")
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .wrap(),
+            text(format!(
+                "display changes: {} (revealed without focus: {})",
+                s.changes, s.revealed
+            ))
+            .key("changes")
+            .font(type_::BODY)
+            .color(t.text_secondary)
+            .wrap(),
+            text(format!(
+                "settings: source={} showUIOnMonitorChange={} shortcut={} autostart={} pinned={}",
+                s.source, s.show_on_change, s.shortcut, s.login_on, s.pinned
+            ))
+            .key("settings")
+            .font(type_::BODY)
+            .color(t.text_secondary)
+            .wrap(),
+            text(if s.hotkey_status.is_empty() {
+                "hotkeys: off (fixture/headless) or none registered".to_string()
+            } else {
+                format!("hotkeys: {}", s.hotkey_status)
+            })
+            .key("hotkeys")
+            .font(type_::BODY)
+            .color(t.text_secondary)
+            .wrap(),
+        ]
+    } else {
+        Vec::new()
+    };
+
+    // Everything that scrolls.
+    let content = col()
+        .key("content")
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(rune::ScrollSpec::default())
+        .gap(space::S3)
+        .child(section("displays", "Displays", &t, display_rows))
+        .child(section(
+            "mode",
+            "Mode",
+            &t,
+            vec![
+                row()
+                    .key("mode-row")
+                    .gap(space::S2)
+                    .center_y()
+                    .child(
+                        button("mode-expand", "choose", t, |s, _| s.modes_open = !s.modes_open)
+                            .key(if s.modes_open { "mode-collapse" } else { "mode-expand" }),
+                    )
+                    .child(
+                        text(format!(
+                            "{}  ({} modes)",
+                            selected_mode(s)
+                                .map(|m| m.to_string())
+                                .unwrap_or_else(|| "-".to_string()),
+                            s.monitors.get(s.selected).map(|m| m.modes.len()).unwrap_or(0)
+                        ))
+                        .key("mode-sel")
+                        .font(type_::BODY)
+                        .color(t.text_secondary),
+                    )
+                    .child(button("apply-mode", "Apply", t, |s, _| {
+                        // Win32 ChangeDisplaySettingsExW is synchronous; it can
+                        // stall briefly during the switch. Move off-thread when
+                        // the UI grows a spinner.
+                        let Some(m) = s.monitors.get(s.selected) else { return };
+                        let Some(mode) = m.modes.get(s.mode_idx).copied() else { return };
+                        let id = m.id.clone();
+                        match apply_mode(&id, mode) {
+                            Ok(()) => {
+                                s.apply_msg = format!("applied {mode} on {id}");
+                                if fixture_enabled() {
+                                    // No hardware: show the effect by updating our copy.
+                                    if let Some(m) = s.monitors.get_mut(s.selected) {
+                                        m.current = Some(mode);
+                                    }
+                                } else {
+                                    s.monitors = monitors();
+                                }
+                            }
+                            Err(e) => s.apply_msg = e,
+                        }
+                    }))
+                    .child(button("toggle-hdr", "HDR", t, |s, _| {
+                        let Some(m) = s.monitors.get(s.selected) else { return };
+                        let id = m.id.clone();
+                        let enable = !m.hdr.unwrap_or(false);
+                        match set_hdr(&id, enable) {
+                            Ok(()) => {
+                                s.apply_msg =
+                                    format!("HDR {} on {id}", if enable { "on" } else { "off" });
+                                if fixture_enabled() {
+                                    if let Some(m) = s.monitors.get_mut(s.selected) {
+                                        m.hdr = Some(enable);
+                                    }
+                                } else {
+                                    s.monitors = monitors();
+                                }
+                            }
+                            Err(e) => s.apply_msg = e,
+                        }
+                    })),
+            ]
+            .into_iter()
+            .chain(mode_rows)
+            .chain([text(s.apply_msg.clone())
+                .key("apply-msg")
                 .font(type_::LABEL)
-                .color(t.text_secondary),
-        )
-        .child(
-            col()
-                .key("displays")
-                .gap(space::S1)
-                .children(s.monitors.iter().enumerate().map(|(i, m)| {
-                    let label = monitor_label(m);
-                    let active = i == s.selected;
+                .color(t.text_secondary)
+                .wrap()])
+            .collect(),
+        ))
+        .child(section(
+            "picture",
+            "Picture (DDC/CI)",
+            &t,
+            vec![
+                field(
+                    "brightness",
+                    &t,
                     row()
-                        .key(format!("mon-{i}"))
-                        .role("button")
-                        .label(label.clone())
-                        .h(24.0)
-                        .px(space::S2)
-                        .center()
-                        .radius(radius::SM)
-                        .fill(if active { t.indicator } else { t.card })
-                        .on_press(move |s: &mut State, _tx: &mut Tx| {
-                            s.selected = i;
-                            s.mode_idx = 0;
-                            s.apply_msg.clear();
-                            let id = s.monitors.get(i).map(|m| m.id.clone());
-                            s.brightness = id.as_deref().and_then(brightness_of);
-                            s.contrast = id.as_deref().and_then(contrast_of);
-                            s.volume = id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::VOLUME));
-                            s.input_src = id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::INPUT_SOURCE));
-                            s.color_temp = id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::COLOR_TEMPERATURE));
-                            s.power_state = id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::POWER_STATE));
+                        .gap(space::S2)
+                        .child(
+                            text(match s.brightness {
+                                Some(b) => format!("{b}%"),
+                                None => "no DDC control".to_string(),
+                            })
+                            .key("brightness")
+                            .font(type_::BODY)
+                            .color(t.text_secondary),
+                        )
+                        .child(button("brightness-dec", "-10", t, |s, _| adjust_brightness(s, -10)))
+                        .child(button("brightness-inc", "+10", t, |s, _| adjust_brightness(s, 10))),
+                ),
+                field(
+                    "contrast",
+                    &t,
+                    row()
+                        .gap(space::S2)
+                        .child(
+                            text(match s.contrast {
+                                Some(c) => format!("{c}%"),
+                                None => "no DDC control".to_string(),
+                            })
+                            .key("contrast")
+                            .font(type_::BODY)
+                            .color(t.text_secondary),
+                        )
+                        .child(button("contrast-dec", "-10", t, |s, _| adjust_contrast(s, -10)))
+                        .child(button("contrast-inc", "+10", t, |s, _| adjust_contrast(s, 10))),
+                ),
+                field(
+                    "volume",
+                    &t,
+                    row()
+                        .gap(space::S2)
+                        .child(
+                            text(match s.volume {
+                                Some((cur, max)) => {
+                                    format!("{}%", display_core::vcp_percent(cur, max))
+                                }
+                                None => "no DDC control".to_string(),
+                            })
+                            .key("volume")
+                            .font(type_::BODY)
+                            .color(t.text_secondary),
+                        )
+                        .child(button("volume-dec", "-10", t, |s, _| adjust_volume(s, -10)))
+                        .child(button("volume-inc", "+10", t, |s, _| adjust_volume(s, 10))),
+                ),
+                // Read-only here: an input switch can blank the screen, so those
+                // writes stay behind the stdin confirmation (`vcp <code> <raw> now`).
+                text(format!(
+                    "input: {}  color temp: {}  power: {}",
+                    s.input_src.map(|(c, _)| format!("0x{c:02x}")).unwrap_or_else(|| "n/a".into()),
+                    s.color_temp.map(|(c, _)| format!("0x{c:02x}")).unwrap_or_else(|| "n/a".into()),
+                    s.power_state.map(|(c, _)| format!("0x{c:02x}")).unwrap_or_else(|| "n/a".into()),
+                ))
+                .key("vcp-readouts")
+                .font(type_::BODY)
+                .color(t.text_secondary)
+                .wrap(),
+            ],
+        ))
+        .child(section(
+            "audio",
+            "Audio",
+            &t,
+            vec![field(
+                "output",
+                &t,
+                row()
+                    .gap(space::S2)
+                    .child(
+                        text(match &s.audio_default {
+                            Some(id) => endpoint_name(&s.audio_endpoints, id),
+                            None => "unknown".to_string(),
                         })
-                        .child(text(label).font(type_::LABEL).color(t.text))
-                })),
-        )
+                        .key("audio")
+                        .font(type_::BODY)
+                        .color(t.text_secondary),
+                    )
+                    .child(button("audio-next", "next output", t, |s, _| cycle_audio(s))),
+            )],
+        ))
+        .child(section("profiles", "Profiles", &t, profile_rows))
         .child(
-            // Every driver mode of the selected monitor; click to select, Apply
-            // commits. A list, not a slider: modes are an enumeration (Rune
-            // ships no slider widget anyway).
-            col()
-                .key("mode-list")
-                .h(150.0)
-                .scroll(rune::ScrollSpec::default())
-                .gap(space::S1)
-                .children(modes.into_iter().enumerate().map(|(j, mode)| {
-                    let active = j == s.mode_idx;
-                    row()
-                        .key(format!("mode-{j}"))
-                        .role("button")
-                        .label(mode.to_string())
-                        .h(22.0)
-                        .px(space::S2)
-                        .center()
-                        .radius(radius::SM)
-                        .fill(if active { t.indicator } else { t.card })
-                        .on_press(move |s: &mut State, _tx: &mut Tx| s.mode_idx = j)
-                        .child(text(mode.to_string()).font(type_::LABEL).color(t.text))
-                })),
+            section("hotkeys", "Hotkeys", &t, chord_rows)
+                .child(
+                    text(s.hotkey_msg.clone())
+                        .key("hotkey-msg")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
         )
+        .child(section(
+            "sleep",
+            "Sleep (AC)",
+            &t,
+            vec![
+                // Current values first; a change is armed then confirmed, and
+                // the startup value stays one Restore away (#893).
+                field(
+                    "standby",
+                    &t,
+                    row()
+                        .gap(space::S2)
+                        .child(
+                            text(match s.sleep {
+                                Some(sl) => format!(
+                                    "standby {} min, screen off {} min",
+                                    sl.standby_min, sl.display_off_min
+                                ),
+                                None => "unavailable".to_string(),
+                            })
+                            .key("sleep")
+                            .font(type_::BODY)
+                            .color(t.text_secondary),
+                        )
+                        .child(button("sleep-dec", "-15", t, |s, _| arm_sleep(s, -15)))
+                        .child(button("sleep-inc", "+15", t, |s, _| arm_sleep(s, 15)))
+                        .child(button("sleep-apply", "Confirm", t, |s, _| confirm_sleep(s)))
+                        .child(button("sleep-restore", "Restore", t, |s, _| restore_sleep(s))),
+                ),
+                text(s.sleep_msg.clone())
+                    .key("sleep-msg")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .wrap(),
+            ],
+        ))
+        .child(section(
+            "app",
+            "App",
+            &t,
+            vec![
+                toggle("autostart", "Start at login", s.login_on, t, |s, _| {
+                    let next = !s.login_on;
+                    s.login_on = next;
+                    std::thread::spawn(move || match rune::set_login_item(next) {
+                        Ok(status) => eprintln!("sudare: login item -> {:?}", status),
+                        Err(e) => eprintln!("sudare: login item failed: {e}"),
+                    });
+                }),
+                toggle("pin", "Pin on top", s.pinned, t, |s, _| {
+                    s.pinned = !s.pinned;
+                    set_pinned(s.pinned);
+                    save_settings(s);
+                }),
+                toggle("show-on-change", "Show on change", s.show_on_change, t, |s, _| {
+                    s.show_on_change = !s.show_on_change;
+                    save_settings(s);
+                }),
+                toggle("details", "Details", s.details_open, t, |s, _| {
+                    s.details_open = !s.details_open
+                }),
+            ]
+            .into_iter()
+            .chain(detail_rows)
+            .collect(),
+        ));
+
+    col()
+        .key("window")
+        .fill(t.bg)
+        .px(space::S6)
+        .py(space::S6)
+        .gap(space::S3)
+        .h_full()
         .child(
             row()
-                .key("apply-row")
+                .key("title-row")
                 .gap(space::S2)
+                .center_y()
+                .child(text("Sudare").key("title").font(type_::TITLE).color(t.text))
+                .child(rune::spacer())
                 .child(
-                    text(format!(
-                        "mode: {}",
-                        selected_mode(s)
-                            .map(|m| m.to_string())
-                            .unwrap_or_else(|| "-".to_string())
-                    ))
-                    .key("mode-sel")
-                    .font(type_::BODY)
-                    .color(t.text_secondary),
-                )
-                .child(button("apply-mode", "Apply", t, |s, _| {
-                    // Win32 ChangeDisplaySettingsExW is synchronous; it can
-                    // stall briefly during the switch. Move off-thread when
-                    // the UI grows a spinner.
-                    let Some(m) = s.monitors.get(s.selected) else { return };
-                    let Some(mode) = m.modes.get(s.mode_idx).copied() else { return };
-                    let id = m.id.clone();
-                    match apply_mode(&id, mode) {
-                        Ok(()) => {
-                            s.apply_msg = format!("applied {mode} on {id}");
-                            if fixture_enabled() {
-                                // No hardware: show the effect by updating our copy.
-                                if let Some(m) = s.monitors.get_mut(s.selected) {
-                                    m.current = Some(mode);
-                                }
-                            } else {
-                                s.monitors = monitors();
-                            }
-                        }
-                        Err(e) => s.apply_msg = e,
-                    }
-                }))
-                .child(button("toggle-hdr", "HDR", t, |s, _| {
-                    let Some(m) = s.monitors.get(s.selected) else { return };
-                    let id = m.id.clone();
-                    let enable = !m.hdr.unwrap_or(false);
-                    match set_hdr(&id, enable) {
-                        Ok(()) => {
-                            s.apply_msg = format!("HDR {} on {id}", if enable { "on" } else { "off" });
-                            if fixture_enabled() {
-                                if let Some(m) = s.monitors.get_mut(s.selected) {
-                                    m.hdr = Some(enable);
-                                }
-                            } else {
-                                s.monitors = monitors();
-                            }
-                        }
-                        Err(e) => s.apply_msg = e,
-                    }
-                }))
-                .child(
-                    text(s.apply_msg.clone())
-                        .key("apply-msg")
+                    text(format!("{} displays", s.monitors.len()))
+                        .key("display-count")
                         .font(type_::LABEL)
                         .color(t.text_secondary),
                 ),
         )
+        .child(content)
         .child(
-            // DDC/CI brightness + contrast of the selected monitor; apply live.
-            row()
-                .key("brightness-row")
-                .gap(space::S2)
-                .child(
-                    text(match s.brightness {
-                        Some(b) => format!("brightness: {b}%"),
-                        None => "brightness: no DDC control".to_string(),
-                    })
-                    .key("brightness")
-                    .font(type_::BODY)
-                    .color(t.text_secondary),
-                )
-                .child(button("brightness-dec", "-10", t, |s, _| adjust_brightness(s, -10)))
-                .child(button("brightness-inc", "+10", t, |s, _| adjust_brightness(s, 10))),
-        )
-        .child(
-            row()
-                .key("contrast-row")
-                .gap(space::S2)
-                .child(
-                    text(match s.contrast {
-                        Some(c) => format!("contrast: {c}%"),
-                        None => "contrast: no DDC control".to_string(),
-                    })
-                    .key("contrast")
-                    .font(type_::BODY)
-                    .color(t.text_secondary),
-                )
-                .child(button("contrast-dec", "-10", t, |s, _| adjust_contrast(s, -10)))
-                .child(button("contrast-inc", "+10", t, |s, _| adjust_contrast(s, 10))),
-        )
-        .child(
-            row()
-                .key("volume-row")
-                .gap(space::S2)
-                .child(
-                    text(match s.volume {
-                        Some((cur, max)) => format!("volume: {}%", display_core::vcp_percent(cur, max)),
-                        None => "volume: no DDC control".to_string(),
-                    })
-                    .key("volume")
-                    .font(type_::BODY)
-                    .color(t.text_secondary),
-                )
-                .child(button("volume-dec", "-10", t, |s, _| adjust_volume(s, -10)))
-                .child(button("volume-inc", "+10", t, |s, _| adjust_volume(s, 10))),
-        )
-        .child(
-            // Read-only here: an input switch can blank the screen, so those
-            // writes stay behind the stdin confirmation (`vcp <code> <raw> now`).
-            text(format!(
-                "input: {}  color temp: {}  power: {}",
-                s.input_src.map(|(c, _)| format!("0x{c:02x}")).unwrap_or_else(|| "n/a".into()),
-                s.color_temp.map(|(c, _)| format!("0x{c:02x}")).unwrap_or_else(|| "n/a".into()),
-                s.power_state.map(|(c, _)| format!("0x{c:02x}")).unwrap_or_else(|| "n/a".into()),
-            ))
-            .key("vcp-readouts")
-            .font(type_::BODY)
-            .color(t.text_secondary),
-        )
-        .child(
-            // Playback output: a readout and a cycle button. Which endpoint a
-            // profile carries is edited from the CLI (`profile audio`), so a
-            // detached TV's output can be named in advance.
-            row()
-                .key("audio-row")
-                .gap(space::S2)
-                .child(
-                    text(match &s.audio_default {
-                        Some(id) => format!("audio: {}", endpoint_name(&s.audio_endpoints, id)),
-                        None => "audio: unknown".to_string(),
-                    })
-                    .key("audio")
-                    .font(type_::BODY)
-                    .color(t.text_secondary),
-                )
-                .child(button("audio-next", "next output", t, |s, _| cycle_audio(s))),
-        )
-        .child(
-            // Saved profiles: Apply arms a 15 s revert unless kept.
-            row()
-                .key("profiles-row")
-                .gap(space::S2)
-                .child(
-                    text(match &s.confirm {
-                        Some(c) => format!("keep {}? revert in {}s", c.name, c.left),
-                        None if s.profiles.is_empty() => "no saved profiles".to_string(),
-                        None => "profiles".to_string(),
-                    })
-                    .key("profiles")
-                    .font(type_::BODY)
-                    .color(t.text_secondary),
-                )
-                .children(s.profiles.iter().enumerate().map(|(i, p)| {
-                    button(p.name.clone(), &p.name, t, move |s, tx| apply_profile_ui(s, tx, i))
-                }))
-                .children(
-                    s.confirm
-                        .is_some()
-                        .then(|| button("profile-keep", "keep", t, |s, _| keep_profile(s))),
-                )
-                .children(
-                    s.confirm
-                        .is_some()
-                        .then(|| button("profile-revert", "revert", t, |s, _| revert_profile(s))),
-                ),
-        )
-        .child(
+            // Footer: always reachable, outside the scroll area.
             row()
                 .key("actions")
                 .gap(space::S2)
@@ -1301,21 +1464,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     // this button already holds focus by being clicked.
                     note_display_change(s);
                 }))
-                .child(button("autostart", "Toggle autostart", t, |s, _| {
-                    let next = !s.login_on;
-                    s.login_on = next;
-                    std::thread::spawn(move || {
-                        match rune::set_login_item(next) {
-                            Ok(status) => eprintln!("sudare: login item -> {:?}", status),
-                            Err(e) => eprintln!("sudare: login item failed: {e}"),
-                        }
-                    });
-                }))
-                .child(button("pin", "Pin on top", t, |s, _| {
-                    s.pinned = !s.pinned;
-                    set_pinned(s.pinned);
-                    save_settings(s);
-                }))
+                .child(rune::spacer())
                 .child(button("quit", "Quit", t, |_, tx| tx.quit())),
         )
 }
