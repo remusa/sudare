@@ -403,16 +403,26 @@ fn run_profile_cli(args: &[String]) -> bool {
             true
         }
         [one] => report_profile(apply_named_profile(one), one),
-        [cmd, name, flag] if cmd == "ignore-missing" => match set_ignore_missing(name, flag == "on") {
-            Ok(()) => {
-                println!("sudare: profile {name} ignore-missing {}", if flag == "on" { "on" } else { "off" });
-                true
+        [cmd, name, flag] if cmd == "ignore-missing" => {
+            let on = match flag.as_str() {
+                "on" => true,
+                "off" => false,
+                other => {
+                    eprintln!("sudare: want on|off, got {other:?}");
+                    return false;
+                }
+            };
+            match set_ignore_missing(name, on) {
+                Ok(()) => {
+                    println!("sudare: profile {name} ignore-missing {}", if on { "on" } else { "off" });
+                    true
+                }
+                Err(e) => {
+                    eprintln!("sudare: {e}");
+                    false
+                }
             }
-            Err(e) => {
-                eprintln!("sudare: {e}");
-                false
-            }
-        },
+        }
         [cmd, name] if cmd == "save" => match save_named_profile(name) {
             Ok(()) => {
                 println!("sudare: saved profile {name}");
