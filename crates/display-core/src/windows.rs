@@ -24,7 +24,10 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, EnumDisplaySettingsExW, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
 
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    MDT_EFFECTIVE_DPI,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SAM_FLAGS,
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -611,6 +614,14 @@ fn monitor_info(h: HMONITOR, targets: &[TargetEntry]) -> Option<MonitorInfo> {
     let name = target.map(|t| t.friendly_name.clone()).unwrap_or_default();
     let hdr = target.and_then(|t| t.hdr_supported.then_some(t.hdr_enabled));
     Some(MonitorInfo { id: device_name, stable_id, name, primary, current, scale_percent, hdr, modes })
+}
+
+/// Per-monitor DPI awareness, so GetDpiForMonitor reports the monitor's real
+/// scale instead of the virtualized system one.
+pub fn init_dpi_awareness() {
+    // SAFETY: no arguments, no pointers; a failure only means awareness was
+    // already set (by the manifest or the window layer), which is fine.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
 
 /// Live effective scale from the OS (per-monitor DPI / 96).

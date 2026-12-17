@@ -1190,6 +1190,10 @@ fn tray_menu(show_on_change: bool, login_on: bool, pinned: bool) -> Vec<TrayItem
 }
 
 fn main() {
+    // Before any DPI query: the CLI paths never create a window, so nothing
+    // else would make the process per-monitor aware.
+    display_core::init_dpi_awareness();
+
     // CLI paths never open a window: `profile` runs while the tray instance
     // is up (the AHK chords call it), so it comes before the single-instance
     // guard.

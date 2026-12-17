@@ -736,6 +736,18 @@ pub fn monitors() -> Vec<MonitorInfo> {
     backend().monitors()
 }
 
+/// Make the process per-monitor DPI aware. Call once at startup, before any
+/// DPI query: an unaware process gets its DPI queries virtualized, so
+/// GetDpiForMonitor reports the system scale for every monitor (on a 4K panel
+/// at 175% that reads 100%, and a scale write computed from it lands on the
+/// wrong step). A GUI toolkit that creates a window may do this itself, but
+/// the CLI paths never create one. No-op off Windows, and harmless if called
+/// twice (the first call wins).
+pub fn init_dpi_awareness() {
+    #[cfg(windows)]
+    windows::init_dpi_awareness();
+}
+
 /// All monitors from the canned fixture (SUDARE_FIXTURE=1).
 pub fn fixture_monitors() -> Vec<MonitorInfo> {
     sample_fixture().monitors()
