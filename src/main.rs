@@ -66,6 +66,13 @@ struct State {
     brightness: Option<u32>,
     /// DDC/CI contrast (percent) of the selected monitor; None = no control.
     contrast: Option<u32>,
+    /// VCP volume (current, max) of the selected monitor.
+    volume: Option<(u32, u32)>,
+    /// VCP readouts of the selected monitor, settable from stdin only:
+    /// input source, colour temperature, power state.
+    input_src: Option<(u32, u32)>,
+    color_temp: Option<(u32, u32)>,
+    power_state: Option<(u32, u32)>,
     apply_msg: String,
     /// RegisterHotKey results ("gaming=ok office=FAIL(...)"), empty when off.
     hotkey_status: String,
@@ -192,6 +199,70 @@ fn adjust_contrast(s: &mut State, delta: i32) {
         Ok(()) => {
             s.contrast = Some(next);
             s.apply_msg = format!("contrast {next}% on {id}");
+        }
+        Err(e) => s.apply_msg = e,
+    }
+}
+
+fn vcp_of(id: &str, code: u8) -> Option<(u32, u32)> {
+    let r = if fixture_enabled() {
+        display_core::sample_fixture().vcp(id, code)
+    } else {
+        display_core::vcp(id, code)
+    };
+    match r {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("sudare: vcp 0x{code:02x} {e}");
+            None
+        }
+    }
+}
+
+fn caps_of(id: &str) -> Option<String> {
+    let r = if fixture_enabled() {
+        display_core::sample_fixture().capabilities(id)
+    } else {
+        display_core::capabilities(id)
+    };
+    r.ok().flatten()
+}
+
+/// Write a VCP control after probing the panel's own capability list: a code
+/// the monitor does not advertise is refused, never written blind. A panel
+/// that answers no capabilities at all is written anyway, with a warning.
+fn write_vcp(id: &str, code: u8, raw: u32) -> Result<(), String> {
+    match caps_of(id) {
+        Some(caps) => {
+            if !display_core::supported_vcp(&caps).contains(&code) {
+                return Err(format!("VCP 0x{code:02x} is not in {id}'s capabilities"));
+            }
+        }
+        None => eprintln!("sudare: {id} reports no capabilities; writing VCP 0x{code:02x} anyway"),
+    }
+    if fixture_enabled() {
+        display_core::sample_fixture().set_vcp(id, code, raw)
+    } else {
+        display_core::set_vcp(id, code, raw)
+    }
+}
+
+/// Step the selected monitor's volume; discrete +10 steps, so no debounce is
+/// needed (a slider would need one).
+fn adjust_volume(s: &mut State, delta: i32) {
+    let Some(m) = s.monitors.get(s.selected) else { return };
+    let id = m.id.clone();
+    let Some((cur, max)) = s.volume else {
+        s.apply_msg = "volume: no DDC control".to_string();
+        return;
+    };
+    let pct = display_core::vcp_percent(cur, max) as i32;
+    let next = (pct + delta).clamp(0, 100) as u32;
+    let raw = display_core::vcp_raw(next, max);
+    match write_vcp(&id, display_core::vcp::VOLUME, raw) {
+        Ok(()) => {
+            s.volume = Some((raw, max));
+            s.apply_msg = format!("volume {next}% on {id}");
         }
         Err(e) => s.apply_msg = e,
     }
@@ -454,6 +525,12 @@ fn init() -> State {
     let sleep = sleep_settings().ok();
     let brightness = monitors.first().and_then(|m| brightness_of(&m.id));
     let contrast = monitors.first().and_then(|m| contrast_of(&m.id));
+    let first = monitors.first().map(|m| m.id.clone());
+    let vcp_first = |code: u8| first.as_deref().and_then(|id| vcp_of(id, code));
+    let volume = vcp_first(display_core::vcp::VOLUME);
+    let input_src = vcp_first(display_core::vcp::INPUT_SOURCE);
+    let color_temp = vcp_first(display_core::vcp::COLOR_TEMPERATURE);
+    let power_state = vcp_first(display_core::vcp::POWER_STATE);
     // Chord rows start from the effective binding (saved text if it parses,
     // else the default) so the UI never shows a chord that is not in force.
     let mut hotkeys = settings.hotkeys.clone();
@@ -484,6 +561,10 @@ fn init() -> State {
         mode_idx,
         brightness,
         contrast,
+        volume,
+        input_src,
+        color_temp,
+        power_state,
         apply_msg: String::new(),
         hotkey_status: String::new(),
         hotkeys,
@@ -702,6 +783,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             let id = s.monitors.get(i).map(|m| m.id.clone());
                             s.brightness = id.as_deref().and_then(brightness_of);
                             s.contrast = id.as_deref().and_then(contrast_of);
+                            s.volume = id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::VOLUME));
+                            s.input_src = id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::INPUT_SOURCE));
+                            s.color_temp = id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::COLOR_TEMPERATURE));
+                            s.power_state = id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::POWER_STATE));
                         })
                         .child(text(label).font(type_::LABEL).color(t.text))
                 })),
@@ -824,6 +909,35 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 )
                 .child(button("contrast-dec", "-10", t, |s, _| adjust_contrast(s, -10)))
                 .child(button("contrast-inc", "+10", t, |s, _| adjust_contrast(s, 10))),
+        )
+        .child(
+            row()
+                .key("volume-row")
+                .gap(space::S2)
+                .child(
+                    text(match s.volume {
+                        Some((cur, max)) => format!("volume: {}%", display_core::vcp_percent(cur, max)),
+                        None => "volume: no DDC control".to_string(),
+                    })
+                    .key("volume")
+                    .font(type_::BODY)
+                    .color(t.text_secondary),
+                )
+                .child(button("volume-dec", "-10", t, |s, _| adjust_volume(s, -10)))
+                .child(button("volume-inc", "+10", t, |s, _| adjust_volume(s, 10))),
+        )
+        .child(
+            // Read-only here: an input switch can blank the screen, so those
+            // writes stay behind the stdin confirmation (`vcp <code> <raw> now`).
+            text(format!(
+                "input: {}  color temp: {}  power: {}",
+                s.input_src.map(|(c, _)| format!("0x{c:02x}")).unwrap_or_else(|| "n/a".into()),
+                s.color_temp.map(|(c, _)| format!("0x{c:02x}")).unwrap_or_else(|| "n/a".into()),
+                s.power_state.map(|(c, _)| format!("0x{c:02x}")).unwrap_or_else(|| "n/a".into()),
+            ))
+            .key("vcp-readouts")
+            .font(type_::BODY)
+            .color(t.text_secondary),
         )
         .child(
             row()
@@ -1160,6 +1274,71 @@ fn main() {
                         Err(_) => eprintln!("sudare: bad contrast {:?} (want 0-100)", &other[9..]),
                     }
                 }
+                "caps" => {
+                    for m in monitors() {
+                        eprintln!("sudare: {} caps={:?}", m.id, caps_of(&m.id));
+                    }
+                }
+                "vcp" => {
+                    for m in monitors() {
+                        for code in [
+                            display_core::vcp::VOLUME,
+                            display_core::vcp::INPUT_SOURCE,
+                            display_core::vcp::COLOR_TEMPERATURE,
+                            display_core::vcp::POWER_STATE,
+                        ] {
+                            eprintln!("sudare: {} vcp 0x{code:02x}={:?}", m.id, vcp_of(&m.id, code));
+                        }
+                    }
+                }
+                other if other.starts_with("vcp ") => {
+                    let mut it = other[4..].split_whitespace();
+                    let code = it
+                        .next()
+                        .and_then(|t| u8::from_str_radix(t.trim_start_matches("0x"), 16).ok());
+                    let raw = it.next().and_then(|t| t.parse::<u32>().ok());
+                    let confirmed = it.next() == Some("now");
+                    match code {
+                        Some(code) => match monitors().into_iter().find(|m| m.primary).map(|m| m.id) {
+                            Some(id) => match raw {
+                                None => eprintln!("sudare: {id} vcp 0x{code:02x}={:?}", vcp_of(&id, code)),
+                                Some(_) if display_core::write_needs_confirmation(code) && !confirmed => eprintln!(
+                                    "sudare: VCP 0x{code:02x} can blank the screen; append 'now' to confirm"
+                                ),
+                                Some(raw) => match write_vcp(&id, code, raw) {
+                                    Ok(()) => eprintln!("sudare: vcp 0x{code:02x}={raw} on {id}"),
+                                    Err(e) => eprintln!("sudare: vcp failed: {e}"),
+                                },
+                            },
+                            None => eprintln!("sudare: no primary monitor"),
+                        },
+                        None => eprintln!("sudare: bad code {:?} (hex, like 0x62)", &other[4..]),
+                    }
+                }
+                "volume" => {
+                    for m in monitors() {
+                        eprintln!("sudare: {} volume={:?}", m.id, vcp_of(&m.id, display_core::vcp::VOLUME));
+                    }
+                }
+                other if other.starts_with("volume ") => {
+                    match other[7..].trim().parse::<u32>() {
+                        Ok(pct) => match monitors().into_iter().find(|m| m.primary).map(|m| m.id) {
+                            Some(id) => match vcp_of(&id, display_core::vcp::VOLUME) {
+                                Some((_, max)) => match write_vcp(
+                                    &id,
+                                    display_core::vcp::VOLUME,
+                                    display_core::vcp_raw(pct, max),
+                                ) {
+                                    Ok(()) => eprintln!("sudare: volume {}% on {id}", pct.min(100)),
+                                    Err(e) => eprintln!("sudare: volume failed: {e}"),
+                                },
+                                None => eprintln!("sudare: {id} has no DDC volume control"),
+                            },
+                            None => eprintln!("sudare: no primary monitor"),
+                        },
+                        Err(_) => eprintln!("sudare: bad volume {:?} (want 0-100)", &other[7..]),
+                    }
+                }
                 other if other.starts_with("hdr ") => {
                     let enable = matches!(&other[4..], "on" | "1" | "true");
                     let target = monitors().into_iter().find(|m| m.primary).map(|m| m.id);
@@ -1245,7 +1424,7 @@ fn main() {
                     commands.show();
                 }
                 other => eprintln!(
-                    "sudare: unknown command {other:?} (status | monitors | brightness [pct] | contrast [pct] | apply WxH@Hz | hdr on|off | hotkey <name> <chord> | hotkeys | profile <name> | profile save <name> | profile ignore-missing <name> on|off | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit)"
+                    "sudare: unknown command {other:?} (status | monitors | brightness [pct] | contrast [pct] | volume [pct] | vcp <code> [raw now] | caps | apply WxH@Hz | hdr on|off | hotkey <name> <chord> | hotkeys | profile <name> | profile save <name> | profile ignore-missing <name> on|off | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit)"
                 ),
             }
         }

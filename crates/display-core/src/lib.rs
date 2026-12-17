@@ -163,6 +163,95 @@ pub trait DisplayBackend: Send + Sync {
         let _ = (monitor_id, percent);
         Err("contrast control is not supported on this platform yet".to_string())
     }
+
+    /// Raw (current, maximum) of one MCCS VCP control; `None` when the panel
+    /// answers no such code. Default: unsupported.
+    fn vcp(&self, monitor_id: &str, code: u8) -> Result<Option<(u32, u32)>, String> {
+        let _ = (monitor_id, code);
+        Err("VCP controls are not supported on this platform yet".to_string())
+    }
+
+    /// Write one MCCS VCP control raw. Callers are responsible for probing
+    /// capabilities and confirming screen-blanking codes first. Default: unsupported.
+    fn set_vcp(&self, monitor_id: &str, code: u8, raw: u32) -> Result<(), String> {
+        let _ = (monitor_id, code, raw);
+        Err("VCP controls are not supported on this platform yet".to_string())
+    }
+
+    /// The monitor's own MCCS capabilities string, when it answers one.
+    /// Default: unsupported.
+    fn capabilities(&self, monitor_id: &str) -> Result<Option<String>, String> {
+        let _ = monitor_id;
+        Ok(None)
+    }
+}
+
+/// MCCS VCP codes the UI knows by name (`vcp()`/`set_vcp()` take any code).
+pub mod vcp {
+    pub const BRIGHTNESS: u8 = 0x10;
+    pub const CONTRAST: u8 = 0x12;
+    pub const COLOR_TEMPERATURE: u8 = 0x14;
+    pub const INPUT_SOURCE: u8 = 0x60;
+    pub const VOLUME: u8 = 0x62;
+    pub const POWER_STATE: u8 = 0xD6;
+}
+
+/// Codes whose write can blank the screen (input switch, power) and so need an
+/// explicit confirmation from the user before `set_vcp` is called.
+pub fn write_needs_confirmation(code: u8) -> bool {
+    code == vcp::INPUT_SOURCE || code == vcp::POWER_STATE
+}
+
+/// The VCP codes a capabilities string lists: `vcp(10 12 14(05 08) 60 62 d6)`
+/// yields the outer codes only. An empty list for a string without a vcp block.
+pub fn supported_vcp(caps: &str) -> Vec<u8> {
+    let Some(start) = caps.find("vcp(") else { return Vec::new() };
+    let mut depth = 0usize;
+    let mut end = caps.len();
+    for (i, c) in caps[start..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = start + i;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let inner = &caps[start + "vcp(".len()..end];
+    // Drop nested groups like `14(05 08)`: keep only the outer codes.
+    let mut flat = String::new();
+    let mut depth = 0usize;
+    for c in inner.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => flat.push(c),
+            _ => {}
+        }
+    }
+    flat.split_whitespace()
+        .filter_map(|tok| {
+            let hex: String = tok.trim_start_matches("0x").chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+            u8::from_str_radix(&hex, 16).ok()
+        })
+        .collect()
+}
+
+/// Raw value -> percent of the panel's own range (0 when max is 0).
+pub fn vcp_percent(cur: u32, max: u32) -> u32 {
+    if max == 0 {
+        return 0;
+    }
+    (cur.min(max) * 100 + max / 2) / max
+}
+
+/// Percent -> raw value in the panel's own range.
+pub fn vcp_raw(percent: u32, max: u32) -> u32 {
+    (percent.min(100) * max + 50) / 100
 }
 
 // -- Profiles ----------------------------------------------------------------
@@ -443,6 +532,45 @@ impl DisplayBackend for FixtureBackend {
         FIXTURE_CONTRAST.store(percent.min(100), std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
+
+    fn vcp(&self, _monitor_id: &str, code: u8) -> Result<Option<(u32, u32)>, String> {
+        Ok(fixture_vcp()
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(c, _, _)| *c == code)
+            .map(|(_, cur, max)| (*cur, *max)))
+    }
+
+    fn set_vcp(&self, _monitor_id: &str, code: u8, raw: u32) -> Result<(), String> {
+        let mut map = fixture_vcp().lock().unwrap();
+        match map.iter_mut().find(|(c, _, _)| *c == code) {
+            Some((_, cur, max)) => {
+                *cur = raw.min(*max);
+                Ok(())
+            }
+            None => Err(format!("VCP 0x{code:02x} is not supported")),
+        }
+    }
+
+    fn capabilities(&self, _monitor_id: &str) -> Result<Option<String>, String> {
+        Ok(Some("(prot(monitor) type(lcd) mccs_ver(2.2) vcp(10 12 14(05 08) 60 62 d6))".to_string()))
+    }
+}
+
+/// Canned VCP values for the fixture, mutable so set/get roundtrips in tests.
+fn fixture_vcp() -> &'static std::sync::Mutex<Vec<(u8, u32, u32)>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<Vec<(u8, u32, u32)>>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        std::sync::Mutex::new(vec![
+            (vcp::BRIGHTNESS, 60, 100),
+            (vcp::CONTRAST, 50, 100),
+            (vcp::COLOR_TEMPERATURE, 5, 255),
+            (vcp::INPUT_SOURCE, 15, 255),
+            (vcp::VOLUME, 40, 100),
+            (vcp::POWER_STATE, 1, 1),
+        ])
+    })
 }
 
 static FIXTURE_BRIGHTNESS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(60);
@@ -567,6 +695,21 @@ pub fn contrast(monitor_id: &str) -> Result<Option<u32>, String> {
 /// Set a monitor's contrast (percent) on the real backend.
 pub fn set_contrast(monitor_id: &str, percent: u32) -> Result<(), String> {
     backend().set_contrast(monitor_id, percent)
+}
+
+/// Read a raw VCP control on the real backend.
+pub fn vcp(monitor_id: &str, code: u8) -> Result<Option<(u32, u32)>, String> {
+    backend().vcp(monitor_id, code)
+}
+
+/// Write a raw VCP control on the real backend.
+pub fn set_vcp(monitor_id: &str, code: u8, raw: u32) -> Result<(), String> {
+    backend().set_vcp(monitor_id, code, raw)
+}
+
+/// Read a monitor's MCCS capabilities string on the real backend.
+pub fn capabilities(monitor_id: &str) -> Result<Option<String>, String> {
+    backend().capabilities(monitor_id)
 }
 
 /// Brightness helpers; `min`/`max` are the panel's own raw range.
@@ -790,6 +933,49 @@ mod tests {
         twin[1].stable_id = twin[0].stable_id.clone();
         let out = apply_profile(&fixture, &twin, &saved);
         assert!(out.iter().any(|(_, r)| r == &Err("ambiguous monitor identity".into())));
+    }
+
+    #[test]
+    fn capabilities_parse_outer_vcp_codes() {
+        let caps = "(prot(monitor) mccs_ver(2.2) vcp(10 12 14(05 08) 60 62 6c d6))";
+        assert_eq!(supported_vcp(caps), vec![0x10, 0x12, 0x14, 0x60, 0x62, 0x6c, 0xd6]);
+        assert_eq!(supported_vcp("vcp(0x10 0x62)"), vec![0x10, 0x62]);
+        assert!(supported_vcp("no vcp block here").is_empty());
+        assert!(supported_vcp("vcp(10 12").contains(&0x10)); // truncated reply still parses
+    }
+
+    #[test]
+    fn vcp_percent_and_raw_roundtrip() {
+        assert_eq!(vcp_percent(50, 100), 50);
+        assert_eq!(vcp_percent(128, 255), 50);
+        assert_eq!(vcp_percent(0, 0), 0);
+        assert_eq!(vcp_raw(50, 100), 50);
+        assert_eq!(vcp_raw(100, 255), 255);
+        assert_eq!(vcp_raw(50, 0), 0);
+        for p in [0, 1, 33, 50, 99, 100] {
+            assert!((vcp_percent(vcp_raw(p, 100), 100) as i32 - p as i32).abs() <= 1);
+        }
+    }
+
+    #[test]
+    fn fixture_vcp_roundtrips_and_capabilities_list_it() {
+        let fb = sample_fixture();
+        let caps = fb.capabilities("x").unwrap().unwrap();
+        assert!(supported_vcp(&caps).contains(&vcp::VOLUME));
+        let (cur, max) = fb.vcp("x", vcp::VOLUME).unwrap().unwrap();
+        fb.set_vcp("x", vcp::VOLUME, max).unwrap();
+        assert_eq!(fb.vcp("x", vcp::VOLUME).unwrap(), Some((max, max)));
+        fb.set_vcp("x", vcp::VOLUME, cur).unwrap();
+        assert_eq!(fb.vcp("x", 0x99).unwrap(), None);
+        assert!(fb.set_vcp("x", 0x99, 1).is_err());
+    }
+
+    #[test]
+    fn screen_blanking_codes_need_confirmation() {
+        assert!(write_needs_confirmation(vcp::INPUT_SOURCE));
+        assert!(write_needs_confirmation(vcp::POWER_STATE));
+        assert!(!write_needs_confirmation(vcp::VOLUME));
+        assert!(!write_needs_confirmation(vcp::COLOR_TEMPERATURE));
     }
 
     #[test]

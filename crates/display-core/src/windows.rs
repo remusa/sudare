@@ -12,6 +12,7 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
     DestroyPhysicalMonitor, DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo,
     GetDisplayConfigBufferSizes, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
+    CapabilitiesRequestAndCapabilitiesReply, GetCapabilitiesStringLength,
     GetPhysicalMonitorsFromHMONITOR, GetVCPFeatureAndVCPFeatureReply, MC_VCP_CODE_TYPE,
     PHYSICAL_MONITOR, QueryDisplayConfig, QDC_ONLY_ACTIVE_PATHS, SetMonitorBrightness, SetVCPFeature,
 };
@@ -271,6 +272,45 @@ impl DisplayBackend for WindowsBackend {
             } else {
                 Err(format!("writing contrast failed on {monitor_id}"))
             }
+        })
+    }
+
+    fn vcp(&self, monitor_id: &str, code: u8) -> Result<Option<(u32, u32)>, String> {
+        with_physical_monitor(monitor_id, |h| {
+            for _ in 0..3 {
+                if let Some((_, cur, max)) = read_vcp_raw(h, code) {
+                    return Ok(Some((cur, max)));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(None)
+        })
+    }
+
+    fn set_vcp(&self, monitor_id: &str, code: u8, raw: u32) -> Result<(), String> {
+        with_physical_monitor(monitor_id, |h| {
+            if write_vcp_raw(h, code, raw) {
+                Ok(())
+            } else {
+                Err(format!("writing VCP 0x{code:02x} failed on {monitor_id}"))
+            }
+        })
+    }
+
+    fn capabilities(&self, monitor_id: &str) -> Result<Option<String>, String> {
+        with_physical_monitor(monitor_id, |h| {
+            let mut len = 0u32;
+            // SAFETY: h is a live physical monitor handle; len is a valid out-param.
+            if unsafe { GetCapabilitiesStringLength(h, &mut len) } == 0 || len == 0 {
+                return Ok(None);
+            }
+            let mut buf = vec![0u8; len as usize];
+            // SAFETY: buf is exactly the length the API just reported.
+            if unsafe { CapabilitiesRequestAndCapabilitiesReply(h, &mut buf) } == 0 {
+                return Ok(None);
+            }
+            let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+            Ok(Some(String::from_utf8_lossy(&buf[..end]).into_owned()))
         })
     }
 }
