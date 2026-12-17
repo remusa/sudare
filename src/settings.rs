@@ -75,12 +75,15 @@ pub struct MonitorEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ProfileEntry {
+    /// Apply the rest of the profile when a saved monitor is detached.
+    pub ignore_missing: bool,
     pub monitors: Vec<MonitorEntry>,
 }
 
 /// display-core profile -> persisted shape.
 pub fn profile_to_entry(p: &display_core::Profile) -> ProfileEntry {
     ProfileEntry {
+        ignore_missing: p.ignore_missing,
         monitors: p
             .monitors
             .iter()
@@ -98,6 +101,7 @@ pub fn profile_to_entry(p: &display_core::Profile) -> ProfileEntry {
 pub fn entry_to_profile(name: &str, e: &ProfileEntry) -> display_core::Profile {
     display_core::Profile {
         name: name.to_string(),
+        ignore_missing: e.ignore_missing,
         monitors: e
             .monitors
             .iter()
@@ -262,6 +266,7 @@ mod tests {
         let mut st = Settings::default();
         let profile = display_core::Profile {
             name: "gaming".into(),
+            ignore_missing: true,
             monitors: vec![display_core::MonitorSetting {
                 stable_id: "uid-1".into(),
                 mode: Some(display_core::Mode { width: 2560, height: 1440, refresh_hz: 120 }),

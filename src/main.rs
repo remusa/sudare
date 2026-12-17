@@ -340,6 +340,17 @@ fn apply_named_profile(name: &str) -> Result<Vec<(String, Result<(), String>)>, 
     Ok(display_core::apply_profile(&*display_core::backend(), &monitors(), &profile))
 }
 
+/// Toggle a profile's ignore-missing option (applies despite detached monitors).
+fn set_ignore_missing(name: &str, on: bool) -> Result<(), String> {
+    let mut st = settings::load().0;
+    let entry = st
+        .profiles
+        .get_mut(name)
+        .ok_or_else(|| format!("no profile named {name:?}"))?;
+    entry.ignore_missing = on;
+    settings::save(&st).map_err(|e| e.to_string())
+}
+
 /// Capture the live state as a named profile.
 fn save_named_profile(name: &str) -> Result<(), String> {
     if name == "primary" {
@@ -386,12 +397,22 @@ fn report_profile(res: Result<Vec<(String, Result<(), String>)>, String>, name: 
 fn run_profile_cli(args: &[String]) -> bool {
     match args {
         [one] if one == "list" => {
-            for k in settings::load().0.profiles.keys() {
-                println!("{k}");
+            for (k, e) in &settings::load().0.profiles {
+                println!("{k}{}", if e.ignore_missing { " (ignore missing)" } else { "" });
             }
             true
         }
         [one] => report_profile(apply_named_profile(one), one),
+        [cmd, name, flag] if cmd == "ignore-missing" => match set_ignore_missing(name, flag == "on") {
+            Ok(()) => {
+                println!("sudare: profile {name} ignore-missing {}", if flag == "on" { "on" } else { "off" });
+                true
+            }
+            Err(e) => {
+                eprintln!("sudare: {e}");
+                false
+            }
+        },
         [cmd, name] if cmd == "save" => match save_named_profile(name) {
             Ok(()) => {
                 println!("sudare: saved profile {name}");
@@ -403,7 +424,7 @@ fn run_profile_cli(args: &[String]) -> bool {
             }
         },
         _ => {
-            eprintln!("sudare: profile <name> | profile save <name> | profile list");
+            eprintln!("sudare: profile <name> | profile save <name> | profile list | profile ignore-missing <name> on|off");
             false
         }
     }
@@ -1189,8 +1210,12 @@ fn main() {
                     eprintln!("sudare: hotkeys {msg}");
                 }
                 other if other == "profile list" => {
-                    let names: Vec<String> =
-                        settings::load().0.profiles.keys().cloned().collect();
+                    let names: Vec<String> = settings::load()
+                        .0
+                        .profiles
+                        .iter()
+                        .map(|(k, e)| if e.ignore_missing { format!("{k} (ignore missing)") } else { k.clone() })
+                        .collect();
                     eprintln!("sudare: profiles {names:?}");
                 }
                 other if other.starts_with("profile save ") => {
@@ -1210,7 +1235,7 @@ fn main() {
                     commands.show();
                 }
                 other => eprintln!(
-                    "sudare: unknown command {other:?} (status | monitors | brightness [pct] | contrast [pct] | apply WxH@Hz | hdr on|off | hotkey <name> <chord> | hotkeys | profile <name> | profile save <name> | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit)"
+                    "sudare: unknown command {other:?} (status | monitors | brightness [pct] | contrast [pct] | apply WxH@Hz | hdr on|off | hotkey <name> <chord> | hotkeys | profile <name> | profile save <name> | profile ignore-missing <name> on|off | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit)"
                 ),
             }
         }

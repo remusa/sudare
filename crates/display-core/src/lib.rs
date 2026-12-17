@@ -181,6 +181,9 @@ pub struct MonitorSetting {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Profile {
     pub name: String,
+    /// Apply the rest of the profile when a saved monitor is detached
+    /// (default off: a missing monitor is an explicit error).
+    pub ignore_missing: bool,
     pub monitors: Vec<MonitorSetting>,
 }
 
@@ -188,6 +191,7 @@ pub struct Profile {
 pub fn capture_profile(monitors: &[MonitorInfo], name: &str) -> Profile {
     Profile {
         name: name.to_string(),
+        ignore_missing: false,
         monitors: monitors
             .iter()
             .map(|m| MonitorSetting {
@@ -200,18 +204,36 @@ pub fn capture_profile(monitors: &[MonitorInfo], name: &str) -> Profile {
 }
 
 /// Apply a profile: every entry is either a change with its result or an
-/// explicit error (a monitor that is not attached is never a silent skip).
+/// explicit error (a monitor that is not attached is never a silent skip
+/// unless the profile opts into `ignore_missing`).
 /// Mode goes before HDR because the HDR state can depend on the mode.
 pub fn apply_profile(
     backend: &dyn DisplayBackend,
     monitors: &[MonitorInfo],
     profile: &Profile,
 ) -> Vec<(String, Result<(), String>)> {
+    // Nothing attached: a skip-everything "success" would be a lie.
+    if monitors.is_empty() {
+        return vec![("display".to_string(), Err("no monitor attached".into()))];
+    }
     let mut out = Vec::new();
     for want in &profile.monitors {
-        let Some(now) = resolve_monitor(monitors, &want.stable_id) else {
-            out.push((want.stable_id.clone(), Err("monitor not attached".into())));
-            continue;
+        let mut hits = monitors.iter().filter(|m| m.stable_id == want.stable_id);
+        let now = match (hits.next(), hits.next()) {
+            (None, _) => {
+                if profile.ignore_missing {
+                    out.push((format!("{} skipped (not attached)", want.stable_id), Ok(())));
+                } else {
+                    out.push((want.stable_id.clone(), Err("monitor not attached".into())));
+                }
+                continue;
+            }
+            (Some(one), None) => one,
+            // Two attached monitors claiming one identity: never guess.
+            (Some(_), Some(_)) => {
+                out.push((want.stable_id.clone(), Err("ambiguous monitor identity".into())));
+                continue;
+            }
         };
         let label = if now.name.is_empty() { now.id.clone() } else { now.name.clone() };
         if let Some(mode) = want.mode {
@@ -741,6 +763,33 @@ mod tests {
         let out = apply_profile(&fixture, &ms, &gone);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].1, Err("monitor not attached".into()));
+
+        // Opting in skips it instead, keeping the rest of the profile.
+        let mut lenient = gone.clone();
+        lenient.ignore_missing = true;
+        let out = apply_profile(&fixture, &ms, &lenient);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].1, Ok(()));
+        assert!(out[0].0.contains("skipped"), "{}", out[0].0);
+    }
+
+    #[test]
+    fn profile_ignore_missing_still_fails_without_displays_or_on_ambiguity() {
+        let fixture = sample_fixture();
+        let ms = fixture.monitors();
+        let mut saved = capture_profile(&ms, "gaming");
+        saved.ignore_missing = true;
+
+        // No connected display: an error even when missing ones are ignored.
+        let out = apply_profile(&fixture, &[], &saved);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].1, Err("no monitor attached".into()));
+
+        // Two monitors with one identity is ambiguity, not a missing monitor.
+        let mut twin = ms.clone();
+        twin[1].stable_id = twin[0].stable_id.clone();
+        let out = apply_profile(&fixture, &twin, &saved);
+        assert!(out.iter().any(|(_, r)| r == &Err("ambiguous monitor identity".into())));
     }
 
     #[test]
