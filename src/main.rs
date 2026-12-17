@@ -67,6 +67,11 @@ struct State {
     apply_msg: String,
     /// RegisterHotKey results ("gaming=ok office=FAIL(...)"), empty when off.
     hotkey_status: String,
+    /// Effective chord text per binding (saved or default), persisted on save.
+    hotkeys: std::collections::BTreeMap<String, String>,
+    /// Editable rows: (binding name, chord text field).
+    chord_edits: Vec<(String, rune::TextEdit)>,
+    hotkey_msg: String,
     /// AC sleep/display-off timeouts (None when unreadable).
     sleep: Option<power::SleepSettings>,
     /// Standby value at startup: the Restore target.
@@ -252,6 +257,7 @@ fn save_settings(s: &State) {
     cur.show_ui_on_monitor_change = s.show_on_change;
     cur.keyboard_brightness_shortcut = s.shortcut.clone();
     cur.pinned_window = s.pinned;
+    cur.hotkeys = s.hotkeys.clone();
     if let Err(e) = settings::save(&cur) {
         eprintln!("sudare: saving settings: {e}");
     }
@@ -377,6 +383,21 @@ fn init() -> State {
         .unwrap_or(0);
     let sleep = sleep_settings().ok();
     let brightness = monitors.first().and_then(|m| brightness_of(&m.id));
+    // Chord rows start from the effective binding (saved text if it parses,
+    // else the default) so the UI never shows a chord that is not in force.
+    let mut hotkeys = settings.hotkeys.clone();
+    let chord_edits: Vec<(String, rune::TextEdit)> = hotkey_bindings(&settings)
+        .into_iter()
+        .map(|(name, chord)| {
+            let text = hotkeys
+                .get(&name)
+                .filter(|t| display_core::parse_chord(t).is_some())
+                .cloned()
+                .unwrap_or_else(|| chord.to_string());
+            hotkeys.insert(name.clone(), text.clone());
+            (name, rune::TextEdit::new(&text))
+        })
+        .collect();
     State {
         mode: mode_summary(),
         changes: 0,
@@ -393,6 +414,9 @@ fn init() -> State {
         brightness,
         apply_msg: String::new(),
         hotkey_status: String::new(),
+        hotkeys,
+        chord_edits,
+        hotkey_msg: String::new(),
         sleep,
         sleep_original: sleep.map(|s| s.standby_min),
         pending_sleep: None,
@@ -503,6 +527,56 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .key("hotkeys")
             .font(type_::BODY)
             .color(t.text_secondary),
+        )
+        .child(
+            // Chord rebinding (#895): saved to settings; RegisterHotKey runs at
+            // startup, so a change says "restart" instead of pretending.
+            col()
+                .key("chords")
+                .gap(space::S1)
+                .children(s.chord_edits.iter().enumerate().map(|(i, (name, edit))| {
+                    let save_key = ["chord-save-0", "chord-save-1", "chord-save-2"][i];
+                    let save_name = name.clone();
+                    row()
+                        .key(format!("chord-{i}"))
+                        .gap(space::S2)
+                        .child(
+                            text(format!("{name}:"))
+                                .key(format!("chord-label-{i}"))
+                                .font(type_::LABEL)
+                                .color(t.text_secondary),
+                        )
+                        .child(
+                            rune::text_input(edit, type_::BODY)
+                                .key(format!("chord-edit-{i}"))
+                                .single_line()
+                                .w(200.0)
+                                .on_edit(move |s: &mut State| &mut s.chord_edits[i].1),
+                        )
+                        .child(button(save_key, "Save", t, move |s, _| {
+                            let text = s.chord_edits[i].1.text.clone();
+                            match display_core::parse_chord(&text) {
+                                Some(chord) => {
+                                    s.hotkeys.insert(save_name.clone(), chord.to_string());
+                                    save_settings(s);
+                                    s.hotkey_msg = format!(
+                                        "{save_name}: {chord} saved; restart Sudare to re-register"
+                                    );
+                                }
+                                None => {
+                                    s.hotkey_msg = format!(
+                                        "{save_name}: bad chord {text:?} (modifier + pgup/pgdn/home/f14/f15)"
+                                    );
+                                }
+                            }
+                        }))
+                })),
+        )
+        .child(
+            text(s.hotkey_msg.clone())
+                .key("hotkey-msg")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
         )
         .child(
             // System sleep: current values first; a change is armed then
@@ -955,6 +1029,26 @@ fn main() {
                         Err(_) => eprintln!("sudare: bad brightness {:?} (want 0-100)", &other[11..]),
                     }
                 }
+                other if other.starts_with("hotkey ") => {
+                    // `hotkey <name> <chord>`: same validation as the UI Save.
+                    let rest = other["hotkey ".len()..].trim();
+                    let (name, chord_text) = rest.split_once(' ').unwrap_or((rest, ""));
+                    match display_core::parse_chord(chord_text) {
+                        Some(chord) => {
+                            let mut cur = settings::load().0;
+                            cur.hotkeys.insert(name.to_string(), chord.to_string());
+                            match settings::save(&cur) {
+                                Ok(()) => eprintln!(
+                                    "sudare: hotkey {name}={chord} saved (restart to re-register)"
+                                ),
+                                Err(e) => eprintln!("sudare: saving settings: {e}"),
+                            }
+                        }
+                        None => eprintln!(
+                            "sudare: bad chord {chord_text:?} (modifier + pgup/pgdn/home/f14/f15)"
+                        ),
+                    }
+                }
                 other if other.starts_with("hdr ") => {
                     let enable = matches!(&other[4..], "on" | "1" | "true");
                     let target = monitors().into_iter().find(|m| m.primary).map(|m| m.id);
@@ -1019,7 +1113,7 @@ fn main() {
                     commands.show();
                 }
                 other => eprintln!(
-                    "sudare: unknown command {other:?} (status | monitors | brightness [pct] | apply WxH@Hz | hdr on|off | profile <name> | profile save <name> | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit)"
+                    "sudare: unknown command {other:?} (status | monitors | brightness [pct] | apply WxH@Hz | hdr on|off | hotkey <name> <chord> | profile <name> | profile save <name> | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit)"
                 ),
             }
         }
