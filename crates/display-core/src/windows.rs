@@ -42,6 +42,9 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
 };
+use windows::Win32::System::Console::{
+    FreeConsole, GetConsoleMode, GetConsoleProcessList, GetStdHandle, STD_INPUT_HANDLE,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SAM_FLAGS,
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -786,6 +789,33 @@ fn monitor_info(h: HMONITOR, targets: &[TargetEntry]) -> Option<MonitorInfo> {
 
 /// Per-monitor DPI awareness, so GetDpiForMonitor reports the monitor's real
 /// scale instead of the virtualized system one.
+/// Processes currently attached to our console (0 = none at all).
+fn console_processes() -> usize {
+    let mut pids = [0u32; 2];
+    // SAFETY: valid array and length; the call only writes pids.
+    unsafe { GetConsoleProcessList(&mut pids) as usize }
+}
+
+/// stdin is a terminal (as opposed to a pipe or a file).
+fn stdin_is_terminal() -> bool {
+    let mut mode = windows::Win32::System::Console::CONSOLE_MODE(0);
+    // SAFETY: no arguments; an invalid handle is handled by the call below.
+    let Ok(handle) = (unsafe { GetStdHandle(STD_INPUT_HANDLE) }) else {
+        return false;
+    };
+    // SAFETY: valid handle and out-param; it only fails when stdin is not a
+    // console, which is exactly the answer we want.
+    unsafe { GetConsoleMode(handle, &mut mode).is_ok() }
+}
+
+/// Free the console window when it was created for us at logon.
+pub fn detach_logon_console() {
+    if crate::should_detach_console(false, stdin_is_terminal(), console_processes()) {
+        // SAFETY: detaching from a console we own; failure is harmless.
+        let _ = unsafe { FreeConsole() };
+    }
+}
+
 pub fn init_dpi_awareness() {
     // SAFETY: no arguments, no pointers; a failure only means awareness was
     // already set (by the manifest or the window layer), which is fine.

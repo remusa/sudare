@@ -914,6 +914,24 @@ pub fn init_dpi_awareness() {
     windows::init_dpi_awareness();
 }
 
+/// Should the tray path let go of the console Windows gave it at logon?
+///
+/// A console-subsystem binary started from the Run key gets a console of its
+/// own - a terminal window that stays on screen for as long as the tray app
+/// runs. Detaching closes that window, but only when the console is ours: no
+/// CLI subcommand was given, stdin is not redirected (scripted driving), and
+/// no other process (the user's terminal) is attached.
+pub fn should_detach_console(cli_subcommand: bool, stdin_is_terminal: bool, console_processes: usize) -> bool {
+    !cli_subcommand && !stdin_is_terminal && console_processes <= 1
+}
+
+/// Close the logon console window when it belongs to us alone; no-op
+/// elsewhere. See [`should_detach_console`].
+pub fn detach_logon_console() {
+    #[cfg(windows)]
+    windows::detach_logon_console();
+}
+
 /// All monitors from the canned fixture (SUDARE_FIXTURE=1).
 pub fn fixture_monitors() -> Vec<MonitorInfo> {
     sample_fixture().monitors()
@@ -1011,6 +1029,22 @@ pub fn fixture_mode_summary() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_logon_console_is_detached() {
+        // Ours alone, no subcommand, nobody typing: the logon window goes.
+        assert!(should_detach_console(false, false, 1));
+        // No console at all (already a GUI-style launch): nothing to do, but
+        // detaching is harmless.
+        assert!(should_detach_console(false, false, 0));
+        // A CLI subcommand keeps its console for output.
+        assert!(!should_detach_console(true, false, 1));
+        // A terminal the user is typing in is never closed.
+        assert!(!should_detach_console(false, true, 2));
+        assert!(!should_detach_console(false, false, 2));
+        // Piped stdin (scripted driving) keeps the console handles alive.
+        assert!(!should_detach_console(false, false, 3));
+    }
 
     #[test]
     fn backend_queries_without_panicking() {

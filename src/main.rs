@@ -1409,6 +1409,10 @@ fn main() {
         return;
     }
 
+    // At logon Windows gives a console-subsystem app its own terminal window;
+    // let it go before becoming a tray app (the CLI paths above keep theirs).
+    display_core::detach_logon_console();
+
     if !rune::single_instance(APP_ID) {
         eprintln!("sudare: another instance is already running");
         return;
