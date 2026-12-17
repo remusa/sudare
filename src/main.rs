@@ -169,6 +169,30 @@ fn set_brightness(id: &str, pct: u32) -> Result<(), String> {
     }
 }
 
+/// Stored per-monitor scale step + its registry key (0 = recommended).
+fn scale_setting_of(id: &str) -> Result<Option<(String, i32)>, String> {
+    if fixture_enabled() {
+        display_core::sample_fixture().scale_setting(id)
+    } else {
+        display_core::backend().scale_setting(id)
+    }
+}
+
+fn set_scale_step_of(id: &str, step: i32, backup: &std::path::Path) -> Result<String, String> {
+    if fixture_enabled() {
+        display_core::sample_fixture().set_scale_step(id, step, backup)
+    } else {
+        display_core::backend().set_scale_step(id, step, backup)
+    }
+}
+
+/// Where the pre-write PerMonitorSettings backup lands: next to settings.
+fn scale_backup_path() -> std::path::PathBuf {
+    settings::new_settings_path()
+        .and_then(|p| p.parent().map(|d| d.join("permonitor-backup.reg")))
+        .unwrap_or_else(|| std::path::PathBuf::from("permonitor-backup.reg"))
+}
+
 fn contrast_of(id: &str) -> Option<u32> {
     let r = if fixture_enabled() {
         display_core::sample_fixture().contrast(id)
@@ -1169,6 +1193,20 @@ fn main() {
         return;
     }
 
+    // `sudare scale` reads, `sudare scale <pct>` writes (same guards as stdin).
+    if args.first().map(String::as_str) == Some("scale") {
+        match args.get(1) {
+            None => print_scale(),
+            Some(pct) => {
+                if let Err(e) = apply_scale(pct) {
+                    eprintln!("sudare: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        return;
+    }
+
     if !rune::single_instance(APP_ID) {
         eprintln!("sudare: another instance is already running");
         return;
@@ -1413,6 +1451,12 @@ fn main() {
                         eprintln!("sudare: {} contrast={:?}", m.id, contrast_of(&m.id));
                     }
                 }
+                "scale" => print_scale(),
+                other if other.starts_with("scale ") => {
+                    if let Err(e) = apply_scale(other[6..].trim()) {
+                        eprintln!("sudare: {e}");
+                    }
+                }
                 other if other.starts_with("contrast ") => {
                     match other[9..].trim().parse::<u32>() {
                         Ok(pct) => match monitors().into_iter().find(|m| m.primary).map(|m| m.id) {
@@ -1583,6 +1627,59 @@ fn main() {
 
     app.run();
     drop(tray_slot.lock().unwrap_or_else(|e| e.into_inner()).take());
+}
+
+/// One line per monitor: effective vs recommended scale and the stored step.
+fn print_scale() {
+    for m in monitors() {
+        let eff = m.scale_percent.map(|p| format!("{p}%")).unwrap_or_else(|| "-".into());
+        let rec = m.scale_recommended.map(|p| format!("{p}%")).unwrap_or_else(|| "-".into());
+        match scale_setting_of(&m.id) {
+            Ok(Some((key, step))) => {
+                let means = m
+                    .scale_recommended
+                    .and_then(|r| display_core::scale_from_relative(r, step));
+                eprintln!(
+                    "sudare: {} scale={eff} recommended={rec} step={step} stored={means:?} key={key}",
+                    m.id
+                );
+            }
+            Ok(None) => eprintln!("sudare: {} scale={eff} recommended={rec} no stored step", m.id),
+            Err(e) => eprintln!("sudare: {} scale={eff} recommended={rec} stored step unreadable: {e}", m.id),
+        }
+    }
+}
+
+/// Set the primary monitor's scale to a standard step. Guarded: only standard
+/// percentages, only when the OS reports a recommended scale, old value backed
+/// up before the write. Applies at the next sign-in.
+fn apply_scale(arg: &str) -> Result<(), String> {
+    let pct: u32 = arg.parse().map_err(|_| format!("bad scale {arg:?} (want a percent)"))?;
+    if display_core::scale_index(pct).is_none() {
+        return Err(format!("{pct}% is not a standard step ({:?})", display_core::SCALE_STEPS));
+    }
+    let m = monitors()
+        .into_iter()
+        .find(|m| m.primary)
+        .ok_or("no primary monitor")?;
+    let rec = m
+        .scale_recommended
+        .ok_or("the OS reports no recommended scale; refusing to guess")?;
+    let step = display_core::relative_step(pct, rec).ok_or_else(|| format!("cannot encode {pct}%"))?;
+    // Show what is stored now before touching it.
+    match scale_setting_of(&m.id) {
+        Ok(Some((key, old))) => eprintln!(
+            "sudare: {} scale now {}% (recommended {rec}%) step={old} key={key}",
+            m.id,
+            m.scale_percent.map(|p| p.to_string()).unwrap_or_else(|| "-".into())
+        ),
+        Ok(None) => eprintln!("sudare: {} no stored step yet", m.id),
+        Err(e) => eprintln!("sudare: {} stored step unreadable: {e}", m.id),
+    }
+    let line = set_scale_step_of(&m.id, step, &scale_backup_path())?;
+    eprintln!("sudare: {line}");
+    eprintln!("sudare: sign out and back in to apply {pct}%");
+    Ok(())
 }
 
 #[cfg(test)]
