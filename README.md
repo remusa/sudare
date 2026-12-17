@@ -20,13 +20,13 @@ light.
 - [x] Primary display switching
 - [x] Named display profiles: save, apply, list, via UI, CLI and hotkeys
 - [x] Global hotkeys with a rebinding UI
-- [x] DDC/CI brightness for external monitors
+- [x] DDC/CI brightness and contrast for external monitors
 - [x] System sleep / display-off timeout control (AC)
-- [ ] Scale apply
-- [ ] More DDC/CI controls: contrast, volume, input source, color temperature, power state
+- [ ] Scale apply (per-monitor step read/write; Windows applies it at sign-in)
+- [x] More DDC/CI controls: volume write, input source, color temperature, power state reads (capability-gated)
 - [ ] Audio output per profile
-- [ ] Confirmation timer with automatic rollback after a profile change
-- [ ] "Ignore missing displays" option for profiles
+- [x] Confirmation timer with automatic rollback after a profile change
+- [x] "Ignore missing displays" option for profiles
 - [ ] Rotation, identify overlay, startup notification
 - [ ] Linux backend (DRM/RandR/wlroots)
 - [ ] macOS backend

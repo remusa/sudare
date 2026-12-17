@@ -61,6 +61,9 @@ pub struct MonitorInfo {
     pub current: Option<Mode>,
     /// Live effective scale in percent (150 = 150%), from the OS.
     pub scale_percent: Option<u32>,
+    /// Scale the OS recommends for this display's size/resolution: the base
+    /// that a stored scale step is relative to.
+    pub scale_recommended: Option<u32>,
     /// HDR: `None` = not supported/unknown, `Some(enabled)` = supported.
     pub hdr: Option<bool>,
     /// All unique modes the driver reports for this display.
@@ -135,6 +138,20 @@ pub trait DisplayBackend: Send + Sync {
     fn make_primary(&self, monitor_id: &str) -> Result<(), String> {
         let _ = monitor_id;
         Err("primary switching is not supported on this platform yet".to_string())
+    }
+
+    /// Stored per-monitor scale step and the platform key holding it
+    /// (0 = the recommended scale). Default: unsupported.
+    fn scale_setting(&self, monitor_id: &str) -> Result<Option<(String, i32)>, String> {
+        let _ = monitor_id;
+        Err("scale settings are not supported on this platform yet".to_string())
+    }
+
+    /// Store a per-monitor scale step, backing the old value up to `backup`
+    /// first. Takes effect at the next sign-in. Default: unsupported.
+    fn set_scale_step(&self, monitor_id: &str, step: i32, backup: &std::path::Path) -> Result<String, String> {
+        let _ = (monitor_id, step, backup);
+        Err("scale settings are not supported on this platform yet".to_string())
     }
 
     /// Monitor brightness in percent (DDC/CI); `None` when the panel exposes
@@ -513,6 +530,20 @@ impl DisplayBackend for FixtureBackend {
         Ok(())
     }
 
+    /// Canned step 0 (= recommended) for every fixture monitor; writes are
+    /// simulated so the guarded flow is exercisable headless.
+    fn scale_setting(&self, monitor_id: &str) -> Result<Option<(String, i32)>, String> {
+        Ok(self
+            .0
+            .iter()
+            .find(|m| m.id == monitor_id)
+            .map(|m| (format!("{}-key", m.stable_id), 0)))
+    }
+
+    fn set_scale_step(&self, monitor_id: &str, step: i32, backup: &std::path::Path) -> Result<String, String> {
+        Ok(format!("{monitor_id}: fixture DpiValue -> {step} (backup {})", backup.display()))
+    }
+
     /// Canned brightness so the UI flow works headless; the value sticks
     /// across calls within a test so set/get roundtrips.
     fn brightness(&self, _monitor_id: &str) -> Result<Option<u32>, String> {
@@ -585,6 +616,7 @@ pub fn sample_fixture() -> FixtureBackend {
         primary,
         current: Some(cur),
         scale_percent: Some(if primary { 150 } else { 100 }),
+        scale_recommended: Some(if primary { 150 } else { 100 }),
         hdr: if primary { Some(true) } else { None },
         modes: dedupe_sort_modes(modes),
     };
@@ -765,6 +797,7 @@ mod tests {
             primary,
             current: cur,
             scale_percent: None,
+            scale_recommended: None,
             hdr: None,
             modes: vec![],
         }

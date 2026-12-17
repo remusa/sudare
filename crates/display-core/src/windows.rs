@@ -16,7 +16,7 @@ use windows::Win32::Devices::Display::{
     GetPhysicalMonitorsFromHMONITOR, GetVCPFeatureAndVCPFeatureReply, MC_VCP_CODE_TYPE,
     PHYSICAL_MONITOR, QueryDisplayConfig, QDC_ONLY_ACTIVE_PATHS, SetMonitorBrightness, SetVCPFeature,
 };
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LUID};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, LUID};
 use windows::Win32::Graphics::Gdi::{
     CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
     DISP_CHANGE_BADMODE, DISP_CHANGE_FAILED, DISP_CHANGE_RESTART, DISP_CHANGE_SUCCESSFUL,
@@ -24,7 +24,15 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, EnumDisplaySettingsExW, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
 
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI, MONITOR_DPI_TYPE};
+
+/// The recommended scale for a display (the base a stored DpiValue step is
+/// relative to). The windows crate does not export it; the SDK value is 3.
+const MDT_RECOMMENDED_DPI: MONITOR_DPI_TYPE = MONITOR_DPI_TYPE(3);
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SAM_FLAGS,
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
 
 pub struct WindowsBackend;
 
@@ -220,6 +228,21 @@ impl DisplayBackend for WindowsBackend {
             };
         }
         Err("display configuration kept changing; try again".to_string())
+    }
+
+    fn scale_setting(&self, monitor_id: &str) -> Result<Option<(String, i32)>, String> {
+        let stable = stable_id_of(monitor_id)?;
+        read_scale_step(&stable).map(Some)
+    }
+
+    fn set_scale_step(
+        &self,
+        monitor_id: &str,
+        step: i32,
+        backup: &std::path::Path,
+    ) -> Result<String, String> {
+        let stable = stable_id_of(monitor_id)?;
+        write_scale_step(&stable, step, backup)
     }
 
     fn brightness(&self, monitor_id: &str) -> Result<Option<u32>, String> {
@@ -572,7 +595,8 @@ fn monitor_info(h: HMONITOR, targets: &[TargetEntry]) -> Option<MonitorInfo> {
     let primary = info.monitorInfo.dwFlags & 0x1 != 0;
     let modes = enumerate_modes(&device_name);
     let current = current_mode(&device_name);
-    let scale_percent = scale_percent(h);
+    let scale_percent = scale_dpi(h, MDT_EFFECTIVE_DPI);
+    let scale_recommended = scale_dpi(h, MDT_RECOMMENDED_DPI);
     // Identity from DisplayConfig when the path is active; GDI name only as
     // a last-resort fallback (e.g. during 640x480 fallback enumeration).
     let target = targets.iter().find(|t| t.gdi_name == device_name);
@@ -582,16 +606,16 @@ fn monitor_info(h: HMONITOR, targets: &[TargetEntry]) -> Option<MonitorInfo> {
         .unwrap_or_else(|| device_name.clone());
     let name = target.map(|t| t.friendly_name.clone()).unwrap_or_default();
     let hdr = target.and_then(|t| t.hdr_supported.then_some(t.hdr_enabled));
-    Some(MonitorInfo { id: device_name, stable_id, name, primary, current, scale_percent, hdr, modes })
+    Some(MonitorInfo { id: device_name, stable_id, name, primary, current, scale_percent, scale_recommended, hdr, modes })
 }
 
-/// Live effective scale from the OS (per-monitor DPI / 96).
-fn scale_percent(h: HMONITOR) -> Option<u32> {
+/// Live scale from the OS (per-monitor DPI / 96), effective or recommended.
+fn scale_dpi(h: HMONITOR, kind: MONITOR_DPI_TYPE) -> Option<u32> {
     let mut x: u32 = 0;
     let mut y: u32 = 0;
     // SAFETY: valid monitor handle and out-params; shcore is always present
     // on Win8.1+. Fails only for an invalid handle, which we map to None.
-    unsafe { GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut x, &mut y).ok()? };
+    unsafe { GetDpiForMonitor(h, kind, &mut x, &mut y).ok()? };
     Some((x * 100 + 48) / 96)
 }
 
@@ -800,4 +824,207 @@ pub fn spawn_watcher(on_change: ChangeCallback) {
             }
         }
     });
+}
+
+// -- Per-monitor scale (registry) -------------------------------------------
+// Windows keeps per-monitor scale in HKCU\Control Panel\Desktop\
+// PerMonitorSettings\<monitor key>\DpiValue, a step RELATIVE to the display's
+// recommended scale (0 = recommended). The key name is the EDID identity
+// (manufacturer + product hex + serial string) plus instance suffixes and a
+// path hash, so a live monitor is matched to it by its EDID prefix.
+
+/// Where Windows stores the per-monitor scale steps.
+const PER_MONITOR: &str = r"Control Panel\Desktop\PerMonitorSettings";
+
+/// An open registry key, closed on drop.
+struct RegKey(HKEY);
+
+impl Drop for RegKey {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from a successful RegOpenKeyExW.
+        unsafe { let _ = RegCloseKey(self.0); }
+    }
+}
+
+fn reg_open(root: HKEY, path: &str, access: REG_SAM_FLAGS) -> Result<RegKey, String> {
+    let p = device_arg(path);
+    let mut key = HKEY::default();
+    // SAFETY: NUL-terminated path, valid out-param.
+    let rc = unsafe { RegOpenKeyExW(root, windows::core::PCWSTR(p.as_ptr()), None, access, &mut key) };
+    if rc.is_err() {
+        return Err(format!("cannot open registry key {path}: {}", rc.0));
+    }
+    Ok(RegKey(key))
+}
+
+/// One registry value: (type, bytes). `None` when the value does not exist.
+fn reg_get(key: HKEY, name: &str) -> Result<Option<(u32, Vec<u8>)>, String> {
+    let n = device_arg(name);
+    let mut ty = REG_VALUE_TYPE_default();
+    let mut len = 0u32;
+    // SAFETY: valid key and NUL-terminated name; a NULL buffer asks the size.
+    let rc = unsafe {
+        RegQueryValueExW(key, windows::core::PCWSTR(n.as_ptr()), None, Some(&mut ty), None, Some(&mut len))
+    };
+    if rc.is_err() {
+        return Ok(None);
+    }
+    let mut buf = vec![0u8; len as usize];
+    // SAFETY: buf is `len` bytes, len is the same in/out count.
+    let rc = unsafe {
+        RegQueryValueExW(
+            key,
+            windows::core::PCWSTR(n.as_ptr()),
+            None,
+            Some(&mut ty),
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        )
+    };
+    if rc.is_err() {
+        return Err(format!("cannot read registry value {name}: {}", rc.0));
+    }
+    buf.truncate(len as usize);
+    Ok(Some((ty.0, buf)))
+}
+
+fn REG_VALUE_TYPE_default() -> windows::Win32::System::Registry::REG_VALUE_TYPE {
+    windows::Win32::System::Registry::REG_VALUE_TYPE(0)
+}
+
+/// All subkey names of one key, in registry order.
+fn reg_subkeys(path: &str) -> Result<Vec<String>, String> {
+    let key = reg_open(HKEY_CURRENT_USER, path, KEY_READ)?;
+    let mut out = Vec::new();
+    for i in 0u32.. {
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        // SAFETY: fixed buffer with its length; unused out-params are NULL.
+        let rc = unsafe {
+            RegEnumKeyExW(
+                key.0,
+                i,
+                Some(windows::core::PWSTR(buf.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if rc == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if rc.is_err() {
+            return Err(format!("cannot enumerate {path}: {}", rc.0));
+        }
+        out.push(String::from_utf16_lossy(&buf[..len as usize]));
+    }
+    Ok(out)
+}
+
+/// EDID identity prefix used inside PerMonitorSettings key names, e.g.
+/// `SAM7753HNBY400244` (manufacturer + product hex + serial string).
+pub fn edid_identity(edid: &[u8]) -> Result<String, String> {
+    if edid.len() < 128 {
+        return Err("EDID shorter than a base block".to_string());
+    }
+    let word = u16::from_be_bytes([edid[8], edid[9]]);
+    let letters = [(word >> 10) & 0x1f, (word >> 5) & 0x1f, word & 0x1f];
+    if letters.iter().any(|c| *c == 0) {
+        return Err("EDID has no manufacturer id".to_string());
+    }
+    let mfg: String = letters.iter().map(|c| char::from(b'A' + (*c as u8) - 1)).collect();
+    let product = u16::from_le_bytes([edid[10], edid[11]]);
+    // Serial number is the 0xFF text descriptor; absent on many panels.
+    let serial = (54..126)
+        .step_by(18)
+        .find_map(|d| {
+            let desc = edid.get(d..d + 18)?;
+            (desc[..4] == [0, 0, 0, 0xFF]).then(|| {
+                let raw = &desc[5..18];
+                let end = raw.iter().position(|b| *b == 0x0A || *b == 0).unwrap_or(raw.len());
+                String::from_utf8_lossy(&raw[..end]).trim().to_string()
+            })
+        })
+        .unwrap_or_default();
+    Ok(format!("{mfg}{product:04X}{serial}"))
+}
+
+/// `<id>\<instance>` out of `\\?\DISPLAY#<id>#<instance>#{guid}`.
+fn display_enum_parts(stable_id: &str) -> Option<(String, String)> {
+    let rest = stable_id.strip_prefix(r"\\?\DISPLAY#")?;
+    let mut parts = rest.split('#');
+    Some((parts.next()?.to_string(), parts.next()?.to_string()))
+}
+
+/// The live stable_id for a GDI device name.
+fn stable_id_of(monitor_id: &str) -> Result<String, String> {
+    WindowsBackend
+        .monitors()
+        .into_iter()
+        .find(|m| m.id == monitor_id)
+        .map(|m| m.stable_id)
+        .ok_or_else(|| format!("no monitor named {monitor_id}"))
+}
+
+/// The PerMonitorSettings subkey holding this monitor's scale step. Refuses
+/// when the EDID prefix matches zero or several keys instead of guessing.
+fn per_monitor_key(stable_id: &str) -> Result<String, String> {
+    let (id, instance) =
+        display_enum_parts(stable_id).ok_or_else(|| format!("not a display device path: {stable_id}"))?;
+    let params = format!(r"SYSTEM\CurrentControlSet\Enum\DISPLAY\{id}\{instance}\Device Parameters");
+    let key = reg_open(HKEY_LOCAL_MACHINE, &params, KEY_READ)?;
+    let (_, edid) = reg_get(key.0, "EDID")?
+        .ok_or_else(|| format!("{stable_id} has no EDID in the registry"))?;
+    let prefix = edid_identity(&edid)?;
+    let hits: Vec<String> = reg_subkeys(PER_MONITOR)?
+        .into_iter()
+        .filter(|k| k.starts_with(&prefix))
+        .collect();
+    match hits.len() {
+        1 => Ok(hits.into_iter().next().unwrap()),
+        0 => Err(format!("no per-monitor settings key starts with {prefix}")),
+        n => Err(format!(
+            "{n} per-monitor settings keys start with {prefix}; refusing to guess: {}",
+            hits.join(", ")
+        )),
+    }
+}
+
+/// Stored scale step (0 = recommended) and its registry key name.
+fn read_scale_step(stable_id: &str) -> Result<(String, i32), String> {
+    let name = per_monitor_key(stable_id)?;
+    let key = reg_open(HKEY_CURRENT_USER, &format!(r"{PER_MONITOR}\{name}"), KEY_READ)?;
+    let (ty, data) = reg_get(key.0, "DpiValue")?
+        .ok_or_else(|| format!("{name} has no DpiValue"))?;
+    if ty != REG_DWORD.0 || data.len() < 4 {
+        return Err(format!("{name}\\DpiValue is not a DWORD"));
+    }
+    Ok((name, i32::from_le_bytes([data[0], data[1], data[2], data[3]])))
+}
+
+/// Write a scale step, backing the old value up to `backup` (a .reg file)
+/// first. Returns a before/after line for the log.
+fn write_scale_step(stable_id: &str, step: i32, backup: &std::path::Path) -> Result<String, String> {
+    let (name, old) = read_scale_step(stable_id)?;
+    let reg = format!(
+        "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\{PER_MONITOR}\\{name}]\r\n\"DpiValue\"=dword:{:08x}\r\n",
+        old as u32
+    );
+    if let Some(dir) = backup.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("backup dir {}: {e}", dir.display()))?;
+    }
+    std::fs::write(backup, reg).map_err(|e| format!("backup {}: {e}", backup.display()))?;
+    let key = reg_open(HKEY_CURRENT_USER, &format!(r"{PER_MONITOR}\{name}"), KEY_SET_VALUE)?;
+    let value = device_arg("DpiValue");
+    let data = step.to_le_bytes();
+    // SAFETY: valid key, NUL-terminated name, 4-byte DWORD buffer.
+    let rc = unsafe {
+        RegSetValueExW(key.0, windows::core::PCWSTR(value.as_ptr()), None, REG_DWORD, Some(&data))
+    };
+    if rc.is_err() {
+        return Err(format!("cannot write {name}\\DpiValue: {}", rc.0));
+    }
+    Ok(format!("{name}: DpiValue {old} -> {step} (backup {})", backup.display()))
 }
