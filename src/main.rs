@@ -88,7 +88,25 @@ struct State {
     /// Armed change waiting for Confirm; nothing is written while this is set.
     pending_sleep: Option<u32>,
     sleep_msg: String,
+    /// Saved profiles shown in the window (settings entries as profiles).
+    profiles: Vec<display_core::Profile>,
+    /// A profile apply waiting to be kept; it reverts when the timer expires.
+    confirm: Option<Confirm>,
 }
+
+/// A profile apply waiting for the user to keep it.
+struct Confirm {
+    name: String,
+    /// State captured just before applying: the revert target.
+    before: display_core::Profile,
+    /// Rune clock seconds (Tx::clock) when the revert happens.
+    deadline: f64,
+    /// Whole seconds left, refreshed by `poll` for the countdown.
+    left: u32,
+}
+
+/// Seconds a profile apply waits for Keep before reverting.
+const CONFIRM_SECS: u32 = 15;
 
 /// Dev/test fixture mode: canned two-monitor topology instead of hardware,
 /// so the UI can be exercised without a monitor attached.
@@ -408,7 +426,103 @@ fn apply_named_profile(name: &str) -> Result<Vec<(String, Result<(), String>)>, 
         ));
     };
     let profile = settings::entry_to_profile(name, entry);
-    Ok(display_core::apply_profile(&*display_core::backend(), &monitors(), &profile))
+    Ok(apply_profile_to(&monitors(), &profile))
+}
+
+/// Apply a profile through the fixture backend under `SUDARE_FIXTURE`, else
+/// the real one.
+fn apply_profile_to(
+    ms: &[display_core::MonitorInfo],
+    p: &display_core::Profile,
+) -> Vec<(String, Result<(), String>)> {
+    if fixture_enabled() {
+        display_core::apply_profile(&display_core::sample_fixture(), ms, p)
+    } else {
+        display_core::apply_profile(&*display_core::backend(), ms, p)
+    }
+}
+
+/// One-line result of an apply ("2 ok, 1 failed: <id>: <error>").
+fn profile_summary(out: &[(String, Result<(), String>)]) -> String {
+    let ok = out.iter().filter(|(_, r)| r.is_ok()).count();
+    let errs: Vec<String> = out
+        .iter()
+        .filter_map(|(k, r)| r.as_ref().err().map(|e| format!("{k}: {e}")))
+        .collect();
+    if errs.is_empty() {
+        format!("{ok} ok")
+    } else {
+        format!("{ok} ok, {} failed: {}", errs.len(), errs.join("; "))
+    }
+}
+
+/// Apply a saved profile from the window and arm the revert timer. Scripted
+/// applies (CLI, stdin) stay auto-confirmed: a prompt would hang a pipeline.
+fn apply_profile_ui(s: &mut State, tx: &mut Tx, idx: usize) {
+    let Some(p) = s.profiles.get(idx).cloned() else { return };
+    let before = display_core::capture_profile(&s.monitors, "before");
+    let out = apply_profile_to(&s.monitors, &p);
+    s.apply_msg = format!("profile {}: {}", p.name, profile_summary(&out));
+    // Every monitor failed: nothing changed, so nothing to revert.
+    if out.iter().all(|(_, r)| r.is_err()) {
+        return;
+    }
+    s.confirm = Some(Confirm {
+        name: p.name,
+        before,
+        deadline: tx.clock() + CONFIRM_SECS as f64,
+        left: CONFIRM_SECS,
+    });
+    tx.wake_after(std::time::Duration::from_secs(1));
+}
+
+fn keep_profile(s: &mut State) {
+    if let Some(c) = s.confirm.take() {
+        s.apply_msg = format!("profile {} kept", c.name);
+    }
+}
+
+fn revert_profile(s: &mut State) {
+    let Some(c) = s.confirm.take() else { return };
+    let out = apply_profile_to(&s.monitors, &c.before);
+    s.apply_msg = format!("profile {} reverted: {}", c.name, profile_summary(&out));
+}
+
+/// Reverts an unkept profile apply when its deadline passes. Wakes once a
+/// second only while a confirmation is pending (zero idle wakeups otherwise).
+fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
+    let Some((deadline, name, before, shown)) = s
+        .confirm
+        .as_ref()
+        .map(|c| (c.deadline, c.name.clone(), c.before.clone(), c.left))
+    else {
+        return false;
+    };
+    let (wake, redraw, revert) = confirm_step(deadline, t, shown);
+    if revert {
+        s.confirm = None;
+        let out = apply_profile_to(&monitors(), &before);
+        s.apply_msg = format!("profile {name} not kept, reverted: {}", profile_summary(&out));
+        return true;
+    }
+    if let Some(w) = wake {
+        tx.wake_after(std::time::Duration::from_secs_f64(w));
+    }
+    if redraw {
+        if let Some(c) = &mut s.confirm {
+            c.left = (deadline - t).max(0.0).ceil() as u32;
+        }
+    }
+    redraw
+}
+
+/// What `poll` does next: (seconds to wake, countdown changed, revert now).
+fn confirm_step(deadline: f64, t: f64, shown: u32) -> (Option<f64>, bool, bool) {
+    let left = (deadline - t).max(0.0);
+    if left <= 0.0 {
+        return (None, true, true);
+    }
+    (Some(left.min(1.0)), left.ceil() as u32 != shown, false)
 }
 
 /// Toggle a profile's ignore-missing option (applies despite detached monitors).
@@ -531,6 +645,11 @@ fn init() -> State {
     let input_src = vcp_first(display_core::vcp::INPUT_SOURCE);
     let color_temp = vcp_first(display_core::vcp::COLOR_TEMPERATURE);
     let power_state = vcp_first(display_core::vcp::POWER_STATE);
+    let profiles: Vec<display_core::Profile> = settings
+        .profiles
+        .iter()
+        .map(|(k, e)| settings::entry_to_profile(k, e))
+        .collect();
     // Chord rows start from the effective binding (saved text if it parses,
     // else the default) so the UI never shows a chord that is not in force.
     let mut hotkeys = settings.hotkeys.clone();
@@ -574,6 +693,8 @@ fn init() -> State {
         sleep_original: sleep.map(|s| s.standby_min),
         pending_sleep: None,
         sleep_msg: String::new(),
+        profiles,
+        confirm: None,
     }
 }
 
@@ -607,13 +728,13 @@ fn on_focus(s: &mut State, focused: bool, _tx: &mut Tx) {
 }
 
 fn button(
-    key: &'static str,
+    key: impl Into<String>,
     label: &str,
     t: tok::Theme,
     f: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     row()
-        .key(key)
+        .key(key.into())
         .role("button")
         .label(label.to_string())
         .h(28.0)
@@ -940,6 +1061,35 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .color(t.text_secondary),
         )
         .child(
+            // Saved profiles: Apply arms a 15 s revert unless kept.
+            row()
+                .key("profiles-row")
+                .gap(space::S2)
+                .child(
+                    text(match &s.confirm {
+                        Some(c) => format!("keep {}? revert in {}s", c.name, c.left),
+                        None if s.profiles.is_empty() => "no saved profiles".to_string(),
+                        None => "profiles".to_string(),
+                    })
+                    .key("profiles")
+                    .font(type_::BODY)
+                    .color(t.text_secondary),
+                )
+                .children(s.profiles.iter().enumerate().map(|(i, p)| {
+                    button(p.name.clone(), &p.name, t, move |s, tx| apply_profile_ui(s, tx, i))
+                }))
+                .children(
+                    s.confirm
+                        .is_some()
+                        .then(|| button("profile-keep", "keep", t, |s, _| keep_profile(s))),
+                )
+                .children(
+                    s.confirm
+                        .is_some()
+                        .then(|| button("profile-revert", "revert", t, |s, _| revert_profile(s))),
+                ),
+        )
+        .child(
             row()
                 .key("actions")
                 .gap(space::S2)
@@ -1029,6 +1179,7 @@ fn main() {
     let mut app = App::new(rune::AppSpec::<State> {
         scenes: &[("main", |s| s.mode = mode_summary())],
         on_key: Some(on_key),
+        poll: Some(poll),
         ..rune::AppSpec::new("Sudare", (560.0, 520.0), init, view)
     })
     .keep_running()
@@ -1436,7 +1587,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{hotkey_bindings, parse_mode};
+    use super::{confirm_step, hotkey_bindings, parse_mode};
 
     #[test]
     fn parse_mode_accepts_wxh_hz_and_rejects_junk() {
@@ -1460,4 +1611,21 @@ mod tests {
         // Junk in the file must not disable a working default binding.
         assert_eq!(b[1].1.key, display_core::ChordKey::PageDown);
     }
+
+    #[test]
+    fn confirm_timer_counts_down_then_reverts() {
+        // Deadline 15 s out: wake every second, redraw only when the shown second changes.
+        assert_eq!(confirm_step(15.0, 0.0, 15), (Some(1.0), false, false));
+        assert_eq!(confirm_step(15.0, 0.6, 15), (Some(1.0), false, false));
+        // ceil() only steps down once a whole second has elapsed.
+        assert_eq!(confirm_step(15.0, 1.2, 15), (Some(1.0), true, false));
+        // Last second: wake exactly the remainder instead of a full second.
+        let (wake, redraw, revert) = confirm_step(15.0, 14.4, 1);
+        assert!(!redraw && !revert);
+        assert!((wake.unwrap() - 0.6).abs() < 1e-9);
+        // Expiry reverts, and stays reverted if poll runs late.
+        assert_eq!(confirm_step(15.0, 15.0, 1), (None, true, true));
+        assert_eq!(confirm_step(15.0, 16.0, 0), (None, true, true));
+    }
+
 }
