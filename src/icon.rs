@@ -5,13 +5,12 @@
 //!
 //! Two renderings of the same mark:
 //! - [`mark_rgba`] - the bare mark on transparency (the tray, over any taskbar).
-//! - [`plate_rgba`] - the mark on the deck-icon plate the OpenDeck keys use
-//!   (Catppuccin Mocha base, rounded corners, an accent bar on top), so the app
+//! - [`plate_rgba`] - the mark on a rounded Catppuccin Mocha plate, so the app
 //!   icon sits in the same family as the icons made for the stream deck.
 
 /// Pastel bamboo slat (Catppuccin Mocha peach).
 const SLAT: [u8; 3] = [0xfa, 0xb3, 0x87];
-/// Binding cord and plate accent (Catppuccin Mocha teal).
+/// Binding cord (Catppuccin Mocha teal).
 const CORD: [u8; 3] = [0x94, 0xe2, 0xd5];
 /// Plate background (Catppuccin Mocha base).
 const BASE: [u8; 3] = [0x1e, 0x1e, 0x2e];
@@ -25,9 +24,8 @@ const RIGHT: f32 = 0.88;
 /// Cord width as a fraction of the side.
 const CORD_W: f32 = 0.045;
 const CORDS: [f32; 2] = [0.32, 0.68];
-/// Corner radius of the plate, and height of its accent bar.
+/// Corner radius of the plate.
 const PLATE_RADIUS: f32 = 0.125;
-const ACCENT_H: f32 = 0.028;
 
 /// Colour at a point of the mark, in `0..=1` icon coordinates; none outside it.
 fn mark(x: f32, y: f32) -> Option<[u8; 3]> {
@@ -61,12 +59,12 @@ fn in_plate(x: f32, y: f32) -> bool {
     dx * dx + dy * dy <= r * r
 }
 
-/// Colour at a point of the plated icon: accent bar, then mark, then base.
+/// Colour at a point of the plated icon: mark over base, nothing off the plate.
 fn plated(x: f32, y: f32) -> [u8; 4] {
     if !in_plate(x, y) {
         return [0, 0, 0, 0];
     }
-    let c = if y < ACCENT_H { CORD } else { mark(x, y).unwrap_or(BASE) };
+    let c = mark(x, y).unwrap_or(BASE);
     [c[0], c[1], c[2], 255]
 }
 
@@ -147,16 +145,16 @@ mod tests {
     }
 
     #[test]
-    fn the_plate_is_rounded_accented_and_opaque_inside() {
+    fn the_plate_is_rounded_and_opaque_inside() {
         let px = plate_rgba(64);
         // Rounded corner: the very corner is outside the plate.
         assert_eq!(at(&px, 64, 0, 0)[3], 0);
         // Centre: slats or base, never transparent.
         assert_eq!(at(&px, 64, 32, 32)[3], 255);
-        // The accent bar spans the top inside the rounding.
-        let top = at(&px, 64, 32, 0);
+        // Above the first slat, the plate is plain base.
+        let top = at(&px, 64, 32, 1);
         assert_eq!(top[3], 255);
-        assert_eq!(&top[..3], &CORD);
+        assert_eq!(&top[..3], &BASE);
         // Between slats, away from cords: the plate base shows through.
         let pitch = (BOTTOM - TOP) / SLATS as f32;
         let gap = at(&px, 64, 10, ((TOP + pitch * 0.9) * 64.0) as u32);
