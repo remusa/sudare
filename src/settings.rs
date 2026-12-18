@@ -72,13 +72,36 @@ pub struct MonitorEntry {
     pub hdr: Option<bool>,
 }
 
+/// One endpoint (the legacy shape) or a priority list.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum AudioSetting {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl AudioSetting {
+    pub fn into_vec(self) -> Vec<String> {
+        match self {
+            AudioSetting::One(one) => vec![one],
+            AudioSetting::Many(many) => many,
+        }
+    }
+
+    pub fn from_slice(ids: &[String]) -> Option<Self> {
+        (!ids.is_empty()).then(|| AudioSetting::Many(ids.to_vec()))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ProfileEntry {
     /// Apply the rest of the profile when a saved monitor is detached.
     pub ignore_missing: bool,
-    /// Default playback endpoint id; `None` leaves audio alone.
-    pub audio: Option<String>,
+    /// Playback endpoint ids in priority order; `None`/empty leaves audio
+    /// alone. A plain string is accepted on read (the pre-priority shape) and
+    /// written back as a list.
+    pub audio: Option<AudioSetting>,
     pub monitors: Vec<MonitorEntry>,
 }
 
@@ -86,7 +109,7 @@ pub struct ProfileEntry {
 pub fn profile_to_entry(p: &display_core::Profile) -> ProfileEntry {
     ProfileEntry {
         ignore_missing: p.ignore_missing,
-        audio: p.audio.clone(),
+        audio: AudioSetting::from_slice(&p.audio),
         monitors: p
             .monitors
             .iter()
@@ -105,7 +128,7 @@ pub fn entry_to_profile(name: &str, e: &ProfileEntry) -> display_core::Profile {
     display_core::Profile {
         name: name.to_string(),
         ignore_missing: e.ignore_missing,
-        audio: e.audio.clone(),
+        audio: e.audio.clone().map(AudioSetting::into_vec).unwrap_or_default(),
         monitors: e
             .monitors
             .iter()
@@ -271,7 +294,7 @@ mod tests {
         let profile = display_core::Profile {
             name: "gaming".into(),
             ignore_missing: true,
-            audio: Some("hdmi-tv".into()),
+            audio: vec!["hdmi-tv".into()],
             monitors: vec![display_core::MonitorSetting {
                 stable_id: "uid-1".into(),
                 mode: Some(display_core::Mode { width: 2560, height: 1440, refresh_hz: 120 }),
@@ -287,6 +310,33 @@ mod tests {
         assert_eq!(entry_to_profile("gaming", &back.profiles["gaming"]), profile);
         assert_eq!(back.hotkeys["gaming"], "ctrl+shift+alt+pgup");
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_legacy_single_audio_endpoint_reads_as_a_one_entry_priority_list() {
+        let dir = std::env::temp_dir().join(format!("sudare-test-{}-audio", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        // The pre-priority shape: audio was one string.
+        std::fs::write(
+            &path,
+            r#"{"settings":{"profiles":{"tv":{"audio":"hdmi-tv","monitors":[]}}}}"#,
+        )
+        .unwrap();
+        let (back, _) = load_from(Some(&path), None);
+        let profile = entry_to_profile("tv", &back.profiles["tv"]);
+        assert_eq!(profile.audio, vec!["hdmi-tv".to_string()]);
+        // Edited to a list, it round-trips as one.
+        let mut st = back.clone();
+        st.profiles.get_mut("tv").unwrap().audio =
+            AudioSetting::from_slice(&["hdmi-tv".to_string(), "speakers".to_string()]);
+        save_to(&path, &st).unwrap();
+        let (again, _) = load_from(Some(&path), None);
+        assert_eq!(
+            entry_to_profile("tv", &again.profiles["tv"]).audio,
+            vec!["hdmi-tv".to_string(), "speakers".to_string()]
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

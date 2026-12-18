@@ -10,7 +10,8 @@
 //! - stdin commands for scripted driving: status | displaychange | open | show | hide | focus | quit
 //! - named display profiles + RegisterHotkey chords: `profile <name>`, `profile save <name>`,
 //!   `primary`; external scripts call the CLI
-//! - a profile can carry a playback endpoint: `audio` lists, `profile audio <name> <endpoint>`
+//! - a profile can carry an audio priority list: `audio` lists endpoints,
+//!   `profile audio <name> <endpoint|add|remove|list|clear>` edits it
 
 // Platform display calls go through display-core (crates/display-core); unsafe stays there.
 
@@ -655,7 +656,11 @@ fn cycle_audio(s: &mut State) {
 /// applies (CLI, stdin) stay auto-confirmed: a prompt would hang a pipeline.
 fn apply_profile_ui(s: &mut State, tx: &mut Tx, idx: usize) {
     let Some(p) = s.profiles.get(idx).cloned() else { return };
-    let before = display_core::capture_profile(&s.monitors, "before", s.audio_default.clone());
+    let before = display_core::capture_profile(
+        &s.monitors,
+        "before",
+        s.audio_default.iter().cloned().collect(),
+    );
     let out = apply_profile_to(&s.monitors, &p);
     s.apply_msg = format!("profile {}: {}", p.name, profile_summary(&out));
     // Every monitor failed: nothing changed, so nothing to revert.
@@ -731,26 +736,61 @@ fn set_ignore_missing(name: &str, on: bool) -> Result<(), String> {
     settings::save(&st).map_err(|e| e.to_string())
 }
 
-/// Point a saved profile's audio at an endpoint (`none` clears it: leave the
-/// audio device alone). The endpoint may be unavailable - a TV that is off is
-/// exactly why the field exists - but it must resolve unambiguously.
-fn set_profile_audio(name: &str, query: &str) -> Result<String, String> {
+/// Edit a saved profile's audio priority list:
+/// `<endpoint>` replaces it, `add <endpoint>` appends, `remove <endpoint>`
+/// drops one, `clear` empties it (leave the audio device alone) and `list`
+/// prints it. An endpoint may be unavailable - a TV that is off is exactly
+/// why the list exists - but it must resolve unambiguously.
+fn set_profile_audio(name: &str, op: &str, query: Option<&str>) -> Result<String, String> {
     let mut st = settings::load().0;
     let entry = st
         .profiles
         .get_mut(name)
         .ok_or_else(|| format!("no profile named {name:?}"))?;
-    if query == "none" || query == "unchanged" {
-        entry.audio = None;
-        settings::save(&st).map_err(|e| e.to_string())?;
-        return Ok(format!("profile {name} audio: leave unchanged"));
-    }
-    let list = audio_endpoints();
-    let ep = display_core::resolve_endpoint(&list, query)?;
-    let (id, label) = (ep.id.clone(), ep.name.clone());
-    entry.audio = Some(id.clone());
+    let mut ids: Vec<String> = entry
+        .audio
+        .clone()
+        .map(settings::AudioSetting::into_vec)
+        .unwrap_or_default();
+    let resolve = |q: &str| -> Result<(String, String), String> {
+        let list = audio_endpoints();
+        let ep = display_core::resolve_endpoint(&list, q)?;
+        Ok((ep.id.clone(), ep.name.clone()))
+    };
+    let msg = match (op, query) {
+        ("list", _) => return Ok(format!("profile {name} audio: [{}]", ids.join(" > "))),
+        ("clear", _) | ("none", _) | ("unchanged", _) => {
+            ids.clear();
+            format!("profile {name} audio: leave unchanged")
+        }
+        ("remove", Some(q)) => {
+            let (id, label) = resolve(q)?;
+            let before = ids.len();
+            ids.retain(|x| x != &id);
+            if ids.len() == before {
+                return Err(format!("{label} is not in profile {name}'s audio list"));
+            }
+            format!("profile {name} audio: removed {label} [{}]", ids.join(" > "))
+        }
+        ("add", Some(q)) => {
+            let (id, label) = resolve(q)?;
+            if ids.contains(&id) {
+                return Err(format!("{label} is already in profile {name}'s audio list"));
+            }
+            ids.push(id);
+            format!("profile {name} audio: added {label} [{}]", ids.join(" > "))
+        }
+        // Bare endpoint: replace the list with just this one.
+        (_, Some(q)) => {
+            let (id, label) = resolve(q)?;
+            ids = vec![id];
+            format!("profile {name} audio -> {label}")
+        }
+        (_, None) => return Err("profile audio <name> <endpoint|add|remove|list|clear>".into()),
+    };
+    entry.audio = settings::AudioSetting::from_slice(&ids);
     settings::save(&st).map_err(|e| e.to_string())?;
-    Ok(format!("profile {name} audio -> {label} [{id}]"))
+    Ok(msg)
 }
 
 /// Capture the live state as a named profile.
@@ -758,7 +798,8 @@ fn save_named_profile(name: &str) -> Result<(), String> {
     if name == "primary" {
         return Err("\"primary\" is reserved for the primary-toggle action".to_string());
     }
-    let profile = display_core::capture_profile(&monitors(), name, default_audio());
+    let audio: Vec<String> = default_audio().into_iter().collect();
+    let profile = display_core::capture_profile(&monitors(), name, audio);
     if profile.monitors.is_empty() {
         return Err("no monitors to capture".to_string());
     }
@@ -804,7 +845,10 @@ fn run_profile_cli(args: &[String]) -> bool {
                     "{k}{}{}",
                     if e.ignore_missing { " (ignore missing)" } else { "" },
                     match &e.audio {
-                        Some(a) => format!(" audio={a}"),
+                        Some(a) => format!(
+                            " audio={}",
+                            a.clone().into_vec().join(" > ")
+                        ),
                         None => String::new(),
                     }
                 );
@@ -812,8 +856,26 @@ fn run_profile_cli(args: &[String]) -> bool {
             true
         }
         [one] => report_profile(apply_named_profile(one), one),
-        [cmd, name, query] if cmd == "audio" => {
-            match set_profile_audio(name, query) {
+        [cmd, name, op, query] if cmd == "audio" && matches!(op.as_str(), "add" | "remove") => {
+            match set_profile_audio(name, op, Some(query)) {
+                Ok(msg) => {
+                    println!("sudare: {msg}");
+                    true
+                }
+                Err(e) => {
+                    eprintln!("sudare: {e}");
+                    false
+                }
+            }
+        }
+        [cmd, name, one] if cmd == "audio" => {
+            // Bare endpoint: replace the list; keywords edit it.
+            let (op, query) = if matches!(one.as_str(), "list" | "clear" | "none" | "unchanged") {
+                (one.as_str(), None)
+            } else {
+                ("set", Some(one.as_str()))
+            };
+            match set_profile_audio(name, op, query) {
                 Ok(msg) => {
                     println!("sudare: {msg}");
                     true
@@ -1558,7 +1620,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(text("Sudare").key("title").font(type_::TITLE).color(t.text))
                 .child(rune::spacer())
                 .child(
-                    text(format!("{} displays", s.monitors.len()))
+                    text(format!(
+                        "{} display{}",
+                        s.monitors.len(),
+                        if s.monitors.len() == 1 { "" } else { "s" }
+                    ))
                         .key("display-count")
                         .font(type_::LABEL)
                         .color(t.text_secondary),

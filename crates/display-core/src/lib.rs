@@ -399,14 +399,14 @@ pub struct Profile {
     /// Apply the rest of the profile when a saved monitor is detached
     /// (default off: a missing monitor is an explicit error).
     pub ignore_missing: bool,
-    /// Default playback endpoint to switch to, by stable endpoint id.
-    /// `None` leaves the audio device alone.
-    pub audio: Option<String>,
+    /// Playback endpoint ids in priority order: the first one that is
+    /// available becomes the default. Empty leaves the audio device alone.
+    pub audio: Vec<String>,
     pub monitors: Vec<MonitorSetting>,
 }
 
 /// Capture the live state as a profile (`sudare profile save <name>`).
-pub fn capture_profile(monitors: &[MonitorInfo], name: &str, audio: Option<String>) -> Profile {
+pub fn capture_profile(monitors: &[MonitorInfo], name: &str, audio: Vec<String>) -> Profile {
     Profile {
         name: name.to_string(),
         ignore_missing: false,
@@ -470,14 +470,11 @@ pub fn apply_profile(
         }
     }
     // Displays first: an HDMI endpoint only appears after the display does.
-    if let Some(want) = &profile.audio {
-        let label = backend
-            .audio_endpoints()
-            .into_iter()
-            .find(|e| &e.id == want)
-            .map(|e| e.name)
-            .unwrap_or_else(|| want.clone());
-        out.push((format!("audio {label}"), apply_audio(backend, want, AUDIO_WAIT)));
+    if !profile.audio.is_empty() {
+        match apply_audio(backend, &profile.audio, AUDIO_WAIT) {
+            Ok(name) => out.push((format!("audio {name}"), Ok(()))),
+            Err(e) => out.push(("audio".to_string(), Err(e))),
+        }
     }
     out
 }
@@ -492,21 +489,37 @@ pub const AUDIO_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// device.
 pub fn apply_audio(
     backend: &dyn DisplayBackend,
-    want: &str,
+    want: &[String],
     wait: std::time::Duration,
-) -> Result<(), String> {
-    let available = |id: &str| backend.audio_endpoints().into_iter().any(|e| e.id == id && e.available);
-    // A detached TV's HDMI endpoint may show up seconds after its display.
+) -> Result<String, String> {
+    if want.is_empty() {
+        return Ok("left unchanged".to_string());
+    }
+    // First available endpoint in priority order: a TV that is off falls
+    // through to the speakers. A just-attached HDMI endpoint may also only
+    // appear seconds after its display, so this waits rather than gives up.
+    let pick = || -> Option<AudioEndpoint> {
+        let list = backend.audio_endpoints();
+        want.iter()
+            .find_map(|id| list.iter().find(|e| &e.id == id && e.available).cloned())
+    };
     let deadline = std::time::Instant::now() + wait;
-    while !available(want) {
+    let chosen = loop {
+        if let Some(ep) = pick() {
+            break ep;
+        }
         if std::time::Instant::now() >= deadline {
-            return Err(format!("endpoint {want} is not available"));
+            return Err(match want.len() {
+                1 => format!("endpoint {} is not available", want[0]),
+                n => format!("none of {n} audio endpoints is available"),
+            });
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    };
+    let want = chosen.id.as_str();
     let before = backend.default_audio_endpoint();
     if before.as_deref() == Some(want) {
-        return Ok(());
+        return Ok(chosen.name);
     }
     if let Err(e) = backend.set_default_audio_endpoint(want) {
         return Err(e);
@@ -525,7 +538,7 @@ pub fn apply_audio(
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    Ok(())
+    Ok(chosen.name)
 }
 
 // -- Hotkeys -----------------------------------------------------------------
@@ -1176,7 +1189,7 @@ mod tests {
     fn profile_roundtrip_applies_only_differences() {
         let fixture = sample_fixture();
         let ms = fixture.monitors();
-        let saved = capture_profile(&ms, "gaming", None);
+        let saved = capture_profile(&ms, "gaming", Vec::new());
         assert_eq!(saved.monitors.len(), ms.len());
         // Saved from the live state: applying it changes nothing.
         assert!(apply_profile(&fixture, &ms, &saved).is_empty());
@@ -1221,7 +1234,7 @@ mod tests {
     fn profile_ignore_missing_still_fails_without_displays_or_on_ambiguity() {
         let fixture = sample_fixture();
         let ms = fixture.monitors();
-        let mut saved = capture_profile(&ms, "gaming", None);
+        let mut saved = capture_profile(&ms, "gaming", Vec::new());
         saved.ignore_missing = true;
 
         // No connected display: an error even when missing ones are ignored.
@@ -1412,12 +1425,18 @@ mod tests {
     fn apply_audio_sets_and_verifies_the_default() {
         let fixture = sample_fixture();
         FIXTURE_AUDIO_DEFAULT.store(0, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(super::apply_audio(&fixture, "speakers", super::AUDIO_WAIT), Ok(()));
+        let one = |id: &str| vec![id.to_string()];
+        assert_eq!(super::apply_audio(&fixture, &one("speakers"), super::AUDIO_WAIT), Ok("Speakers".into()));
         assert_eq!(fixture.default_audio_endpoint().as_deref(), Some("speakers"));
         // Already the default: a no-op that still succeeds.
-        assert_eq!(super::apply_audio(&fixture, "speakers", super::AUDIO_WAIT), Ok(()));
+        assert_eq!(super::apply_audio(&fixture, &one("speakers"), super::AUDIO_WAIT), Ok("Speakers".into()));
+        // Priority order: the first entry is unavailable, the second wins.
+        let fallback = vec!["headset".to_string(), "hdmi-tv".to_string()];
+        assert_eq!(super::apply_audio(&fixture, &fallback, super::AUDIO_WAIT), Ok("TV (HDMI)".into()));
+        assert_eq!(fixture.default_audio_endpoint().as_deref(), Some("hdmi-tv"));
+        assert_eq!(super::apply_audio(&fixture, &one("speakers"), super::AUDIO_WAIT), Ok("Speakers".into()));
         // Unavailable endpoint: refused without touching the default.
-        let err = super::apply_audio(&fixture, "headset", std::time::Duration::ZERO).unwrap_err();
+        let err = super::apply_audio(&fixture, &one("headset"), std::time::Duration::ZERO).unwrap_err();
         assert!(err.contains("not available"), "{err}");
         assert_eq!(fixture.default_audio_endpoint().as_deref(), Some("speakers"));
     }
@@ -1450,7 +1469,7 @@ mod tests {
         }
         let backend = Sticky(std::sync::atomic::AtomicUsize::new(0));
         let short = std::time::Duration::from_millis(150);
-        let err = super::apply_audio(&backend, "speakers", short).unwrap_err();
+        let err = super::apply_audio(&backend, &["speakers".to_string()], short).unwrap_err();
         assert!(err.contains("did not change"), "{err}");
         // Rolled back: still the TV endpoint.
         assert_eq!(backend.default_audio_endpoint().as_deref(), Some("hdmi-tv"));
@@ -1461,7 +1480,7 @@ mod tests {
         let fixture = sample_fixture();
         FIXTURE_AUDIO_DEFAULT.store(0, std::sync::atomic::Ordering::Relaxed);
         let ms = fixture.monitors();
-        let mut saved = capture_profile(&ms, "gaming", Some("speakers".to_string()));
+        let mut saved = capture_profile(&ms, "gaming", vec!["speakers".to_string()]);
         saved.monitors[0].mode = Some(Mode { width: 1920, height: 1080, refresh_hz: 60 });
         let out = apply_profile(&fixture, &ms, &saved);
         // The display change comes first, the audio switch last.
@@ -1471,7 +1490,7 @@ mod tests {
         assert_eq!(out[1].1, Ok(()));
         assert_eq!(fixture.default_audio_endpoint().as_deref(), Some("speakers"));
         // No audio in the profile: nothing audio-shaped is reported.
-        let plain = capture_profile(&ms, "plain", None);
+        let plain = capture_profile(&ms, "plain", Vec::new());
         assert!(apply_profile(&fixture, &ms, &plain).is_empty());
     }
 
