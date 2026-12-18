@@ -2,29 +2,39 @@
 //!
 //! One source for every place the mark appears: the tray icon at runtime and
 //! the embedded executable icon (`examples/make-icon.rs` writes the `.ico`).
+//!
+//! Two renderings of the same mark:
+//! - [`mark_rgba`] - the bare mark on transparency (the tray, over any taskbar).
+//! - [`plate_rgba`] - the mark on the deck-icon plate the OpenDeck keys use
+//!   (Catppuccin Mocha base, rounded corners, an accent bar on top), so the app
+//!   icon sits in the same family as the icons made for the stream deck.
 
-/// Bamboo slat.
-const SLAT: [u8; 3] = [0xC9, 0xA8, 0x6A];
-/// Binding cord, in the window accent.
-const CORD: [u8; 3] = [0x00, 0xC8, 0xA0];
+/// Pastel bamboo slat (Catppuccin Mocha peach).
+const SLAT: [u8; 3] = [0xfa, 0xb3, 0x87];
+/// Binding cord and plate accent (Catppuccin Mocha teal).
+const CORD: [u8; 3] = [0x94, 0xe2, 0xd5];
+/// Plate background (Catppuccin Mocha base).
+const BASE: [u8; 3] = [0x1e, 0x1e, 0x2e];
 
 const SLATS: usize = 5;
 /// Where the blind starts and ends, as a fraction of the icon side.
-const TOP: f32 = 0.12;
+const TOP: f32 = 0.14;
 const BOTTOM: f32 = 0.90;
-const LEFT: f32 = 0.10;
-const RIGHT: f32 = 0.90;
+const LEFT: f32 = 0.12;
+const RIGHT: f32 = 0.88;
 /// Cord width as a fraction of the side.
 const CORD_W: f32 = 0.045;
-const CORDS: [f32; 2] = [0.30, 0.70];
+const CORDS: [f32; 2] = [0.32, 0.68];
+/// Corner radius of the plate, and height of its accent bar.
+const PLATE_RADIUS: f32 = 0.125;
+const ACCENT_H: f32 = 0.028;
 
-/// Colour at a point, in `0..=1` icon coordinates; alpha 0 outside the mark.
-fn sample(x: f32, y: f32) -> [u8; 4] {
-    let in_span = (TOP..=BOTTOM + 0.02).contains(&y);
-    if in_span {
+/// Colour at a point of the mark, in `0..=1` icon coordinates; none outside it.
+fn mark(x: f32, y: f32) -> Option<[u8; 3]> {
+    if (TOP..=BOTTOM + 0.02).contains(&y) {
         for cx in CORDS {
             if (x - cx).abs() <= CORD_W / 2.0 {
-                return [CORD[0], CORD[1], CORD[2], 255];
+                return Some(CORD);
             }
         }
     }
@@ -35,16 +45,33 @@ fn sample(x: f32, y: f32) -> [u8; 4] {
     while i < SLATS {
         let y0 = TOP + i as f32 * pitch;
         if y >= y0 && y < y0 + h && (LEFT..=RIGHT).contains(&x) {
-            return [SLAT[0], SLAT[1], SLAT[2], 255];
+            return Some(SLAT);
         }
         i += 1;
     }
-    [0, 0, 0, 0]
+    None
 }
 
-/// Straight RGBA pixels, `size` x `size`, of the mark - anti-aliased by
-/// sampling 4x4 sub-pixels and averaging their coverage.
-pub fn mark_rgba(size: u32) -> Vec<u8> {
+/// Whether a point lies inside a rounded square spanning `0..=1` with radius `r`.
+fn in_plate(x: f32, y: f32) -> bool {
+    let r = PLATE_RADIUS;
+    let cx = x.clamp(r, 1.0 - r);
+    let cy = y.clamp(r, 1.0 - r);
+    let (dx, dy) = (x - cx, y - cy);
+    dx * dx + dy * dy <= r * r
+}
+
+/// Colour at a point of the plated icon: accent bar, then mark, then base.
+fn plated(x: f32, y: f32) -> [u8; 4] {
+    if !in_plate(x, y) {
+        return [0, 0, 0, 0];
+    }
+    let c = if y < ACCENT_H { CORD } else { mark(x, y).unwrap_or(BASE) };
+    [c[0], c[1], c[2], 255]
+}
+
+/// Averages `4x4` sub-samples of `f` per pixel into straight RGBA.
+fn render(size: u32, f: fn(f32, f32) -> [u8; 4]) -> Vec<u8> {
     const SS: u32 = 4;
     let mut px = vec![0u8; (size * size * 4) as usize];
     let n = size as f32;
@@ -56,11 +83,11 @@ pub fn mark_rgba(size: u32) -> Vec<u8> {
                 for sx in 0..SS {
                     let fx = (x as f32 + (sx as f32 + 0.5) / SS as f32) / n;
                     let fy = (y as f32 + (sy as f32 + 0.5) / SS as f32) / n;
-                    let c = sample(fx, fy);
+                    let c = f(fx, fy);
                     let a = f32::from(c[3]) / 255.0;
-                    acc[0] += f32::from(c[0]) * a;
-                    acc[1] += f32::from(c[1]) * a;
-                    acc[2] += f32::from(c[2]) * a;
+                    for ch in 0..3 {
+                        acc[ch] += f32::from(c[ch]) * a;
+                    }
                     acc[3] += a;
                 }
             }
@@ -78,29 +105,61 @@ pub fn mark_rgba(size: u32) -> Vec<u8> {
     px
 }
 
+/// The bare mark on transparency, `size` x `size`, anti-aliased - the tray icon.
+pub fn mark_rgba(size: u32) -> Vec<u8> {
+    render(size, |x, y| match mark(x, y) {
+        Some(c) => [c[0], c[1], c[2], 255],
+        None => [0, 0, 0, 0],
+    })
+}
+
+/// The mark on the deck-icon plate - the executable icon.
+pub fn plate_rgba(size: u32) -> Vec<u8> {
+    render(size, plated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn at(px: &[u8], size: u32, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * size + x) * 4) as usize;
+        [px[i], px[i + 1], px[i + 2], px[i + 3]]
+    }
+
     #[test]
     fn the_mark_covers_slats_and_cords_and_stays_transparent_around_them() {
         let px = mark_rgba(64);
-        let at = |x: u32, y: u32| {
-            let i = ((y * 64 + x) * 4) as usize;
-            [px[i], px[i + 1], px[i + 2], px[i + 3]]
-        };
         // Corners are outside the blind.
-        assert_eq!(at(0, 0)[3], 0);
-        assert_eq!(at(63, 63)[3], 0);
+        assert_eq!(at(&px, 64, 0, 0)[3], 0);
+        assert_eq!(at(&px, 64, 63, 63)[3], 0);
         // The first slat, away from a cord.
-        let first = at(52, (TOP * 64.0) as u32 + 1);
+        let first = at(&px, 64, 52, (TOP * 64.0) as u32 + 1);
         assert_eq!(first[3], 255);
         assert_eq!(&first[..3], &SLAT);
         // A cord pixel, in the gap between two slats.
         let pitch = (BOTTOM - TOP) / SLATS as f32;
         let gap_y = ((TOP + pitch * 0.9) * 64.0) as u32;
-        let cord = at((CORDS[0] * 64.0) as u32, gap_y);
+        let cord = at(&px, 64, (CORDS[0] * 64.0) as u32, gap_y);
         assert_eq!(cord[3], 255);
         assert_eq!(&cord[..3], &CORD);
+    }
+
+    #[test]
+    fn the_plate_is_rounded_accented_and_opaque_inside() {
+        let px = plate_rgba(64);
+        // Rounded corner: the very corner is outside the plate.
+        assert_eq!(at(&px, 64, 0, 0)[3], 0);
+        // Centre: slats or base, never transparent.
+        assert_eq!(at(&px, 64, 32, 32)[3], 255);
+        // The accent bar spans the top inside the rounding.
+        let top = at(&px, 64, 32, 0);
+        assert_eq!(top[3], 255);
+        assert_eq!(&top[..3], &CORD);
+        // Between slats, away from cords: the plate base shows through.
+        let pitch = (BOTTOM - TOP) / SLATS as f32;
+        let gap = at(&px, 64, 10, ((TOP + pitch * 0.9) * 64.0) as u32);
+        assert_eq!(gap[3], 255);
+        assert_eq!(&gap[..3], &BASE);
     }
 }

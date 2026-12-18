@@ -1,4 +1,4 @@
-//! Writes `assets/sudare.ico` from the mark in `src/icon.rs`.
+//! Writes `assets/sudare.ico` from the plated mark in `src/icon.rs`.
 //!
 //! Run from the repo root with `cargo run --example make-icon` and commit the
 //! result: the executable icon (build.rs -> sudare.rc) embeds that file, and
@@ -42,7 +42,7 @@ fn bmp_image(rgba: &[u8], size: u32) -> Vec<u8> {
 
 fn main() {
     let images: Vec<(u32, Vec<u8>)> =
-        SIZES.iter().map(|&s| (s, bmp_image(&icon::mark_rgba(s), s))).collect();
+        SIZES.iter().map(|&s| (s, bmp_image(&icon::plate_rgba(s), s))).collect();
     let mut out = Vec::new();
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes());
