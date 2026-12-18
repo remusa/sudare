@@ -23,6 +23,7 @@ mod icon;
 mod log;
 mod power;
 mod settings;
+mod theme;
 
 // File log lines: the tray app has no console, so failures must be written
 // down. Levels are filtered by SUDARE_LOG (see src/log.rs).
@@ -56,7 +57,7 @@ use std::sync::{Arc, Mutex};
 use rune::tok::{self, radius, space, type_};
 use rune::{
     App, Cx, Drag, El, Key, KeyEvent, Phase, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, col,
-    row, text,
+    el, row, text,
 };
 
 const APP_ID: &str = "dev.remusa.sudare";
@@ -89,6 +90,9 @@ struct State {
     source: &'static str,
     login_on: bool,
     pinned: bool,
+    /// System / Light / Dark, and the accent swatch index.
+    theme: theme::ThemePref,
+    accent: usize,
     /// Popup dismiss only fires after the window has actually had focus once.
     had_focus: bool,
     monitors: Vec<display_core::MonitorInfo>,
@@ -698,6 +702,8 @@ fn save_settings(s: &State) {
     cur.keyboard_brightness_shortcut = s.shortcut.clone();
     cur.pinned_window = s.pinned;
     cur.hotkeys = s.hotkeys.clone();
+    cur.theme = s.theme;
+    cur.accent = s.accent;
     if let Err(e) = settings::save(&cur) {
         log_error!("saving settings: {e}");
         eprintln!("sudare: saving settings: {e}");
@@ -1262,6 +1268,8 @@ fn init() -> State {
         source: source.label(),
         login_on: rune::login_item_status().is_enabled(),
         pinned: settings.pinned_window,
+        theme: settings.theme,
+        accent: settings.accent,
         had_focus: false,
         monitors,
         selected: 0,
@@ -1445,7 +1453,11 @@ fn slider_w(key: &str, knob: Knob, value: Option<u32>, max: u32, t: tok::Theme, 
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let t = tok::theme(cx.system_dark());
+    let dark = s.theme.dark(cx.system_dark());
+    let t = tok::theme(dark);
+    let k = theme::kit(dark, s.accent);
+    // Kit overlays (dialogs, toasts, popovers) mount here; empty until one does.
+    let overlays: Vec<El> = Vec::new();
     // A slider shows the in-flight drag value, else the live one.
     let shown = |knob: Knob, current: Option<u32>| match &s.drag {
         Some(d) if d.knob == knob => Some(d.value),
@@ -1639,6 +1651,55 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
 
     // Everything that scrolls.
+    // Appearance: the preference drives both the content and the native
+    // chrome; the accent row only tints the tokens we own.
+    let theme_row = row()
+        .key("theme-row")
+        .gap(space::S2)
+        .center_y()
+        .child(text("Theme").font(type_::LABEL).color(t.text))
+        .child(
+            rune_kit::SegmentedControl::new(
+                &theme::APPEARANCES.map(theme::ThemePref::label),
+                Some(s.theme.index()),
+            )
+            .key("theme-seg")
+            .label("Theme")
+            .on_pick(|s: &mut State, index: usize, tx: &mut Tx| {
+                s.theme = theme::ThemePref::from_index(index);
+                save_settings(s);
+                let scheme = s.theme.color_scheme();
+                tx.set_color_scheme(scheme);
+                if let Some(window) = window_handle() {
+                    window.set_color_scheme(scheme);
+                }
+            })
+            .build(&k),
+        );
+    let accent_row = row()
+        .key("accent-row")
+        .role("radiogroup")
+        .label("Accent colour")
+        .gap(space::S2)
+        .center_y()
+        .child(text("Accent").font(type_::LABEL).color(t.text))
+        .children((0..theme::ACCENTS).map(|i| {
+            el()
+                .key(format!("accent-{i}"))
+                .role("radio")
+                .label(tok::ACCENT_NAMES[i])
+                .checked(i == s.accent)
+                .size(18.0, 18.0)
+                .radius(9.0)
+                .fill(tok::accent(i, dark))
+                .border(if i == s.accent { 2.0 } else { 0.0 }, t.text)
+                .focusable(true)
+                .on_press(move |s: &mut State, _tx: &mut Tx| {
+                    s.accent = i;
+                    save_settings(s);
+                })
+        }));
+
     let content = col()
         .key("content")
         .grow(1.0)
@@ -1903,6 +1964,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             ],
         ))
         .child(section(
+            "appearance",
+            "Appearance",
+            &t,
+            vec![theme_row, accent_row],
+        ))
+        .child(section(
             "app",
             "App",
             &t,
@@ -1933,7 +2000,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .collect(),
         ));
 
-    col()
+    let window = col()
         .key("window")
         .fill(t.bg)
         .px(space::S6)
@@ -1998,7 +2065,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 }))
                 .child(rune::spacer())
                 .child(button("quit", "Quit", t, |_, tx| tx.quit())),
-        )
+        );
+
+    rune_kit::root(window, overlays)
 }
 
 /// Cmd/Ctrl-W closes the window, Cmd/Ctrl-Q quits.
@@ -2092,6 +2161,7 @@ fn run_doctor() {
         if rune::login_item_status().is_enabled() { "on" } else { "off" }
     );
     println!("pinned window: {}", st.pinned_window);
+    println!("theme: {} accent={} ({:?})", st.theme, st.accent, tok::ACCENT_NAMES[st.accent % theme::ACCENTS]);
     println!("show UI on display change: {}", st.show_ui_on_monitor_change);
     if !st.keyboard_brightness_shortcut.is_empty() {
         println!("keyboard brightness shortcut: {}", st.keyboard_brightness_shortcut);
@@ -2334,6 +2404,9 @@ fn main() {
         poll: Some(poll),
         ..rune::AppSpec::new("Sudare", (560.0, 520.0), init, view)
     })
+    // Native chrome starts on the saved preference; the in-app control keeps it
+    // in sync afterwards.
+    .color_scheme(saved.theme.color_scheme())
     .keep_running()
     .on_focus(on_focus)
     .on_placement(on_placement)

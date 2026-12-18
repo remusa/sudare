@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use crate::theme::ThemePref;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Source {
     New,
@@ -42,6 +44,8 @@ pub struct Inner {
     pub profiles: Option<BTreeMap<String, ProfileEntry>>,
     pub hotkeys: Option<BTreeMap<String, String>>,
     pub theme: Option<String>,
+    // Sudare-only: index into the accent row (tok::ACCENT_NAMES).
+    pub accent: Option<usize>,
     // Sudare-only: display order for the window and profile applies.
     pub display_order: Option<Vec<String>>,
     // Sudare-only: where the window was last left (size and position).
@@ -64,6 +68,10 @@ pub struct Settings {
     pub profiles: BTreeMap<String, ProfileEntry>,
     /// Profile name (or "primary") -> chord text like `ctrl+shift+alt+pgup`.
     pub hotkeys: BTreeMap<String, String>,
+    /// System / Light / Dark, persisted as the legacy theme string.
+    pub theme: ThemePref,
+    /// Chosen accent swatch, an index into `tok::ACCENT_NAMES`.
+    pub accent: usize,
     /// Monitor stable ids in the order the user arranged them. Ids that are
     /// not attached (or unknown) keep their OS order after these.
     pub display_order: Vec<String>,
@@ -200,6 +208,13 @@ fn parse(text: &str) -> Option<Settings> {
         pinned_window: file.settings.pinned_window.unwrap_or(false),
         profiles: file.settings.profiles.unwrap_or_default(),
         hotkeys: file.settings.hotkeys.unwrap_or_default(),
+        theme: file
+            .settings
+            .theme
+            .as_deref()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or_default(),
+        accent: file.settings.accent.unwrap_or(0),
         display_order: file.settings.display_order.unwrap_or_default(),
         window: file.settings.window,
     })
@@ -241,6 +256,9 @@ fn save_to(path: &std::path::Path, settings: &Settings) -> std::io::Result<()> {
             pinned_window: Some(settings.pinned_window),
             profiles: (!settings.profiles.is_empty()).then(|| settings.profiles.clone()),
             hotkeys: (!settings.hotkeys.is_empty()).then(|| settings.hotkeys.clone()),
+            // Always written: the legacy Tauri app understands the string.
+            theme: Some(settings.theme.to_string()),
+            accent: Some(settings.accent),
             display_order: (!settings.display_order.is_empty())
                 .then(|| settings.display_order.clone()),
             window: settings.window,
@@ -269,6 +287,26 @@ mod tests {
         let s = parse(LEGACY_JSON).expect("legacy shape parses");
         assert!(s.show_ui_on_monitor_change);
         assert_eq!(s.keyboard_brightness_shortcut, "system");
+        assert_eq!(s.theme, ThemePref::System);
+    }
+
+    #[test]
+    fn theme_and_accent_roundtrip_and_unknown_theme_falls_back() {
+        let dir = std::env::temp_dir().join(format!("sudare-test-{}-theme", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let st = Settings { theme: ThemePref::Dark, accent: 3, ..Default::default() };
+        save_to(&path, &st).unwrap();
+        // The legacy string is what lands on disk, not a Rust enum name.
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains(r#""theme": "dark""#), "{raw}");
+        let (back, _) = load_from(Some(&path), None);
+        assert_eq!((back.theme, back.accent), (ThemePref::Dark, 3));
+
+        // A value the old app or a hand edit could leave behind is ignored.
+        std::fs::write(&path, r#"{"settings":{"theme":"solarized"}}"#).unwrap();
+        assert_eq!(load_from(Some(&path), None).0.theme, ThemePref::System);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
