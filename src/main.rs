@@ -100,6 +100,8 @@ struct State {
     confirm: Option<Confirm>,
     /// A slider gesture in flight: its value shows until the release commits it.
     drag: Option<DragState>,
+    /// Transient feedback for the last action, shown above the content.
+    toast: Option<Toast>,
     /// The mode list is expanded (it is long; collapsed by default).
     modes_open: bool,
     /// Diagnostics block expanded (hidden by default).
@@ -115,6 +117,16 @@ struct Confirm {
     deadline: f64,
     /// Whole seconds left, refreshed by `poll` for the countdown.
     left: u32,
+}
+
+/// Transient feedback for one action: it fades after `life` seconds, errors
+/// stay up longer than confirmations.
+struct Toast {
+    msg: String,
+    error: bool,
+    /// Rune clock seconds when it goes away; armed by the first poll.
+    until: Option<f64>,
+    life: f64,
 }
 
 /// A slider gesture in flight: only the shown value moves while dragging,
@@ -480,6 +492,13 @@ fn confirm_sleep(s: &mut State) {
     }
 }
 
+/// Show one action's result as a toast and schedule its expiry.
+fn notify(s: &mut State, tx: &mut Tx, msg: impl Into<String>, error: bool) {
+    let life = if error { 8.0 } else { 4.0 };
+    s.toast = Some(Toast { msg: msg.into(), error, until: None, life });
+    tx.wake_after(std::time::Duration::from_secs_f64(life));
+}
+
 /// Apply a slider's value once the drag is released.
 fn commit_knob(s: &mut State, knob: Knob, value: u32) {
     match knob {
@@ -676,33 +695,49 @@ fn apply_profile_ui(s: &mut State, tx: &mut Tx, idx: usize) {
     tx.wake_after(std::time::Duration::from_secs(1));
 }
 
-fn keep_profile(s: &mut State) {
+fn keep_profile(s: &mut State, tx: &mut Tx) {
     if let Some(c) = s.confirm.take() {
-        s.apply_msg = format!("profile {} kept", c.name);
+        notify(s, tx, format!("profile {} kept", c.name), false);
     }
 }
 
-fn revert_profile(s: &mut State) {
+fn revert_profile(s: &mut State, tx: &mut Tx) {
     let Some(c) = s.confirm.take() else { return };
     let out = apply_profile_to(&s.monitors, &c.before);
-    s.apply_msg = format!("profile {} reverted: {}", c.name, profile_summary(&out));
+    notify(s, tx, format!("profile {} reverted: {}", c.name, profile_summary(&out)), false);
 }
 
 /// Reverts an unkept profile apply when its deadline passes. Wakes once a
 /// second only while a confirmation is pending (zero idle wakeups otherwise).
 fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
+    // Toast expiry first: it runs whether or not a profile apply is pending.
+    let mut redraw = false;
+    if let Some(toast) = &mut s.toast {
+        match toast.until {
+            // Armed lazily: the creator scheduled the wake, not the clock.
+            None => {
+                toast.until = Some(t + toast.life);
+                tx.wake_after(std::time::Duration::from_secs_f64(toast.life));
+            }
+            Some(until) if t >= until => {
+                s.toast = None;
+                redraw = true;
+            }
+            Some(_) => {}
+        }
+    }
     let Some((deadline, name, before, shown)) = s
         .confirm
         .as_ref()
         .map(|c| (c.deadline, c.name.clone(), c.before.clone(), c.left))
     else {
-        return false;
+        return redraw;
     };
     let (wake, redraw, revert) = confirm_step(deadline, t, shown);
     if revert {
         s.confirm = None;
         let out = apply_profile_to(&monitors(), &before);
-        s.apply_msg = format!("profile {name} not kept, reverted: {}", profile_summary(&out));
+        notify(s, tx, format!("profile {name} not kept, reverted: {}", profile_summary(&out)), false);
         return true;
     }
     if let Some(w) = wake {
@@ -995,6 +1030,7 @@ fn init() -> State {
         sleep_msg: String::new(),
         profiles,
         drag: None,
+        toast: None,
         modes_open: false,
         details_open: false,
         audio_endpoints,
@@ -1274,12 +1310,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .children(
                 s.confirm
                     .is_some()
-                    .then(|| button("profile-keep", "keep", t, |s, _| keep_profile(s))),
+                    .then(|| button("profile-keep", "keep", t, |s, tx| keep_profile(s, tx))),
             )
             .children(
                 s.confirm
                     .is_some()
-                    .then(|| button("profile-revert", "revert", t, |s, _| revert_profile(s))),
+                    .then(|| button("profile-revert", "revert", t, |s, tx| revert_profile(s, tx))),
             )
             .child(
                 text(match &s.confirm {
@@ -1630,6 +1666,27 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .color(t.text_secondary),
                 ),
         )
+        .children(s.toast.as_ref().map(|toast| {
+            row()
+                .key("toast")
+                .w_full()
+                .px(space::S3)
+                .py(space::S2)
+                .radius(radius::MD)
+                .gap(space::S2)
+                .center_y()
+                .fill(if toast.error { t.card } else { t.card })
+                .border(1.0, if toast.error { t.indicator } else { t.card_border })
+                .child(
+                    text(toast.msg.clone())
+                        .key("toast-msg")
+                        .font(type_::LABEL)
+                        .color(if toast.error { t.indicator } else { t.text })
+                        .wrap(),
+                )
+                .child(rune::spacer())
+                .child(button("toast-dismiss", "dismiss", t, |s, _| s.toast = None))
+        }))
         .child(content)
         .child(
             // Footer: always reachable, outside the scroll area.
