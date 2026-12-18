@@ -43,7 +43,8 @@ use windows::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::System::Console::{
-    FreeConsole, GetConsoleMode, GetConsoleProcessList, GetStdHandle, STD_INPUT_HANDLE,
+    AttachConsole, FreeConsole, GetConsoleMode, GetConsoleProcessList, GetStdHandle,
+    ATTACH_PARENT_PROCESS, STD_INPUT_HANDLE,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SAM_FLAGS,
@@ -806,6 +807,14 @@ fn stdin_is_terminal() -> bool {
     // SAFETY: valid handle and out-param; it only fails when stdin is not a
     // console, which is exactly the answer we want.
     unsafe { GetConsoleMode(handle, &mut mode).is_ok() }
+}
+
+/// Reattach to the parent process's console, if any: the window subsystem
+/// starts with none, but a terminal that launched us still has one.
+pub fn attach_parent_console() {
+    // SAFETY: no arguments or pointers; failure only means there is no parent
+    // console (Explorer, logon) or stdio is redirected, which is fine.
+    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
 
 /// Free the console window when it was created for us at logon.

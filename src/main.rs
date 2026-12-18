@@ -13,6 +13,10 @@
 //! - a profile can carry an audio priority list: `audio` lists endpoints,
 //!   `profile audio <name> <endpoint|add|remove|list|clear>` edits it
 
+// No console window at launch (Windows GUI subsystem); main reattaches to a
+// parent terminal when one started us, so the CLI paths can still print.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 // Platform display calls go through display-core (crates/display-core); unsafe stays there.
 
 mod icon;
@@ -1917,6 +1921,12 @@ fn tray_menu(show_on_change: bool, login_on: bool, pinned: bool) -> Vec<TrayItem
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() {
+    // The window subsystem owns no console; when a terminal started us,
+    // reattach so the CLI paths can print. Must run before any I/O: std
+    // caches the stdio handles on first use.
+    #[cfg(windows)]
+    display_core::attach_parent_console();
+
     // Before any DPI query: the CLI paths never create a window, so nothing
     // else would make the process per-monitor aware.
     display_core::init_dpi_awareness();

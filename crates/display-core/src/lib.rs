@@ -946,6 +946,14 @@ pub fn detach_logon_console() {
     windows::detach_logon_console();
 }
 
+/// Reattach to the starting process's console when there is one, so a
+/// window-subsystem binary started from a terminal can still print. No-op
+/// when there is no parent console or stdio is redirected.
+pub fn attach_parent_console() {
+    #[cfg(windows)]
+    windows::attach_parent_console();
+}
+
 /// All monitors from the canned fixture (SUDARE_FIXTURE=1).
 pub fn fixture_monitors() -> Vec<MonitorInfo> {
     sample_fixture().monitors()
