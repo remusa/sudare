@@ -44,6 +44,34 @@ Two concrete bugs fall out of the current code while reading it:
 - No Linux/macOS backend work (still listed as not done in the README).
 - No new dependency beyond `rune-kit` (same Rune repo, same rev).
 
+## Priority 0 - agentic use and debugging (do first)
+
+Cheap affordances that make every later phase verifiable by an agent, and
+that pay off even if the UI overhaul stops after Phase 1.
+
+1. **Log file + panic hook.** Append-only `%LOCALAPPDATA%\sudare\sudare.log`
+   (size-capped, one rotation), `SUDARE_LOG=debug|trace` to raise verbosity,
+   and a panic hook writing message + location (+ backtrace when enabled) to
+   it. The tray app has no console on Windows, so anything not written down is
+   lost. A line logger needs no new dependency; add `tracing` only if spans
+   become necessary.
+2. **`sudare doctor`.** One argv command dumping version, exe path, settings
+   path and parsed settings, monitors (id, name, mode, HDR, scale), DDC
+   capability per monitor, registered hotkeys, audio endpoints, autostart,
+   session id and console attachment. Text first, `--json` next.
+3. **`--json` on the read paths.** `scale`, `profile list`, `audio list`,
+   `monitors`. serde is already in the tree for settings; agents should never
+   have to regex human output.
+4. **Snapshot matrix.** `--snap-all <dir>` renders every `--list-scenes` scene
+   in fixture mode, and after Phase 1 once per theme (system/light/dark).
+   Deterministic output (no clock, no random, fixed fonts) so images can be
+   diffed in CI.
+
+Acceptance: `SUDARE_FIXTURE=1 sudare --snap-all target/ui` produces a stable
+set of PNGs; `sudare doctor` runs on a bare Windows box with no monitors
+attached and still prints a complete report; a forced panic leaves a line in
+the log.
+
 ## What the examples give us
 
 | Example | Idea to borrow |
