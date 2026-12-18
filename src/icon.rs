@@ -114,6 +114,7 @@ pub fn mark_rgba(size: u32) -> Vec<u8> {
 }
 
 /// The mark on the deck-icon plate - the executable icon.
+#[allow(dead_code)] // Only examples/make-icon calls it; the app draws the tray variant.
 pub fn plate_rgba(size: u32) -> Vec<u8> {
     render(size, plated)
 }
