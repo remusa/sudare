@@ -15,6 +15,7 @@
 
 // Platform display calls go through display-core (crates/display-core); unsafe stays there.
 
+mod icon;
 mod power;
 mod settings;
 
@@ -1812,22 +1813,9 @@ fn on_key(_: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn tray_icon() -> TrayIcon {
+    // The same mark the executable icon carries (src/icon.rs).
     const SIZE: u32 = 44;
-    let center = (SIZE as f32 - 1.0) * 0.5;
-    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let ring = (1.5 - (dist - 12.5).abs()).clamp(0.0, 1.0);
-            let dot = (4.5 - dist).clamp(0.0, 1.0);
-            let alpha = (ring.max(dot) * 255.0).round() as u8;
-            let idx = ((y * SIZE + x) * 4) as usize;
-            pixels[idx..idx + 4].copy_from_slice(&[120, 180, 255, alpha]);
-        }
-    }
-    TrayIcon::rgba(SIZE, SIZE, pixels)
+    TrayIcon::rgba(SIZE, SIZE, icon::mark_rgba(SIZE))
 }
 
 fn tray_menu(show_on_change: bool, login_on: bool, pinned: bool) -> Vec<TrayItem> {

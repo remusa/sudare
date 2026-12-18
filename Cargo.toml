@@ -1,6 +1,6 @@
 [package]
 name = "sudare"
-version = "0.14.3"
+version = "0.15.0"
 edition = "2024"
 license = "MIT"
 description = "Sudare — lightweight tray display utility (resolution/refresh/scale/HDR/DDC-CI). Clean-room rewrite; see PROVENANCE.md."
@@ -31,3 +31,6 @@ windows = { version = "0.62", features = [
 wgpu = { git = "https://github.com/anomalyco/rune", rev = "62d28a389b5c0dda28a3720425ff5ebf5bb42b18" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "62d28a389b5c0dda28a3720425ff5ebf5bb42b18" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "62d28a389b5c0dda28a3720425ff5ebf5bb42b18" }
+
+[build-dependencies]
+embed-resource = "3.0.12"
