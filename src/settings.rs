@@ -42,6 +42,8 @@ pub struct Inner {
     pub profiles: Option<BTreeMap<String, ProfileEntry>>,
     pub hotkeys: Option<BTreeMap<String, String>>,
     pub theme: Option<String>,
+    // Sudare-only: display order for the window and profile applies.
+    pub display_order: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -60,6 +62,9 @@ pub struct Settings {
     pub profiles: BTreeMap<String, ProfileEntry>,
     /// Profile name (or "primary") -> chord text like `ctrl+shift+alt+pgup`.
     pub hotkeys: BTreeMap<String, String>,
+    /// Monitor stable ids in the order the user arranged them. Ids that are
+    /// not attached (or unknown) keep their OS order after these.
+    pub display_order: Vec<String>,
 }
 
 /// One monitor's part of a persisted profile: stable identity plus text mode
@@ -173,6 +178,7 @@ fn parse(text: &str) -> Option<Settings> {
         pinned_window: file.settings.pinned_window.unwrap_or(false),
         profiles: file.settings.profiles.unwrap_or_default(),
         hotkeys: file.settings.hotkeys.unwrap_or_default(),
+        display_order: file.settings.display_order.unwrap_or_default(),
     })
 }
 
@@ -212,6 +218,8 @@ fn save_to(path: &std::path::Path, settings: &Settings) -> std::io::Result<()> {
             pinned_window: Some(settings.pinned_window),
             profiles: (!settings.profiles.is_empty()).then(|| settings.profiles.clone()),
             hotkeys: (!settings.hotkeys.is_empty()).then(|| settings.hotkeys.clone()),
+            display_order: (!settings.display_order.is_empty())
+                .then(|| settings.display_order.clone()),
             ..Default::default()
         },
     };

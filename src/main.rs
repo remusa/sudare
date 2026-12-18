@@ -162,6 +162,20 @@ fn mode_summary() -> String {
     }
 }
 
+/// Monitors in the user's saved order: the rows they arranged first, then
+/// whatever the OS reports that the order does not name (new displays).
+fn ordered_monitors() -> Vec<display_core::MonitorInfo> {
+    let order = settings::load().0.display_order;
+    let mut ms = monitors();
+    ms.sort_by_key(|m| {
+        order
+            .iter()
+            .position(|id| id == &m.stable_id)
+            .unwrap_or(usize::MAX)
+    });
+    ms
+}
+
 fn monitors() -> Vec<display_core::MonitorInfo> {
     if fixture_enabled() {
         display_core::fixture_monitors()
@@ -639,6 +653,29 @@ fn profile_summary(out: &[(String, Result<(), String>)]) -> String {
     }
 }
 
+/// Reorder the selected display by `delta` and persist the order: the window
+/// rows and the profile apply order both follow it.
+fn move_display(s: &mut State, tx: &mut Tx, delta: i32) {
+    let len = s.monitors.len() as i32;
+    if len < 2 {
+        return;
+    }
+    let i = s.selected as i32;
+    let j = (i + delta).clamp(0, len - 1);
+    if i == j {
+        return;
+    }
+    s.monitors.swap(i as usize, j as usize);
+    s.selected = j as usize;
+    let order: Vec<String> = s.monitors.iter().map(|m| m.stable_id.clone()).collect();
+    let mut st = settings::load().0;
+    st.display_order = order;
+    match settings::save(&st) {
+        Ok(()) => notify(s, tx, "display order saved", false),
+        Err(e) => notify(s, tx, format!("saving display order: {e}"), true),
+    }
+}
+
 /// Switch to the next available playback endpoint (the UI's only audio
 /// action: the full list belongs to the CLI, where profiles are edited).
 fn cycle_audio(s: &mut State) {
@@ -921,6 +958,36 @@ fn run_profile_cli(args: &[String]) -> bool {
                 }
             }
         }
+        [cmd, old, new] if cmd == "rename" => {
+            let mut st = settings::load().0;
+            if old == "primary" || new == "primary" {
+                eprintln!("sudare: \"primary\" is reserved for the primary-toggle action");
+                return false;
+            }
+            let Some(entry) = st.profiles.remove(old) else {
+                eprintln!("sudare: no profile named {old:?}");
+                return false;
+            };
+            if st.profiles.contains_key(new) {
+                st.profiles.insert(old.clone(), entry);
+                eprintln!("sudare: a profile named {new:?} already exists");
+                return false;
+            }
+            st.profiles.insert(new.clone(), entry);
+            if let Some(chord) = st.hotkeys.remove(old) {
+                st.hotkeys.insert(new.clone(), chord);
+            }
+            match settings::save(&st) {
+                Ok(()) => {
+                    println!("sudare: profile {old} renamed to {new}");
+                    true
+                }
+                Err(e) => {
+                    eprintln!("sudare: {e}");
+                    false
+                }
+            }
+        }
         [cmd, name, flag] if cmd == "ignore-missing" => {
             let on = match flag.as_str() {
                 "on" => true,
@@ -960,7 +1027,7 @@ fn run_profile_cli(args: &[String]) -> bool {
 
 fn init() -> State {
     let (settings, source) = settings::load();
-    let monitors = monitors();
+    let monitors = ordered_monitors();
     // Start the mode selector on the monitor's current mode when possible.
     let mode_idx = monitors
         .first()
@@ -1374,7 +1441,21 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .min_h(0.0)
         .scroll(rune::ScrollSpec::default())
         .gap(space::S3)
-        .child(section("displays", "Displays", &t, display_rows))
+        .child(section(
+            "displays",
+            "Displays",
+            &t,
+            display_rows
+                .into_iter()
+                .chain([
+                    row()
+                        .key("display-order")
+                        .gap(space::S2)
+                        .child(button("display-up", "move up", t, |s, tx| move_display(s, tx, -1)))
+                        .child(button("display-down", "move down", t, |s, tx| move_display(s, tx, 1))),
+                ])
+                .collect(),
+        ))
         .child(section(
             "mode",
             "Mode",
@@ -2204,7 +2285,7 @@ fn main() {
                     // Editing subcommands share the CLI parser; a bare name applies.
                     if matches!(
                         words.first().map(String::as_str),
-                        Some("save" | "list" | "ignore-missing" | "audio")
+                        Some("save" | "list" | "ignore-missing" | "audio" | "rename")
                     ) {
                         run_profile_cli(&words);
                     } else {
