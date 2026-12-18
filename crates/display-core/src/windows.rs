@@ -7,6 +7,7 @@ use super::{
     dedupe_sort_modes,
 };
 use std::ffi::c_void;
+use std::os::windows::io::IntoRawHandle;
 use std::sync::Mutex;
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
@@ -20,7 +21,7 @@ use windows::Win32::Devices::Display::{
     GetPhysicalMonitorsFromHMONITOR, GetVCPFeatureAndVCPFeatureReply, MC_VCP_CODE_TYPE,
     PHYSICAL_MONITOR, QueryDisplayConfig, QDC_ONLY_ACTIVE_PATHS, SetMonitorBrightness, SetVCPFeature,
 };
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, LUID};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, LUID};
 use windows::Win32::Media::Audio::{
     DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATEMASK_ALL, IMMDeviceEnumerator,
     MMDeviceEnumerator, eConsole, eRender,
@@ -42,9 +43,12 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
 };
+use windows::Win32::Storage::FileSystem::{
+    FILE_TYPE, FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType,
+};
 use windows::Win32::System::Console::{
-    AttachConsole, FreeConsole, GetConsoleMode, GetConsoleProcessList, GetStdHandle,
-    ATTACH_PARENT_PROCESS, STD_INPUT_HANDLE,
+    AttachConsole, FreeConsole, GetConsoleMode, GetConsoleProcessList, GetStdHandle, SetStdHandle,
+    ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SAM_FLAGS,
@@ -809,12 +813,44 @@ fn stdin_is_terminal() -> bool {
     unsafe { GetConsoleMode(handle, &mut mode).is_ok() }
 }
 
+/// What kind of object a standard handle refers to (0 when it is invalid).
+fn handle_type(handle: HANDLE) -> FILE_TYPE {
+    // SAFETY: GetFileType only inspects the handle; an invalid one reports
+    // FILE_TYPE_UNKNOWN instead of failing.
+    unsafe { GetFileType(handle) }
+}
+
 /// Reattach to the parent process's console, if any: the window subsystem
 /// starts with none, but a terminal that launched us still has one.
 pub fn attach_parent_console() {
     // SAFETY: no arguments or pointers; failure only means there is no parent
-    // console (Explorer, logon) or stdio is redirected, which is fine.
-    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    // console (Explorer, logon), which is fine.
+    if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_err() {
+        return;
+    }
+    // AttachConsole sets no standard handles, and an inherited one may not be
+    // usable for output (PowerShell hands a GUI process a pipe it stops
+    // reading once it returns to the prompt). Point the process at the console
+    // devices, except where a handle is a real stream: a file or pipe someone
+    // redirected us into.
+    for (std, name) in [
+        (STD_OUTPUT_HANDLE, "CONOUT$"),
+        (STD_ERROR_HANDLE, "CONOUT$"),
+        (STD_INPUT_HANDLE, "CONIN$"),
+    ] {
+        // SAFETY: no arguments; an invalid handle comes back as an error.
+        let current = unsafe { GetStdHandle(std) }.unwrap_or_default();
+        let kind = handle_type(current);
+        if kind == FILE_TYPE_DISK || kind == FILE_TYPE_PIPE {
+            continue;
+        }
+        // std keeps the handle for the life of the process, so the file is
+        // leaked on purpose rather than closed while still in use.
+        if let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open(name) {
+            // SAFETY: the handle stays open for the process lifetime.
+            let _ = unsafe { SetStdHandle(std, HANDLE(file.into_raw_handle())) };
+        }
+    }
 }
 
 /// Free the console window when it was created for us at logon.
