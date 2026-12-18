@@ -15,6 +15,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # The binary prints its Cargo version, so a tag that disagrees would
+      # publish a release whose own UI shows another number.
+      - name: Tag matches Cargo.toml
+        shell: bash
+        run: |
+          have=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
+          want="${GITHUB_REF_NAME#v}"
+          if [ "$have" != "$want" ]; then
+            echo "tag v$want but Cargo.toml says $have" >&2
+            exit 1
+          fi
       - name: Test
         run: cargo test --workspace
       - name: Build release

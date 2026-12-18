@@ -1746,6 +1746,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .gap(space::S2)
                 .center_y()
                 .child(text("Sudare").key("title").font(type_::TITLE).color(t.text))
+                .child(
+                    text(format!("v{VERSION}"))
+                        .key("version")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                )
                 .child(rune::spacer())
                 .child(
                     text(format!(
@@ -1835,10 +1841,23 @@ fn tray_menu(show_on_change: bool, login_on: bool, pinned: bool) -> Vec<TrayItem
     ]
 }
 
+/// Shown in the window header and by `--version`, from the one place a
+/// release number lives (Cargo.toml; the release workflow refuses a tag that
+/// disagrees).
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 fn main() {
     // Before any DPI query: the CLI paths never create a window, so nothing
     // else would make the process per-monitor aware.
     display_core::init_dpi_awareness();
+
+    // `--version` used to fall through to the GUI and hang a script waiting on
+    // it; answer it before anything can open a window.
+    let first = std::env::args().nth(1);
+    if matches!(first.as_deref(), Some("--version" | "-V")) {
+        println!("sudare {VERSION}");
+        return;
+    }
 
     // CLI paths never open a window: `profile` runs while the tray instance
     // is up (the AHK chords call it), so it comes before the single-instance
