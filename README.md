@@ -43,12 +43,26 @@ Requires a recent Rust toolchain; on Windows the MSVC target
 cargo run                      # tray app; stdin commands: status, monitors, brightness, apply, hdr, profile, primary, pin, ...
 cargo run -- --open            # start with the window visible
 cargo run -- --snap out.png    # headless render (debug builds)
+cargo run -- --snap-all target/ui  # every scene, light and dark, fixture backend
+cargo run -- doctor            # version, settings, monitors, DDC caps, audio, hotkeys
+cargo run -- monitors --json  # machine-readable monitor list
+cargo run -- scale --json     # scale readout as JSON
+cargo run -- audio --json     # audio endpoints as JSON
+cargo run -- profile list --json
 SUDARE_FIXTURE=1 cargo run     # canned two-monitor topology, no hardware needed
+SUDARE_LOG=debug cargo run    # verbose file log (see below)
 cargo run -- profile gaming       # apply a saved profile (no window; exit 1 on failure)
 cargo run -- profile save gaming  # capture the current per-monitor state
 cargo run -- profile list
 cargo test                    # display-core + settings + parsing
 ```
+
+The tray app has no console on Windows, so it keeps a file log:
+`%LOCALAPPDATA%\sudare\sudare.log` on Windows,
+`~/Library/Logs/sudare/sudare.log` on macOS, and
+`$XDG_STATE_HOME/sudare/sudare.log` elsewhere (1 MiB, one rotation).
+`SUDARE_LOG=off|error|warn|info|debug|trace` sets the level (default info);
+panics and their backtraces land there too. `sudare doctor` prints the path.
 
 CI builds and tests on Windows and macOS for every push.
 

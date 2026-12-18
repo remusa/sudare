@@ -20,8 +20,32 @@
 // Platform display calls go through display-core (crates/display-core); unsafe stays there.
 
 mod icon;
+mod log;
 mod power;
 mod settings;
+
+// File log lines: the tray app has no console, so failures must be written
+// down. Levels are filtered by SUDARE_LOG (see src/log.rs).
+macro_rules! log_error {
+    ($($arg:tt)*) => {
+        log::write(log::Level::Error, format_args!($($arg)*))
+    };
+}
+macro_rules! log_warn {
+    ($($arg:tt)*) => {
+        log::write(log::Level::Warn, format_args!($($arg)*))
+    };
+}
+macro_rules! log_info {
+    ($($arg:tt)*) => {
+        log::write(log::Level::Info, format_args!($($arg)*))
+    };
+}
+macro_rules! log_debug {
+    ($($arg:tt)*) => {
+        log::write(log::Level::Debug, format_args!($($arg)*))
+    };
+}
 
 // Trait methods on the backends (brightness on the fixture, for instance).
 use display_core::DisplayBackend;
@@ -205,6 +229,52 @@ fn monitors() -> Vec<display_core::MonitorInfo> {
     }
 }
 
+/// One line per monitor, shared by the stdin command and `sudare monitors`.
+fn monitor_lines() -> Vec<String> {
+    monitors()
+        .into_iter()
+        .map(|m| {
+            // cur_in_modes=false means the UI selector cannot start on the
+            // live mode: the driver did not list it.
+            let cur_in_modes = m.current.map(|c| m.modes.contains(&c));
+            format!(
+                "{} stable={} name={:?} primary={} current={:?} cur_in_modes={:?} scale={:?} hdr={:?} modes={}",
+                m.id,
+                m.stable_id,
+                m.name,
+                m.primary,
+                m.current,
+                cur_in_modes,
+                m.scale_percent,
+                m.hdr,
+                m.modes.len()
+            )
+        })
+        .collect()
+}
+
+/// The same data as JSON, with the full mode list rather than a count.
+fn monitors_json() -> serde_json::Value {
+    serde_json::Value::Array(
+        monitors()
+            .into_iter()
+            .map(|m| {
+                serde_json::json!({
+                    "id": m.id,
+                    "stableId": m.stable_id,
+                    "name": m.name,
+                    "primary": m.primary,
+                    "current": m.current.map(|c| c.to_string()),
+                    "curInModes": m.current.map(|c| m.modes.contains(&c)),
+                    "scale": m.scale_percent,
+                    "hdr": m.hdr,
+                    "modes": m.modes.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
+                })
+            })
+            .collect(),
+    )
+}
+
 fn apply_mode(id: &str, mode: display_core::Mode) -> Result<(), String> {
     if fixture_enabled() {
         display_core::fixture_apply_mode(id, mode)
@@ -272,6 +342,30 @@ fn audio_lines() -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// The endpoint list as JSON for agents: the same sort as `audio_lines`,
+/// with the default marked instead of embedded in the label.
+fn audio_json() -> serde_json::Value {
+    let cur = default_audio();
+    let cur_id = cur.clone();
+    let mut sorted = audio_endpoints();
+    sorted.sort_by_key(|e| (!e.available, e.name.to_lowercase()));
+    serde_json::json!({
+        "default": cur,
+        "endpoints": sorted
+            .into_iter()
+            .map(|e| {
+                let is_default = cur_id.as_deref() == Some(e.id.as_str());
+                serde_json::json!({
+                    "id": e.id,
+                    "name": e.name,
+                    "available": e.available,
+                    "default": is_default,
+                })
+            })
+            .collect::<Vec<_>>(),
+    })
 }
 
 /// Switch the default playback endpoint now, resolving `query` against the
@@ -605,6 +699,7 @@ fn save_settings(s: &State) {
     cur.pinned_window = s.pinned;
     cur.hotkeys = s.hotkeys.clone();
     if let Err(e) = settings::save(&cur) {
+        log_error!("saving settings: {e}");
         eprintln!("sudare: saving settings: {e}");
     }
 }
@@ -960,10 +1055,12 @@ fn save_named_profile(name: &str) -> Result<(), String> {
 fn report_profile(res: Result<Vec<(String, Result<(), String>)>, String>, name: &str) -> bool {
     match res {
         Ok(results) if results.is_empty() => {
+            log_info!("profile {name}: already matches");
             println!("sudare: profile {name} already matches");
             true
         }
         Ok(results) => {
+            log_info!("profile {name}: {}", profile_summary(&results));
             let mut ok = true;
             for (what, r) in results {
                 match r {
@@ -977,6 +1074,7 @@ fn report_profile(res: Result<Vec<(String, Result<(), String>)>, String>, name: 
             ok
         }
         Err(e) => {
+            log_error!("profile {name}: {e}");
             eprintln!("sudare: {e}");
             false
         }
@@ -1002,6 +1100,18 @@ fn run_profile_cli(args: &[String]) -> bool {
                 );
             }
             true
+        }
+        [one, flag] if one == "list" && flag == "--json" => {
+            match serde_json::to_string_pretty(&settings::load().0.profiles) {
+                Ok(json) => {
+                    println!("{json}");
+                    true
+                }
+                Err(e) => {
+                    eprintln!("sudare: {e}");
+                    false
+                }
+            }
         }
         [one] => report_profile(apply_named_profile(one), one),
         [cmd, name, op, query] if cmd == "audio" && matches!(op.as_str(), "add" | "remove") => {
@@ -1427,6 +1537,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .child(
                         rune::text_input(edit, type_::BODY)
                             .key(format!("chord-edit-{i}"))
+                            // The visible field label is drawn by `field`, not
+                            // associated with the input; name it for a screen reader.
+                            .label(format!("{name} hotkey"))
                             .single_line()
                             .w(200.0)
                             .on_edit(move |s: &mut State| &mut s.chord_edits[i].1),
@@ -1920,6 +2033,172 @@ fn tray_menu(show_on_change: bool, login_on: bool, pinned: bool) -> Vec<TrayItem
 /// disagrees).
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// A scene parks the app in one state for a headless render. `--snap-all`
+/// walks this list, so a new scene is added here once and works everywhere.
+const SCENES: &[(&str, fn(&mut State))] = &[("main", scene_main)];
+
+fn scene_main(s: &mut State) {
+    s.mode = mode_summary();
+}
+
+/// `sudare doctor`: the state a bug report or an agent would otherwise
+/// collect by hand, as plain text lines. Read-only: DDC reads and settings
+/// loads, no writes.
+fn run_doctor() {
+    use std::io::IsTerminal;
+
+    println!(
+        "sudare {VERSION} ({} {} {})",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        if cfg!(debug_assertions) { "debug" } else { "release" }
+    );
+    match std::env::current_exe() {
+        Ok(exe) => println!("exe: {}", exe.display()),
+        Err(e) => println!("exe: unknown ({e})"),
+    }
+    println!("fixture backend: {}", if fixture_enabled() { "on" } else { "off" });
+    if let Ok(session) = std::env::var("SESSIONNAME") {
+        println!("session: {session}");
+    }
+    println!(
+        "terminal: stdin={} stdout={}",
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal()
+    );
+
+    let (st, source) = settings::load();
+    match settings::new_settings_path() {
+        Some(p) => println!("settings: {} (source: {})", p.display(), source.label()),
+        None => println!("settings: no appdata path (source: {})", source.label()),
+    }
+    if let Some(p) = settings::legacy_settings_path() {
+        println!(
+            "legacy settings: {} ({})",
+            p.display(),
+            if p.exists() { "present" } else { "absent" }
+        );
+    }
+    if let Some(p) = log::path() {
+        println!(
+            "log: {} ({})",
+            p.display(),
+            if p.exists() { "present" } else { "not written yet" }
+        );
+    }
+
+    println!(
+        "autostart: {}",
+        if rune::login_item_status().is_enabled() { "on" } else { "off" }
+    );
+    println!("pinned window: {}", st.pinned_window);
+    println!("show UI on display change: {}", st.show_ui_on_monitor_change);
+    if !st.keyboard_brightness_shortcut.is_empty() {
+        println!("keyboard brightness shortcut: {}", st.keyboard_brightness_shortcut);
+    }
+
+    println!("profiles ({}):", st.profiles.len());
+    for (name, entry) in &st.profiles {
+        println!(
+            "  {name}: monitors={} audio={:?} ignore-missing={}",
+            entry.monitors.len(),
+            entry.audio.as_ref().map(|a| a.clone().into_vec()),
+            entry.ignore_missing
+        );
+    }
+    println!("hotkeys:");
+    for (name, chord) in hotkey_bindings(&st) {
+        println!("  {name}: {chord}");
+    }
+
+    println!("audio:");
+    for line in audio_lines() {
+        println!("  {line}");
+    }
+
+    let ms = ordered_monitors();
+    println!("monitors ({}):", ms.len());
+    for m in &ms {
+        let current = m.current.map(|c| c.to_string()).unwrap_or_else(|| "-".into());
+        let cur_in_modes = m.current.map(|c| m.modes.contains(&c));
+        let scale = m
+            .scale_percent
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "-".into());
+        let hdr = match m.hdr {
+            Some(true) => "on",
+            Some(false) => "off",
+            None => "unknown",
+        };
+        println!(
+            "  {} stable={} name={:?} primary={} current={} cur_in_modes={:?} scale={} hdr={} modes={} caps={:?}",
+            m.id,
+            m.stable_id,
+            m.name,
+            m.primary,
+            current,
+            cur_in_modes,
+            scale,
+            hdr,
+            m.modes.len(),
+            caps_of(&m.id)
+        );
+    }
+    if !st.display_order.is_empty() {
+        println!("display order: {:?}", st.display_order);
+    }
+    if let Some(w) = st.window {
+        println!(
+            "window: pos={:?} size={:?} scale={} maximized={} fullscreen={}",
+            w.position, w.content_size, w.scale, w.maximized, w.full_screen
+        );
+    }
+}
+
+/// Render every scene in light and dark to `<dir>/<scene>-<theme>.png` by
+/// re-running this binary through the normal `--snap` path (a debug-build
+/// feature, like `--snap` itself). Fixture mode is forced so the images do
+/// not depend on the hardware attached.
+fn run_snap_all(dir: &str) -> bool {
+    if !cfg!(debug_assertions) {
+        eprintln!("sudare: --snap-all needs a debug build (like --snap)");
+        return false;
+    }
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("sudare: locating the executable: {e}");
+            return false;
+        }
+    };
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        eprintln!("sudare: creating {dir}: {e}");
+        return false;
+    }
+    let mut ok = true;
+    for (scene, _) in SCENES {
+        for theme in ["light", "dark"] {
+            let out = format!("{dir}/{scene}-{theme}.png");
+            let status = std::process::Command::new(&exe)
+                .args(["--snap", &out, "--scene", scene, "--theme", theme, "--scale", "1"])
+                .env("SUDARE_FIXTURE", "1")
+                .status();
+            match status {
+                Ok(status) if status.success() => log_info!("snap {out}"),
+                Ok(status) => {
+                    eprintln!("sudare: snap {out} failed: {status}");
+                    ok = false;
+                }
+                Err(e) => {
+                    eprintln!("sudare: snap {out}: {e}");
+                    ok = false;
+                }
+            }
+        }
+    }
+    ok
+}
+
 fn main() {
     // The window subsystem owns no console; when a terminal started us,
     // reattach so the CLI paths can print. Must run before any I/O: std
@@ -1943,6 +2222,19 @@ fn main() {
     // is up (the AHK chords call it), so it comes before the single-instance
     // guard.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    log::init();
+    log_info!("start {VERSION} args={args:?} fixture={}", fixture_enabled());
+
+    // Headless modes never create a window or a tray icon, so they are also
+    // exempt from the single-instance guard below: an agent can snapshot the UI
+    // while the tray app is running.
+    let headless = args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--snap" | "--tree" | "--script" | "--list-scenes" | "--list-windows" | "--snap-all"
+        )
+    });
+
     if args.first().map(String::as_str) == Some("profile") {
         if !run_profile_cli(&args[1..]) {
             std::process::exit(1);
@@ -1957,6 +2249,12 @@ fn main() {
                 for line in audio_lines() {
                     println!("{line}");
                 }
+            }
+            Some(query) if query == "--json" => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&audio_json()).unwrap_or_default()
+                );
             }
             Some(query) => match set_audio_now(query) {
                 Ok(msg) => println!("sudare: {msg}"),
@@ -1973,6 +2271,10 @@ fn main() {
     if args.first().map(String::as_str) == Some("scale") {
         match args.get(1) {
             None => print_scale(),
+            Some(flag) if flag == "--json" => println!(
+                "{}",
+                serde_json::to_string_pretty(&scale_json()).unwrap_or_default()
+            ),
             Some(pct) => {
                 if let Err(e) = apply_scale(pct) {
                     eprintln!("sudare: {e}");
@@ -1983,11 +2285,42 @@ fn main() {
         return;
     }
 
+    // `sudare monitors [--json]`: the stdin command's data, on stdout.
+    if args.first().map(String::as_str) == Some("monitors") {
+        if args.iter().any(|a| a == "--json") {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&monitors_json()).unwrap_or_default()
+            );
+        } else {
+            for line in monitor_lines() {
+                println!("{line}");
+            }
+        }
+        return;
+    }
+
+    // `sudare doctor`: everything a bug report or an agent would gather by
+    // hand, in one dump.
+    if args.first().map(String::as_str) == Some("doctor") {
+        run_doctor();
+        return;
+    }
+
+    // `sudare --snap-all <dir>`: every scene in both appearances.
+    if let Some(i) = args.iter().position(|a| a == "--snap-all") {
+        let dir = args.get(i + 1).map(String::as_str).unwrap_or("target/ui");
+        if !run_snap_all(dir) {
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // At logon Windows gives a console-subsystem app its own terminal window;
     // let it go before becoming a tray app (the CLI paths above keep theirs).
     display_core::detach_logon_console();
 
-    if !rune::single_instance(APP_ID) {
+    if !headless && !rune::single_instance(APP_ID) {
         eprintln!("sudare: another instance is already running");
         return;
     }
@@ -1996,7 +2329,7 @@ fn main() {
     let saved = settings::load().0;
     let initial_pinned = saved.pinned_window;
     let mut app = App::new(rune::AppSpec::<State> {
-        scenes: &[("main", |s| s.mode = mode_summary())],
+        scenes: SCENES,
         on_key: Some(on_key),
         poll: Some(poll),
         ..rune::AppSpec::new("Sudare", (560.0, 520.0), init, view)
@@ -2036,9 +2369,6 @@ fn main() {
     }
 
     // Tray (skipped in headless snap/tree/script modes, like the reference example).
-    let headless = std::env::args().any(|a| {
-        matches!(a.as_str(), "--snap" | "--tree" | "--script" | "--list-scenes" | "--list-windows")
-    });
     let tray_slot: Arc<std::sync::Mutex<Option<Tray>>> = Arc::new(std::sync::Mutex::new(None));
     if !headless {
         let tray_app = app.handle();
@@ -2112,7 +2442,10 @@ fn main() {
             Ok(tray) => {
                 *tray_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(tray);
             }
-            Err(err) => eprintln!("sudare: tray unavailable: {err}"),
+            Err(err) => {
+                log_warn!("tray unavailable: {err}");
+                eprintln!("sudare: tray unavailable: {err}")
+            }
         }
     }
 
@@ -2142,6 +2475,7 @@ fn main() {
             .join(" ");
         for (name, r) in &results {
             if let Err(e) = r {
+                log_warn!("hotkey {name}: {e}");
                 eprintln!("sudare: hotkey {name}: {e}");
             }
         }
@@ -2156,7 +2490,9 @@ fn main() {
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
-            match line.trim() {
+            let line = line.trim().to_string();
+            log_debug!("stdin: {line}");
+            match line.as_str() {
                 "open" => commands.open(),
                 "show" => commands.show(),
                 "hide" => commands.hide(),
@@ -2176,22 +2512,8 @@ fn main() {
                     }
                 }
                 "monitors" => {
-                    for m in monitors() {
-                        // cur_in_modes=false means the UI selector cannot start on
-                        // the live mode: the driver did not list it.
-                        let cur_in_modes = m.current.map(|c| m.modes.contains(&c));
-                        eprintln!(
-                            "sudare: {} stable={} name={:?} primary={} current={:?} cur_in_modes={:?} scale={:?} hdr={:?} modes={}",
-                            m.id,
-                            m.stable_id,
-                            m.name,
-                            m.primary,
-                            m.current,
-                            cur_in_modes,
-                            m.scale_percent,
-                            m.hdr,
-                            m.modes.len()
-                        );
+                    for line in monitor_lines() {
+                        eprintln!("sudare: {line}");
                     }
                 }
                 "brightness" => {
@@ -2454,6 +2776,29 @@ fn print_scale() {
             Err(e) => eprintln!("sudare: {} scale={eff} stored step unreadable: {e}", m.id),
         }
     }
+}
+
+/// The scale readout as JSON: per monitor the effective scale, plus the
+/// stored step and registry key (or why they could not be read).
+fn scale_json() -> serde_json::Value {
+    serde_json::Value::Array(
+        monitors()
+            .into_iter()
+            .map(|m| {
+                let setting = scale_setting_of(&m.id);
+                let mut out = serde_json::json!({"id": m.id, "scale": m.scale_percent});
+                match setting {
+                    Ok(Some((key, step))) => {
+                        out["step"] = step.into();
+                        out["key"] = key.into();
+                    }
+                    Ok(None) => {}
+                    Err(e) => out["error"] = e.into(),
+                }
+                out
+            })
+            .collect(),
+    )
 }
 
 /// Set the primary monitor's scale to a standard step. Guarded: only standard
