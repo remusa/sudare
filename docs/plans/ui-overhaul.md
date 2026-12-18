@@ -88,6 +88,12 @@ the log.
 
 ## Phase 0 - scaffolding
 
+**Landed 2026-12-18.** `rune-kit` is a dependency at the same rev as `rune`
+with `default-features = false` - no feature extras were needed yet, since
+`Kit`, `SegmentedControl`, `Switch` and `root` are ungated. `view()` builds the
+`Kit` per frame (`src/theme.rs`) and returns `rune_kit::root(window, overlays)`
+with an empty overlay vector.
+
 `Cargo.toml`:
 
 ```toml
@@ -121,6 +127,13 @@ the root so popovers/toasts escape clipping ancestors. `Kit` and the overlay
 vector become part of the view plumbing, not `State`.
 
 ## Phase 1 - theme: system / light / dark (+ accent)
+
+**Landed 2026-12-18.** `ThemePref` and the `Kit` builder live in `src/theme.rs`;
+`Settings.theme`/`Settings.accent` parse from and persist as the legacy
+`theme` string plus an `accent` index; the `App` builder gets
+`.color_scheme(...)`; the Appearance section uses the kit's
+`SegmentedControl` for System/Light/Dark and a six-swatch accent row; the
+window chrome is updated via `Tx::set_color_scheme` + `WindowHandle`.
 
 This is the piece that is already half-present and broken.
 
