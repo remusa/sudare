@@ -1652,11 +1652,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             vec![
                 // Current values first; a change is armed then confirmed, and
                 // the startup value stays one Restore away (#893).
+                // Two lines: the readout, then the controls - a slider plus
+                // four buttons does not fit beside a long value text.
                 field(
                     "standby",
                     &t,
-                    row()
-                        .gap(space::S2)
+                    col()
+                        .gap(space::S1)
                         .child(
                             text(match s.sleep {
                                 Some(sl) => format!(
@@ -1669,20 +1671,24 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .font(type_::BODY)
                             .color(t.text_secondary),
                         )
-                        .child(button("sleep-dec", "-15", t, |s, _| arm_sleep(s, -15)))
-                        .child(slider(
-                            "sleep",
-                            Knob::Standby,
-                            shown(
-                                Knob::Standby,
-                                s.pending_sleep.or_else(|| s.sleep.map(|sl| sl.standby_min)),
-                            ),
-                            120,
-                            t,
-                        ))
-                        .child(button("sleep-inc", "+15", t, |s, _| arm_sleep(s, 15)))
-                        .child(button("sleep-apply", "Confirm", t, |s, _| confirm_sleep(s)))
-                        .child(button("sleep-restore", "Restore", t, |s, _| restore_sleep(s))),
+                        .child(
+                            row()
+                                .gap(space::S2)
+                                .child(button("sleep-dec", "-15", t, |s, _| arm_sleep(s, -15)))
+                                .child(slider(
+                                    "sleep",
+                                    Knob::Standby,
+                                    shown(
+                                        Knob::Standby,
+                                        s.pending_sleep.or_else(|| s.sleep.map(|sl| sl.standby_min)),
+                                    ),
+                                    120,
+                                    t,
+                                ))
+                                .child(button("sleep-inc", "+15", t, |s, _| arm_sleep(s, 15)))
+                                .child(button("sleep-apply", "Confirm", t, |s, _| confirm_sleep(s)))
+                                .child(button("sleep-restore", "Restore", t, |s, _| restore_sleep(s))),
+                        ),
                 ),
                 text(s.sleep_msg.clone())
                     .key("sleep-msg")
