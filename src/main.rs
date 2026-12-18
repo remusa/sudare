@@ -1212,11 +1212,15 @@ fn toggle(
 /// release commits it (a DDC write takes tens of milliseconds, far too slow
 /// to run per pixel).
 fn slider(key: &str, knob: Knob, value: Option<u32>, max: u32, t: tok::Theme) -> El {
-    const W: f32 = 200.0;
+    slider_w(key, knob, value, max, t, 200.0)
+}
+
+/// [`slider`] at an explicit width, for rows that share space with buttons.
+fn slider_w(key: &str, knob: Knob, value: Option<u32>, max: u32, t: tok::Theme, w: f32) -> El {
     let frac = value.map(|v| v.min(max) as f32 / max.max(1) as f32).unwrap_or(0.0);
     row()
         .key(format!("{key}-track"))
-        .w(W)
+        .w(w)
         .h(18.0)
         .radius(9.0)
         .fill(t.control_track)
@@ -1236,7 +1240,7 @@ fn slider(key: &str, knob: Knob, value: Option<u32>, max: u32, t: tok::Theme) ->
         })
         .child(
             row()
-                .w((frac * W).max(2.0))
+                .w((frac * w).max(2.0))
                 .h(18.0)
                 .radius(9.0)
                 .fill(if value.is_some() { t.indicator } else { t.control_off }),
@@ -1675,7 +1679,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             row()
                                 .gap(space::S2)
                                 .child(button("sleep-dec", "-15", t, |s, _| arm_sleep(s, -15)))
-                                .child(slider(
+                                .child(slider_w(
                                     "sleep",
                                     Knob::Standby,
                                     shown(
@@ -1684,6 +1688,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                     ),
                                     120,
                                     t,
+                                    120.0,
                                 ))
                                 .child(button("sleep-inc", "+15", t, |s, _| arm_sleep(s, 15)))
                                 .child(button("sleep-apply", "Confirm", t, |s, _| confirm_sleep(s)))
