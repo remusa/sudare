@@ -10,6 +10,7 @@ light.
 
 - [x] Tray app; the window parks in the tray and pops up on click
 - [x] Optional pinned floating window (always on top, no auto-dismiss)
+- [x] Remembers the window's size and position across runs
 - [x] Display-change watcher: repositions the window without stealing focus
 - [x] Single-instance guard and autostart toggle
 - [x] Settings migration from the previous app's settings file
@@ -22,7 +23,7 @@ light.
 - [x] Global hotkeys with a rebinding UI
 - [x] DDC/CI brightness and contrast for external monitors
 - [x] System sleep / display-off timeout control (AC)
-- [ ] Scale apply (per-monitor step read/write; Windows applies it at sign-in)
+- [x] Scale apply (per-monitor step read/write; Windows applies it at sign-in)
 - [x] More DDC/CI controls: volume write, input source, color temperature, power state reads (capability-gated)
 - [x] Audio output per profile (endpoint id, applied after the displays, verified with rollback)
 - [x] Confirmation timer with automatic rollback after a profile change
@@ -30,7 +31,8 @@ light.
 - [ ] Rotation, identify overlay, startup notification
 - [ ] Linux backend (DRM/RandR/wlroots)
 - [ ] macOS backend
-- [ ] Packaging: Scoop (Windows), Nix (Linux)
+- [x] Packaging: Scoop (Windows)
+- [ ] Packaging: Nix (Linux)
 
 ## Build and run
 

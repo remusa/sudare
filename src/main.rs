@@ -130,12 +130,28 @@ struct Toast {
     life: f64,
 }
 
-/// A slider gesture in flight: only the shown value moves while dragging,
-/// because a DDC write takes tens of milliseconds and a drag moves per pixel.
+/// A slider gesture in flight. The shown value follows the pointer, and the
+/// hardware value follows it too - throttled, because a DDC write takes tens
+/// of milliseconds and a drag moves per pixel.
+#[derive(Clone, Copy)]
 struct DragState {
     knob: Knob,
     value: u32,
+    /// `Tx::clock()` seconds of the last write.
+    last: f64,
 }
+
+/// Shortest gap between two live writes of one drag. Long enough that a slow
+/// DDC round trip never queues up behind the next one.
+const LIVE_WRITE_SECS: f64 = 0.2;
+
+/// How long the window has to sit still before its placement is written.
+const PLACEMENT_SETTLE_SECS: f64 = 1.0;
+
+/// Latest window placement heard from `on_placement`, and when to write it.
+/// A static because the hook is a plain fn pointer with no captures.
+static PLACEMENT: std::sync::Mutex<Option<(settings::WindowGeometry, f64)>> =
+    std::sync::Mutex::new(None);
 
 /// Which control a slider drives.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -747,7 +763,62 @@ fn revert_profile(s: &mut State, tx: &mut Tx) {
 
 /// Reverts an unkept profile apply when its deadline passes. Wakes once a
 /// second only while a confirmation is pending (zero idle wakeups otherwise).
+/// The window moved, resized or changed screen state: remember it, and write
+/// it once it has settled (a drag fires this many times).
+fn on_placement(_: &mut State, p: rune::WindowPlacement, tx: &mut Tx) -> bool {
+    let due = tx.clock() + PLACEMENT_SETTLE_SECS;
+    let geo = settings::WindowGeometry {
+        position: p.position,
+        content_size: p.content_size,
+        scale: p.scale,
+        maximized: p.maximized,
+        full_screen: p.full_screen,
+        restore: p.restore,
+    };
+    if let Ok(mut slot) = PLACEMENT.lock() {
+        *slot = Some((geo, due));
+    }
+    tx.wake_after(std::time::Duration::from_secs_f64(PLACEMENT_SETTLE_SECS + 0.1));
+    // Nothing the view reads changed - the write happens from `poll`.
+    false
+}
+
+/// Saved geometry -> the placement rune reopens the window at. The fields
+/// rune derives from the live desktop are left empty on purpose.
+fn placement_of(g: &settings::WindowGeometry) -> rune::WindowPlacement {
+    rune::WindowPlacement {
+        position: g.position,
+        content_position: g.position,
+        content_size: g.content_size,
+        scale: g.scale,
+        maximized: g.maximized,
+        minimized: false,
+        full_screen: g.full_screen,
+        restore: g.restore,
+        display: None,
+        work_area: None,
+    }
+}
+
+/// Write the settled placement, if any. Called from `poll`.
+fn save_settled_placement(t: f64) {
+    let Ok(mut slot) = PLACEMENT.lock() else { return };
+    let Some((geo, due)) = *slot else { return };
+    if t < due {
+        return;
+    }
+    *slot = None;
+    drop(slot);
+    let mut st = settings::load().0;
+    if st.window == Some(geo) {
+        return;
+    }
+    st.window = Some(geo);
+    let _ = settings::save(&st);
+}
+
 fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
+    save_settled_placement(t);
     // Toast expiry first: it runs whether or not a profile apply is pending.
     let mut redraw = false;
     if let Some(toast) = &mut s.toast {
@@ -1225,7 +1296,7 @@ fn slider_w(key: &str, knob: Knob, value: Option<u32>, max: u32, t: tok::Theme, 
         .h(18.0)
         .radius(9.0)
         .fill(t.control_track)
-        .on_drag(move |s: &mut State, d: &mut Drag, _tx: &mut Tx| {
+        .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
             if d.w <= 0.0 {
                 return;
             }
@@ -1233,10 +1304,21 @@ fn slider_w(key: &str, knob: Knob, value: Option<u32>, max: u32, t: tok::Theme, 
             if d.phase == Phase::Up {
                 s.drag = None;
                 if !d.cancelled() {
+                    // Settle on exactly where the pointer stopped, even when
+                    // the last live write already had this value.
                     commit_knob(s, knob, v);
                 }
+                return;
+            }
+            let now = tx.clock();
+            let last = s.drag.map_or(now, |ds| ds.last);
+            let due = now - last >= LIVE_WRITE_SECS;
+            let changed = s.drag.map_or(true, |ds| ds.value != v);
+            if changed && due {
+                commit_knob(s, knob, v);
+                s.drag = Some(DragState { knob, value: v, last: now });
             } else {
-                s.drag = Some(DragState { knob, value: v });
+                s.drag = Some(DragState { knob, value: v, last });
             }
         })
         .child(
@@ -1901,7 +1983,8 @@ fn main() {
     }
 
     let open_at_start = std::env::args().any(|a| a == "--open");
-    let initial_pinned = settings::load().0.pinned_window;
+    let saved = settings::load().0;
+    let initial_pinned = saved.pinned_window;
     let mut app = App::new(rune::AppSpec::<State> {
         scenes: &[("main", |s| s.mode = mode_summary())],
         on_key: Some(on_key),
@@ -1910,12 +1993,16 @@ fn main() {
     })
     .keep_running()
     .on_focus(on_focus)
+    .on_placement(on_placement)
     .on_window(move |w| {
         w.set_always_on_top(initial_pinned);
         if let Ok(mut g) = WINDOW.lock() {
             *g = Some(w.clone());
         }
     });
+    if let Some(g) = saved.window {
+        app = app.window_placement(placement_of(&g));
+    }
     if !open_at_start {
         app = app.windowless();
     }

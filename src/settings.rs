@@ -44,6 +44,8 @@ pub struct Inner {
     pub theme: Option<String>,
     // Sudare-only: display order for the window and profile applies.
     pub display_order: Option<Vec<String>>,
+    // Sudare-only: where the window was last left (size and position).
+    pub window: Option<WindowGeometry>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -65,6 +67,26 @@ pub struct Settings {
     /// Monitor stable ids in the order the user arranged them. Ids that are
     /// not attached (or unknown) keep their OS order after these.
     pub display_order: Vec<String>,
+    /// The window's last size and position, reopened on the next run.
+    pub window: Option<WindowGeometry>,
+}
+
+/// Where the window was left: physical desktop pixels, mirroring rune's
+/// `WindowPlacement` (which has no serde impls of its own). The platform
+/// coordinate space is resolved by rune when it is restored.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WindowGeometry {
+    /// The frame's top-left.
+    pub position: (i32, i32),
+    /// The content size, without the frame.
+    pub content_size: (u32, u32),
+    /// Physical pixels per point on the display it was on.
+    pub scale: f64,
+    pub maximized: bool,
+    pub full_screen: bool,
+    /// The frame a maximized window returns to (Windows keeps this).
+    pub restore: Option<((i32, i32), (u32, u32))>,
 }
 
 /// One monitor's part of a persisted profile: stable identity plus text mode
@@ -179,6 +201,7 @@ fn parse(text: &str) -> Option<Settings> {
         profiles: file.settings.profiles.unwrap_or_default(),
         hotkeys: file.settings.hotkeys.unwrap_or_default(),
         display_order: file.settings.display_order.unwrap_or_default(),
+        window: file.settings.window,
     })
 }
 
@@ -220,6 +243,7 @@ fn save_to(path: &std::path::Path, settings: &Settings) -> std::io::Result<()> {
             hotkeys: (!settings.hotkeys.is_empty()).then(|| settings.hotkeys.clone()),
             display_order: (!settings.display_order.is_empty())
                 .then(|| settings.display_order.clone()),
+            window: settings.window,
             ..Default::default()
         },
     };
@@ -318,6 +342,27 @@ mod tests {
         assert_eq!(entry_to_profile("gaming", &back.profiles["gaming"]), profile);
         assert_eq!(back.hotkeys["gaming"], "ctrl+shift+alt+pgup");
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn window_geometry_roundtrips_and_is_none_until_saved() {
+        let dir = std::env::temp_dir().join(format!("sudare-test-{}-win", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        save_to(&path, &Settings::default()).unwrap();
+        assert_eq!(load_from(Some(&path), None).0.window, None);
+
+        let geo = WindowGeometry {
+            position: (120, -40),
+            content_size: (700, 480),
+            scale: 1.5,
+            maximized: false,
+            full_screen: false,
+            restore: Some(((10, 20), (640, 400))),
+        };
+        save_to(&path, &Settings { window: Some(geo), ..Default::default() }).unwrap();
+        assert_eq!(load_from(Some(&path), None).0.window, Some(geo));
         std::fs::remove_dir_all(&dir).ok();
     }
 
