@@ -1391,26 +1391,23 @@ fn toggle(
     label: &str,
     on: bool,
     t: tok::Theme,
+    k: &rune_kit::Kit,
     f: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let track = row()
-        .key(format!("{key}-track"))
-        .w(36.0)
-        .h(20.0)
-        .px(2.0)
-        .radius(10.0)
-        .items_center()
-        .fill(if on { t.indicator } else { t.control_track });
-    let track = if on { track.justify_end() } else { track };
     row()
         .key(key)
-        .role("button")
-        .label(format!("{label}: {}", if on { "on" } else { "off" }))
         .gap(space::S2)
         .center_y()
-        .on_press(f)
         .child(text(label).w(104.0).font(type_::LABEL).color(t.text))
-        .child(track.child(rune::el().w(16.0).h(16.0).radius(8.0).fill(t.knob)))
+        .child(
+            rune_kit::Switch::new(on)
+                // The visible label is the row's text; the switch keeps the
+                // name for assistive technology.
+                .label(label)
+                .hide_label()
+                .on_toggle_tx(f)
+                .build(k),
+        )
 }
 
 /// A horizontal 0..=max slider on the kit's accessible slider. Dragging moves
@@ -1983,7 +1980,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             "App",
             &t,
             vec![
-                toggle("autostart", "Start at login", s.login_on, t, |s, _| {
+                toggle("autostart", "Start at login", s.login_on, t, &k, |s, _| {
                     let next = !s.login_on;
                     s.login_on = next;
                     std::thread::spawn(move || match rune::set_login_item(next) {
@@ -1991,16 +1988,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         Err(e) => eprintln!("sudare: login item failed: {e}"),
                     });
                 }),
-                toggle("pin", "Pin on top", s.pinned, t, |s, _| {
+                toggle("pin", "Pin on top", s.pinned, t, &k, |s, _| {
                     s.pinned = !s.pinned;
                     set_pinned(s.pinned);
                     save_settings(s);
                 }),
-                toggle("show-on-change", "Show on change", s.show_on_change, t, |s, _| {
+                toggle("show-on-change", "Show on change", s.show_on_change, t, &k, |s, _| {
                     s.show_on_change = !s.show_on_change;
                     save_settings(s);
                 }),
-                toggle("details", "Details", s.details_open, t, |s, _| {
+                toggle("details", "Details", s.details_open, t, &k, |s, _| {
                     s.details_open = !s.details_open
                 }),
             ]
