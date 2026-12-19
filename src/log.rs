@@ -81,7 +81,11 @@ pub fn write(level: Level, msg: Arguments<'_>) {
     }
     rotate_if_needed(&path);
     let line = format!("{} {:<5} {}\n", timestamp(), level.label(), msg);
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
         let _ = file.write_all(line.as_bytes());
     }
 }
@@ -90,7 +94,9 @@ pub fn write(level: Level, msg: Arguments<'_>) {
 /// and a fresh file starts. Concurrent writers may race here; the rename
 /// either wins once or fails harmlessly.
 fn rotate_if_needed(path: &std::path::Path) {
-    let too_big = std::fs::metadata(path).map(|m| m.len() > MAX_BYTES).unwrap_or(false);
+    let too_big = std::fs::metadata(path)
+        .map(|m| m.len() > MAX_BYTES)
+        .unwrap_or(false);
     if too_big {
         let _ = std::fs::rename(path, path.with_extension("log.1"));
     }
