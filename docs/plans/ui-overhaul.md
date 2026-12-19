@@ -264,16 +264,19 @@ mode list is now a `Select` popup, and profile rows do not expand).
 
 ## Phase 6 - tray and shell
 
-- Tray menu: checkable items for pin and show-on-change, a profile submenu, and
-  rebuild the menu on state change (`TrayItem::check`,
-  `electron-port/src/desktop.rs:455`, `background/src/main.rs:426`).
-- Tray title/tooltip reflects state ("revert pending", current profile).
-- Taskbar/dock badge while a revert is pending (`Tx::set_document_edited` as in
-  `electron-port`).
-- Optional all-display overlay pill for profile applies (`examples/overlay-lab`
-  + `App::overlay`).
-- Popup panel shape: `WindowOptions::launcher_panel` and resize grips
-  (`examples/launcher`) are worth a look when the panel grows sections.
+**Landed 2026-12-18.** The tray menu carries a Profiles submenu (each entry
+applies through the window's own path, so the revert timer is armed in state
+and the window is revealed), and while a revert is pending it grows
+Keep/Revert entries and its tooltip turns into a status line. A pending
+revert marks the window edited (`Tx::set_document_edited`), which is the
+Windows taskbar dot, and keeping, reverting or timing out clears it.
+
+Not done: the all-display overlay pill (`App::overlay` is a second window and
+a bigger change; the toast already covers feedback while the window is
+visible) and `WindowOptions::launcher_panel` (worth revisiting when the panel
+gains more sections). The tray menu mirrors pending state only on tray events,
+so a keep done in the window leaves the tray's Keep/Revert stale until the
+next event - they are no-ops by then (both take `confirm`).
 
 ## Accessibility checklist
 
