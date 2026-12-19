@@ -190,6 +190,16 @@ System, flip the OS theme, the window follows; the legacy settings file's
 
 ## Phase 2 - controls
 
+**Landed 2026-12-18.** `toggle()` is `rune_kit::Switch`, `slider()`/
+`slider_w()` are `rune_kit::Slider` (knobless, drag throttle and release commit
+kept), and the chord text input + Save is `rune_kit::ShortcutRecorder` (no
+feature gate needed at the pinned rev; it validates through
+`display_core::parse_chord` and keeps the `chord-edit-<i>` keys). Optional rows
+deliberately skipped: the `-10`/`+10` buttons stay (the slider is enough), the
+colour-temperature readout is read-only so no `ColorPicker`, and `button()`
+stays local until the navigation phase decides what a primary/destructive
+variant is for.
+
 | Current | Replace with | Notes |
 | --- | --- | --- |
 | `toggle()` `:1256` | `rune_kit::Switch` | Spring knob, sizes, focus ring, `role="switch"` |
