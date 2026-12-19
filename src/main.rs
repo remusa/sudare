@@ -179,20 +179,13 @@ struct Toast {
     life: f64,
 }
 
-/// A slider gesture in flight. The shown value follows the pointer, and the
-/// hardware value follows it too - throttled, because a DDC write takes tens
-/// of milliseconds and a drag moves per pixel.
+/// A slider gesture in flight. The shown value follows the pointer; the
+/// hardware write happens once, on release, off the UI thread.
 #[derive(Clone, Copy)]
 struct DragState {
     knob: Knob,
     value: u32,
-    /// `Tx::clock()` seconds of the last write.
-    last: f64,
 }
-
-/// Shortest gap between two live writes of one drag. Long enough that a slow
-/// DDC round trip never queues up behind the next one.
-const LIVE_WRITE_SECS: f64 = 0.2;
 
 /// How long the window has to sit still before its placement is written.
 const PLACEMENT_SETTLE_SECS: f64 = 1.0;
@@ -662,20 +655,64 @@ fn notify(s: &mut State, tx: &mut Tx, msg: impl Into<String>, error: bool) {
 }
 
 /// Apply a slider's value once the drag is released.
-fn commit_knob(s: &mut State, knob: Knob, value: u32) {
-    match knob {
-        Knob::Brightness => set_brightness_now(s, value),
-        Knob::Contrast => set_contrast_now(s, value),
-        Knob::Volume => set_volume_now(s, value),
+/// Result of a background DDC write, drained by `poll`.
+static DDC_RESULT: Mutex<Option<(u64, Knob, u32, Result<(), String>)>> = Mutex::new(None);
+/// Writes still running; `poll` keeps waking while this is non-zero.
+static DDC_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Latest queued write; older results are ignored when they land late.
+static DDC_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn commit_knob(s: &mut State, knob: Knob, value: u32, tx: &mut Tx) {
+    use std::sync::atomic::Ordering;
+    if knob == Knob::Standby {
         // Sleep is only armed here: Confirm still does the one real write.
-        Knob::Standby => {
-            s.pending_sleep = Some(value);
-            s.sleep_msg = format!(
-                "set standby to {value} min? (now {} min) - press Confirm",
-                s.sleep.map(|sl| sl.standby_min).unwrap_or(0)
-            );
-        }
+        s.pending_sleep = Some(value);
+        s.sleep_msg = format!(
+            "set standby to {value} min? (now {} min) - press Confirm",
+            s.sleep.map(|sl| sl.standby_min).unwrap_or(0)
+        );
+        return;
     }
+    let Some(m) = s.monitors.get(s.selected) else { return };
+    let id = m.id.clone();
+    let volume_max = s.volume.map(|(_, max)| max);
+    if knob == Knob::Volume && volume_max.is_none() {
+        s.apply_msg = "volume: no DDC control".to_string();
+        return;
+    }
+    // Show the value at once; the slow part happens on a worker thread.
+    match knob {
+        Knob::Brightness => s.brightness = Some(value),
+        Knob::Contrast => s.contrast = Some(value),
+        Knob::Volume => {
+            let max = volume_max.unwrap_or(100);
+            s.volume = Some((display_core::vcp_raw(value, max), max));
+        }
+        Knob::Standby => unreachable!("handled above"),
+    }
+    let seq = DDC_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    DDC_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+    std::thread::spawn(move || {
+        let result = match knob {
+            Knob::Brightness => set_brightness(&id, value),
+            Knob::Contrast => set_contrast(&id, value),
+            Knob::Volume => match volume_max {
+                Some(max) => write_vcp(
+                    &id,
+                    display_core::vcp::VOLUME,
+                    display_core::vcp_raw(value, max),
+                ),
+                None => Err("volume: no DDC control".to_string()),
+            },
+            Knob::Standby => Ok(()),
+        };
+        if let Ok(mut slot) = DDC_RESULT.lock() {
+            *slot = Some((seq, knob, value, result));
+        }
+        DDC_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    });
+    // poll() runs on the next wake: check back until the write is done.
+    tx.wake_after(std::time::Duration::from_millis(50));
 }
 
 fn restore_sleep(s: &mut State) {
@@ -958,9 +995,27 @@ fn save_settled_placement(t: f64) {
 }
 
 fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
+    use std::sync::atomic::Ordering;
     save_settled_placement(t);
+    // A background DDC write: keep waking while it runs, then show its result
+    // (a superseded write's result is dropped - a newer drag owns the value).
+    let mut ddc_redraw = false;
+    if DDC_IN_FLIGHT.load(Ordering::SeqCst) > 0 {
+        tx.wake_after(std::time::Duration::from_millis(50));
+        ddc_redraw = true;
+    }
+    let done = DDC_RESULT.lock().ok().and_then(|mut g| g.take());
+    if let Some((seq, knob, value, result)) = done {
+        if seq == DDC_GEN.load(Ordering::SeqCst) {
+            match result {
+                Ok(()) => s.apply_msg = format!("{} {value} applied", knob.label()),
+                Err(e) => s.apply_msg = e,
+            }
+        }
+        ddc_redraw = true;
+    }
     // Toast expiry first: it runs whether or not a profile apply is pending.
-    let mut redraw = false;
+    let mut redraw = ddc_redraw;
     if let Some(toast) = &mut s.toast {
         match toast.until {
             // Armed lazily: the creator scheduled the wake, not the clock.
@@ -1441,9 +1496,9 @@ fn toggle(
 }
 
 /// A horizontal 0..=max slider on the kit's accessible slider. Dragging moves
-/// only the shown value; the release commits it (a DDC write takes tens of
-/// milliseconds, far too slow to run per pixel), and live drags write at most
-/// every LIVE_WRITE_SECS.
+/// only the shown value; the release commits it. A DDC write takes tens of
+/// milliseconds and blocks the UI thread, so writing during the drag is what
+/// made the knob trail the cursor - one write on release is the whole point.
 fn slider(key: &str, knob: Knob, value: Option<u32>, max: u32, k: &rune_kit::Kit) -> El {
     slider_w(key, knob, value, max, k, 200.0)
 }
@@ -1464,27 +1519,17 @@ fn slider_w(key: &str, knob: Knob, value: Option<u32>, max: u32, k: &rune_kit::K
         )
         .on_change_tx(move |s: &mut State, v: f32, done: bool, tx: &mut Tx| {
             let v = v.round() as u32;
+            // Every move updates the shown value, so it tracks the pointer
+            // with no hardware round trip in between.
+            s.drag = Some(DragState { knob, value: v });
             if done {
                 s.drag = None;
-                // Settle on exactly where the pointer stopped, even when the
-                // last live write already had this value.
-                commit_knob(s, knob, v);
-                return;
-            }
-            let now = tx.clock();
-            let last = s.drag.map_or(now, |ds| ds.last);
-            let due = now - last >= LIVE_WRITE_SECS;
-            let changed = s.drag.map_or(true, |ds| ds.value != v);
-            if changed && due {
-                commit_knob(s, knob, v);
-                s.drag = Some(DragState { knob, value: v, last: now });
-            } else {
-                s.drag = Some(DragState { knob, value: v, last });
+                commit_knob(s, knob, v, tx);
             }
         })
         // A cancelled drag (Escape, lost pointer) restores the old value; it
         // must not write that restored value to the hardware.
-        .on_cancel_tx(|s: &mut State, _tx: &mut Tx| s.drag = None)
+        .on_cancel(|s: &mut State| s.drag = None)
         .build(k);
     if value.is_none() {
         // A tooltip says why it does nothing; the row still shows the slider
