@@ -234,21 +234,21 @@ keeps Apply/Confirm/Restore reachable. Profiles stay buttons: the per-row
 
 ## Phase 4 - feedback
 
-- `apply_msg` (`:1616` and friends) becomes a `Toast` (bottom region,
-  auto-dismiss, `ToastStack` for multiple). Errors get an error-skinned toast;
-  successes get a short one with an optional "undo".
-- Profile apply already arms a confirmation timer (`confirm`, `left`). Render
-  it as a toast with a `ProgressCircle`/`Progress` countdown plus keep/revert
-  actions, instead of `"keep {}? revert in {}s"` text (`:1476`).
-- Destructive/risky actions get a `Dialog`: HDR toggle (can blank the screen),
-  revert, quit while a confirmation is pending.
-- DDC-unavailable / HDR-unsupported readouts become `Callout` (info/warning)
-  plus `Badge`, not inline strings.
-- Slow DDC reads: `Spinner` or `Skeleton` in the row while a read is in flight
-  (the reads currently block silently).
-- `Tooltip` on disabled controls explaining why ("monitor has no DDC control",
-  "no HDR support"), `HoverCard` on a mode row to preview resolution/Hz/scale
-  before applying.
+**Landed 2026-12-18.** The revert countdown is a `Toast` in a `ToastRegion`
+overlay (bottom right, progress bar = fraction left, keep/revert actions), and
+the message toast uses the same region. HDR toggling and quitting while a
+revert is pending ask through a `Dialog` (`PendingAction`). A monitor with no
+DDC controls gets one `Callout` instead of three bare sliders, and an
+unavailable slider carries a tooltip saying why. `--snap-all` gained
+`confirm`, `toast` and `dialog` scenes for exactly these states.
+
+Left out, with reasons: `apply_msg` stays inline text in its section (it is
+section-local and never outlives the row it explains; the toast already covers
+the transient, cross-section messages); a `Spinner`/`Skeleton` for slow DDC
+reads is impossible while the reads run synchronously on the UI thread - that
+is the slider-lag item on the board, a threading change rather than a widget
+one; `HoverCard` on mode rows waits for the mode select to expose per-option
+hover state.
 
 ## Phase 5 - motion
 
