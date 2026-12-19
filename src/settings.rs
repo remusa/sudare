@@ -46,6 +46,8 @@ pub struct Inner {
     pub theme: Option<String>,
     // Sudare-only: index into the accent row (tok::ACCENT_NAMES).
     pub accent: Option<usize>,
+    // Sudare-only: snap animations instead of moving them.
+    pub reduce_motion: Option<bool>,
     // Sudare-only: display order for the window and profile applies.
     pub display_order: Option<Vec<String>>,
     // Sudare-only: where the window was last left (size and position).
@@ -72,6 +74,8 @@ pub struct Settings {
     pub theme: ThemePref,
     /// Chosen accent swatch, an index into `tok::ACCENT_NAMES`.
     pub accent: usize,
+    /// Snap animations instead of moving them (also follows the OS setting).
+    pub reduce_motion: bool,
     /// Monitor stable ids in the order the user arranged them. Ids that are
     /// not attached (or unknown) keep their OS order after these.
     pub display_order: Vec<String>,
@@ -215,6 +219,7 @@ fn parse(text: &str) -> Option<Settings> {
             .and_then(|text| text.parse().ok())
             .unwrap_or_default(),
         accent: file.settings.accent.unwrap_or(0),
+        reduce_motion: file.settings.reduce_motion.unwrap_or(false),
         display_order: file.settings.display_order.unwrap_or_default(),
         window: file.settings.window,
     })
@@ -259,6 +264,7 @@ fn save_to(path: &std::path::Path, settings: &Settings) -> std::io::Result<()> {
             // Always written: the legacy Tauri app understands the string.
             theme: Some(settings.theme.to_string()),
             accent: Some(settings.accent),
+            reduce_motion: Some(settings.reduce_motion),
             display_order: (!settings.display_order.is_empty())
                 .then(|| settings.display_order.clone()),
             window: settings.window,

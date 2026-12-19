@@ -92,6 +92,8 @@ struct State {
     /// System / Light / Dark, and the accent swatch index.
     theme: theme::ThemePref,
     accent: usize,
+    /// Snap animations instead of moving them.
+    reduce_motion: bool,
     /// Selected section tab (remembered while the window hides, not persisted).
     section: usize,
     /// Popup dismiss only fires after the window has actually had focus once.
@@ -731,6 +733,7 @@ fn save_settings(s: &State) {
     cur.hotkeys = s.hotkeys.clone();
     cur.theme = s.theme;
     cur.accent = s.accent;
+    cur.reduce_motion = s.reduce_motion;
     if let Err(e) = settings::save(&cur) {
         log_error!("saving settings: {e}");
         eprintln!("sudare: saving settings: {e}");
@@ -1297,6 +1300,7 @@ fn init() -> State {
         pinned: settings.pinned_window,
         theme: settings.theme,
         accent: settings.accent,
+        reduce_motion: settings.reduce_motion,
         section: 0,
         had_focus: false,
         monitors,
@@ -1484,6 +1488,8 @@ fn slider_w(key: &str, knob: Knob, value: Option<u32>, max: u32, k: &rune_kit::K
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
+    // The user's preference, on top of the OS setting Rune already reads.
+    cx.reduced_motion(s.reduce_motion);
     let dark = s.theme.dark(cx.system_dark());
     let t = tok::theme(dark);
     let k = theme::kit(dark, s.accent);
@@ -1717,6 +1723,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             })
             .build(&k),
         );
+    let motion_row = toggle(
+        "reduce-motion",
+        "Reduce motion",
+        s.reduce_motion,
+        t,
+        &k,
+        |s, _| {
+            s.reduce_motion = !s.reduce_motion;
+            save_settings(s);
+        },
+    );
     let accent_row = row()
         .key("accent-row")
         .role("radiogroup")
@@ -1839,13 +1856,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     row()
                         .gap(space::S2)
                         .child(
-                            text(match s.brightness {
-                                Some(b) => format!("{b}%"),
-                                None => "no DDC control".to_string(),
-                            })
-                            .key("brightness")
+                            // RollingText: a changed number rolls to its new value.
+                            rune_kit::RollingText::new(
+                                "brightness",
+                                match s.brightness {
+                                    Some(b) => format!("{b}%"),
+                                    None => "no DDC control".to_string(),
+                                },
+                            )
                             .font(type_::BODY)
-                            .color(t.text_secondary),
+                            .color(t.text_secondary)
+                            .reduced_motion(s.reduce_motion)
+                            .build(&k),
                         )
                         .child(button("brightness-dec", "-10", t, |s, _| adjust_brightness(s, -10)))
                         .child(slider("brightness", Knob::Brightness, shown(Knob::Brightness, s.brightness), 100, &k))
@@ -1857,13 +1879,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     row()
                         .gap(space::S2)
                         .child(
-                            text(match s.contrast {
-                                Some(c) => format!("{c}%"),
-                                None => "no DDC control".to_string(),
-                            })
-                            .key("contrast")
+                            rune_kit::RollingText::new(
+                                "contrast",
+                                match s.contrast {
+                                    Some(c) => format!("{c}%"),
+                                    None => "no DDC control".to_string(),
+                                },
+                            )
                             .font(type_::BODY)
-                            .color(t.text_secondary),
+                            .color(t.text_secondary)
+                            .reduced_motion(s.reduce_motion)
+                            .build(&k),
                         )
                         .child(button("contrast-dec", "-10", t, |s, _| adjust_contrast(s, -10)))
                         .child(slider("contrast", Knob::Contrast, shown(Knob::Contrast, s.contrast), 100, &k))
@@ -1875,15 +1901,19 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     row()
                         .gap(space::S2)
                         .child(
-                            text(match s.volume {
-                                Some((cur, max)) => {
-                                    format!("{}%", display_core::vcp_percent(cur, max))
-                                }
-                                None => "no DDC control".to_string(),
-                            })
-                            .key("volume")
+                            rune_kit::RollingText::new(
+                                "volume",
+                                match s.volume {
+                                    Some((cur, max)) => {
+                                        format!("{}%", display_core::vcp_percent(cur, max))
+                                    }
+                                    None => "no DDC control".to_string(),
+                                },
+                            )
                             .font(type_::BODY)
-                            .color(t.text_secondary),
+                            .color(t.text_secondary)
+                            .reduced_motion(s.reduce_motion)
+                            .build(&k),
                         )
                         .child(button("volume-dec", "-10", t, |s, _| adjust_volume(s, -10)))
                         .child(slider(
@@ -1997,7 +2027,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             "appearance",
             "Appearance",
             &t,
-            vec![theme_row, accent_row],
+            vec![theme_row, accent_row, motion_row],
         );
     let app_section = section(
             "app",
