@@ -252,17 +252,15 @@ hover state.
 
 ## Phase 5 - motion
 
-- Spring transitions on switch/slider (`motion::SNAPPY`-ish), matching
-  `examples/settings`.
-- Mode/profile expansion: `El::matched` / `matched_in_place` flight instead of
-  a hard relayout (`examples/matched`, `--scene in-place` for the segmented
-  pill).
-- Mode list open/close and toasts: enter/exit presence animations
-  (`examples/todo`), with `El::enter_in_instant()` in a `Tx::instant()` commit
-  so a snap does not cancel the entrance.
-- Live numbers with `RollingText` (`examples/odometer`).
-- Respect reduce-motion: `cx.reduced_motion(...)` from a persisted toggle, and
-  use `tok::motion` presets rather than hardcoded springs.
+**Landed 2026-12-18.** The DDC readouts (brightness, contrast, volume) are
+`RollingText`, so a changed number rolls to its value. A persisted
+"Reduce motion" switch in Appearance feeds `cx.reduced_motion(...)`, and every
+rolling text honours it. The rest came free with the kit migration: `Switch`
+and `Slider` carry their own springs (`motion::SNAPPY`-style), and `Toast`
+already animates its entrance/exit in the toast region.
+
+Dropped as moot: the matched-element flight for mode/profile expansion (the
+mode list is now a `Select` popup, and profile rows do not expand).
 
 ## Phase 6 - tray and shell
 
