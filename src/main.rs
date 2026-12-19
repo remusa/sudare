@@ -56,8 +56,7 @@ use std::sync::{Arc, Mutex};
 
 use rune::tok::{self, radius, space, type_};
 use rune::{
-    App, Cx, Drag, El, Key, KeyEvent, Phase, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, col,
-    el, row, text,
+    App, Cx, El, Key, KeyEvent, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, col, el, row, text,
 };
 
 const APP_ID: &str = "dev.remusa.sudare";
@@ -192,6 +191,18 @@ enum Knob {
     Contrast,
     Volume,
     Standby,
+}
+
+impl Knob {
+    /// Accessible name for the slider; the visible label sits beside it.
+    fn label(self) -> &'static str {
+        match self {
+            Knob::Brightness => "Brightness",
+            Knob::Contrast => "Contrast",
+            Knob::Volume => "Volume",
+            Knob::Standby => "Screen standby minutes",
+        }
+    }
 }
 
 /// Seconds a profile apply waits for Keep before reverting.
@@ -1402,34 +1413,35 @@ fn toggle(
         .child(track.child(rune::el().w(16.0).h(16.0).radius(8.0).fill(t.knob)))
 }
 
-/// A horizontal 0..=max slider. Dragging moves only the shown value; the
-/// release commits it (a DDC write takes tens of milliseconds, far too slow
-/// to run per pixel).
-fn slider(key: &str, knob: Knob, value: Option<u32>, max: u32, t: tok::Theme) -> El {
-    slider_w(key, knob, value, max, t, 200.0)
+/// A horizontal 0..=max slider on the kit's accessible slider. Dragging moves
+/// only the shown value; the release commits it (a DDC write takes tens of
+/// milliseconds, far too slow to run per pixel), and live drags write at most
+/// every LIVE_WRITE_SECS.
+fn slider(key: &str, knob: Knob, value: Option<u32>, max: u32, k: &rune_kit::Kit) -> El {
+    slider_w(key, knob, value, max, k, 200.0)
 }
 
 /// [`slider`] at an explicit width, for rows that share space with buttons.
-fn slider_w(key: &str, knob: Knob, value: Option<u32>, max: u32, t: tok::Theme, w: f32) -> El {
-    let frac = value.map(|v| v.min(max) as f32 / max.max(1) as f32).unwrap_or(0.0);
-    row()
-        .key(format!("{key}-track"))
-        .w(w)
-        .h(18.0)
-        .radius(9.0)
-        .fill(t.control_track)
-        .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
-            if d.w <= 0.0 {
-                return;
-            }
-            let v = ((d.x / d.w).clamp(0.0, 1.0) * max as f32).round() as u32;
-            if d.phase == Phase::Up {
+fn slider_w(key: &str, knob: Knob, value: Option<u32>, max: u32, k: &rune_kit::Kit, w: f32) -> El {
+    rune_kit::Slider::new(format!("{key}-track"), value.unwrap_or(0) as f32)
+        .range(0.0..=max as f32)
+        .step(1.0)
+        .knobless()
+        .width(w)
+        .label(knob.label())
+        .hide_label()
+        .value_text(
+            value
+                .map(|v| format!("{v}/{max}"))
+                .unwrap_or_else(|| "unavailable".into()),
+        )
+        .on_change_tx(move |s: &mut State, v: f32, done: bool, tx: &mut Tx| {
+            let v = v.round() as u32;
+            if done {
                 s.drag = None;
-                if !d.cancelled() {
-                    // Settle on exactly where the pointer stopped, even when
-                    // the last live write already had this value.
-                    commit_knob(s, knob, v);
-                }
+                // Settle on exactly where the pointer stopped, even when the
+                // last live write already had this value.
+                commit_knob(s, knob, v);
                 return;
             }
             let now = tx.clock();
@@ -1443,13 +1455,10 @@ fn slider_w(key: &str, knob: Knob, value: Option<u32>, max: u32, t: tok::Theme, 
                 s.drag = Some(DragState { knob, value: v, last });
             }
         })
-        .child(
-            row()
-                .w((frac * w).max(2.0))
-                .h(18.0)
-                .radius(9.0)
-                .fill(if value.is_some() { t.indicator } else { t.control_off }),
-        )
+        // A cancelled drag (Escape, lost pointer) restores the old value; it
+        // must not write that restored value to the hardware.
+        .on_cancel_tx(|s: &mut State, _tx: &mut Tx| s.drag = None)
+        .build(k)
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -1817,7 +1826,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .color(t.text_secondary),
                         )
                         .child(button("brightness-dec", "-10", t, |s, _| adjust_brightness(s, -10)))
-                        .child(slider("brightness", Knob::Brightness, shown(Knob::Brightness, s.brightness), 100, t))
+                        .child(slider("brightness", Knob::Brightness, shown(Knob::Brightness, s.brightness), 100, &k))
                         .child(button("brightness-inc", "+10", t, |s, _| adjust_brightness(s, 10))),
                 ),
                 field(
@@ -1835,7 +1844,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .color(t.text_secondary),
                         )
                         .child(button("contrast-dec", "-10", t, |s, _| adjust_contrast(s, -10)))
-                        .child(slider("contrast", Knob::Contrast, shown(Knob::Contrast, s.contrast), 100, t))
+                        .child(slider("contrast", Knob::Contrast, shown(Knob::Contrast, s.contrast), 100, &k))
                         .child(button("contrast-inc", "+10", t, |s, _| adjust_contrast(s, 10))),
                 ),
                 field(
@@ -1860,7 +1869,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             Knob::Volume,
                             shown(Knob::Volume, s.volume.map(|(c, m)| display_core::vcp_percent(c, m))),
                             100,
-                            t,
+                            &k,
                         ))
                         .child(button("volume-inc", "+10", t, |s, _| adjust_volume(s, 10))),
                 ),
@@ -1948,7 +1957,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                         s.pending_sleep.or_else(|| s.sleep.map(|sl| sl.standby_min)),
                                     ),
                                     120,
-                                    t,
+                                    &k,
                                     120.0,
                                 ))
                                 .child(button("sleep-inc", "+15", t, |s, _| arm_sleep(s, 15)))
