@@ -136,8 +136,10 @@ struct State {
     drag: Option<DragState>,
     /// Transient feedback for the last action, shown above the content.
     toast: Option<Toast>,
-    /// The mode list is expanded (it is long; collapsed by default).
-    modes_open: bool,
+    /// Open state of the mode select popup.
+    mode_select: rune_kit::SelectState,
+    /// Drag/reorder state of the display list.
+    display_sort: rune_kit::SortableState,
     /// Diagnostics block expanded (hidden by default).
     details_open: bool,
 }
@@ -810,29 +812,6 @@ fn profile_summary(out: &[(String, Result<(), String>)]) -> String {
     }
 }
 
-/// Reorder the selected display by `delta` and persist the order: the window
-/// rows and the profile apply order both follow it.
-fn move_display(s: &mut State, tx: &mut Tx, delta: i32) {
-    let len = s.monitors.len() as i32;
-    if len < 2 {
-        return;
-    }
-    let i = s.selected as i32;
-    let j = (i + delta).clamp(0, len - 1);
-    if i == j {
-        return;
-    }
-    s.monitors.swap(i as usize, j as usize);
-    s.selected = j as usize;
-    let order: Vec<String> = s.monitors.iter().map(|m| m.stable_id.clone()).collect();
-    let mut st = settings::load().0;
-    st.display_order = order;
-    match settings::save(&st) {
-        Ok(()) => notify(s, tx, "display order saved", false),
-        Err(e) => notify(s, tx, format!("saving display order: {e}"), true),
-    }
-}
-
 /// Switch to the next available playback endpoint (the UI's only audio
 /// action: the full list belongs to the CLI, where profiles are edited).
 fn cycle_audio(s: &mut State) {
@@ -1329,7 +1308,8 @@ fn init() -> State {
         profiles,
         drag: None,
         toast: None,
-        modes_open: false,
+        mode_select: rune_kit::SelectState::default(),
+        display_sort: rune_kit::SortableState::default(),
         details_open: false,
         audio_endpoints,
         audio_default,
@@ -1488,8 +1468,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = s.theme.dark(cx.system_dark());
     let t = tok::theme(dark);
     let k = theme::kit(dark, s.accent);
-    // Kit overlays (dialogs, toasts, popovers) mount here; empty until one does.
-    let overlays: Vec<El> = Vec::new();
+    // Kit overlays (select popups, dialogs, toasts) mount here.
+    let mut overlays: Vec<El> = Vec::new();
     // A slider shows the in-flight drag value, else the live one.
     let shown = |knob: Knob, current: Option<u32>| match &s.drag {
         Some(d) if d.knob == knob => Some(d.value),
@@ -1502,72 +1482,71 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .map(|m| m.modes.clone())
         .unwrap_or_default();
 
-    // Displays: one list row each, the selected one highlighted, with an HDR
-    // marker when the monitor reports it. Rows stack in a column: kit List is
-    // an item list with a single trailing row, not a container for these.
-    let display_rows: Vec<El> = s
+    // Displays: one sortable list row each, the selected one highlighted, with
+    // an HDR marker. Drag (or keyboard reorder) on the grip persists the order;
+    // the rest of the row selects the monitor.
+    let display_items: Vec<rune_kit::SortableItem> = s
         .monitors
         .iter()
         .enumerate()
         .map(|(i, m)| {
             let label = monitor_label(m);
             let active = i == s.selected;
-            let row = rune_kit::ListRow::new(label.clone())
+            // The label already carries the HDR/SDR marker (monitor_label).
+            let list_row = rune_kit::ListRow::new(label.clone())
                 .key(format!("mon-{i}"))
-                .selected(active);
-            let row = if m.hdr == Some(true) {
-                row.trailing_accessory(text("HDR").font(type_::LABEL).color(t.text_secondary))
-            } else {
-                row
-            };
-            row.on_press(move |s: &mut State, _tx: &mut Tx| {
-                s.selected = i;
-                s.mode_idx = 0;
-                s.apply_msg.clear();
-                let id = s.monitors.get(i).map(|m| m.id.clone());
-                s.brightness = id.as_deref().and_then(brightness_of);
-                s.contrast = id.as_deref().and_then(contrast_of);
-                s.volume = id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::VOLUME));
-                s.input_src =
-                    id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::INPUT_SOURCE));
-                s.color_temp = id
-                    .as_deref()
-                    .and_then(|i| vcp_of(i, display_core::vcp::COLOR_TEMPERATURE));
-                s.power_state =
-                    id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::POWER_STATE));
+                .selected(active)
+                .on_press(move |s: &mut State, _tx: &mut Tx| {
+                    s.selected = i;
+                    s.mode_idx = 0;
+                    s.apply_msg.clear();
+                    let id = s.monitors.get(i).map(|m| m.id.clone());
+                    s.brightness = id.as_deref().and_then(brightness_of);
+                    s.contrast = id.as_deref().and_then(contrast_of);
+                    s.volume = id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::VOLUME));
+                    s.input_src =
+                        id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::INPUT_SOURCE));
+                    s.color_temp = id
+                        .as_deref()
+                        .and_then(|i| vcp_of(i, display_core::vcp::COLOR_TEMPERATURE));
+                    s.power_state =
+                        id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::POWER_STATE));
+                })
+                .build(&k);
+            rune_kit::SortableItem::with_handle(m.stable_id.clone(), label, move |handle| {
+                row().gap(space::S1).center_y()
+                    .child(handle.bind(
+                        text("\u{283f}").font(type_::LABEL).color(t.text_secondary).px(space::S1),
+                    ))
+                    .child(list_row)
             })
-            .build(&k)
         })
         .collect();
-    let display_list = col().gap(space::S1).children(display_rows);
-
-    // Modes: the list only expands on request (it is an enumeration, not a
-    // slider, and it is long).
-    let mode_rows: Vec<El> = if s.modes_open {
-        modes
-            .into_iter()
-            .enumerate()
-            .map(|(j, mode)| {
-                let active = j == s.mode_idx;
-                row()
-                    .key(format!("mode-{j}"))
-                    .role("button")
-                    .label(mode.to_string())
-                    .h(22.0)
-                    .px(space::S2)
-                    .center()
-                    .radius(radius::SM)
-                    .fill(if active { t.indicator } else { t.card })
-                    .on_press(move |s: &mut State, _tx: &mut Tx| {
-                        s.mode_idx = j;
-                        s.modes_open = false;
-                    })
-                    .child(text(mode.to_string()).font(type_::LABEL).color(t.text))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let display_list = rune_kit::SortableList::new("displays")
+        .items(display_items)
+        .scrollable(false)
+        .state(&s.display_sort, |s: &mut State| &mut s.display_sort)
+        .on_move(|s: &mut State, mv: rune_kit::SortableMove| {
+            if mv.is_noop() {
+                return;
+            }
+            let selected_id = s.monitors.get(s.selected).map(|m| m.stable_id.clone());
+            let item = s.monitors.remove(mv.from_index);
+            let to = mv.to_index.min(s.monitors.len());
+            s.monitors.insert(to, item);
+            if let Some(id) = selected_id
+                && let Some(i) = s.monitors.iter().position(|m| m.stable_id == id)
+            {
+                s.selected = i;
+            }
+            let order: Vec<String> = s.monitors.iter().map(|m| m.stable_id.clone()).collect();
+            let mut st = settings::load().0;
+            st.display_order = order;
+            if let Err(e) = settings::save(&st) {
+                log_error!("saving display order: {e}");
+            }
+        })
+        .build(&k);
 
     let chord_rows: Vec<El> = s
         .chord_recorders
@@ -1746,14 +1725,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         "displays",
         "Displays",
         &t,
-        vec![
-            display_list,
-            row()
-                .key("display-order")
-                .gap(space::S2)
-                .child(button("display-up", "move up", t, |s, tx| move_display(s, tx, -1)))
-                .child(button("display-down", "move down", t, |s, tx| move_display(s, tx, 1))),
-        ],
+        vec![display_list],
     );
     let mode_section = section(
             "mode",
@@ -1764,22 +1736,25 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .key("mode-row")
                     .gap(space::S2)
                     .center_y()
-                    .child(
-                        button("mode-expand", "choose", t, |s, _| s.modes_open = !s.modes_open)
-                            .key(if s.modes_open { "mode-collapse" } else { "mode-expand" }),
-                    )
-                    .child(
-                        text(format!(
-                            "{}  ({} modes)",
-                            selected_mode(s)
-                                .map(|m| m.to_string())
-                                .unwrap_or_else(|| "-".to_string()),
-                            s.monitors.get(s.selected).map(|m| m.modes.len()).unwrap_or(0)
-                        ))
-                        .key("mode-sel")
-                        .font(type_::BODY)
-                        .color(t.text_secondary),
-                    )
+                    .child({
+                        let options: Vec<String> = modes.iter().map(|m| m.to_string()).collect();
+                        let current = selected_mode(s).map(|m| m.to_string());
+                        rune_kit::Select::new("mode-select", &options)
+                            .current(current.as_deref())
+                            .placeholder("choose a mode")
+                            .width(220.0)
+                            .open_state(&s.mode_select, |s: &mut State| &mut s.mode_select)
+                            .on_choose(|s: &mut State, label: &str, _tx: &mut Tx| {
+                                if let Some(i) = s
+                                    .monitors
+                                    .get(s.selected)
+                                    .and_then(|m| m.modes.iter().position(|x| x.to_string() == label))
+                                {
+                                    s.mode_idx = i;
+                                }
+                            })
+                            .build(&k, &mut overlays)
+                    })
                     .child(button("apply-mode", "Apply", t, |s, _| {
                         // Win32 ChangeDisplaySettingsExW is synchronous; it can
                         // stall briefly during the switch. Move off-thread when
@@ -1823,7 +1798,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     })),
             ]
             .into_iter()
-            .chain(mode_rows)
             .chain([text(s.apply_msg.clone())
                 .key("apply-msg")
                 .font(type_::LABEL)
