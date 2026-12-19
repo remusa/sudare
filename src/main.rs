@@ -92,6 +92,8 @@ struct State {
     /// System / Light / Dark, and the accent swatch index.
     theme: theme::ThemePref,
     accent: usize,
+    /// Selected section tab (remembered while the window hides, not persisted).
+    section: usize,
     /// Popup dismiss only fires after the window has actually had focus once.
     had_focus: bool,
     monitors: Vec<display_core::MonitorInfo>,
@@ -1304,6 +1306,7 @@ fn init() -> State {
         pinned: settings.pinned_window,
         theme: settings.theme,
         accent: settings.accent,
+        section: 0,
         had_focus: false,
         monitors,
         selected: 0,
@@ -1499,7 +1502,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .map(|m| m.modes.clone())
         .unwrap_or_default();
 
-    // Displays: one row each, the selected one highlighted.
+    // Displays: one list row each, the selected one highlighted, with an HDR
+    // marker when the monitor reports it. Rows stack in a column: kit List is
+    // an item list with a single trailing row, not a container for these.
     let display_rows: Vec<El> = s
         .monitors
         .iter()
@@ -1507,34 +1512,34 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .map(|(i, m)| {
             let label = monitor_label(m);
             let active = i == s.selected;
-            row()
+            let row = rune_kit::ListRow::new(label.clone())
                 .key(format!("mon-{i}"))
-                .role("button")
-                .label(label.clone())
-                .h(24.0)
-                .px(space::S2)
-                .center()
-                .radius(radius::SM)
-                .fill(if active { t.indicator } else { t.card })
-                .on_press(move |s: &mut State, _tx: &mut Tx| {
-                    s.selected = i;
-                    s.mode_idx = 0;
-                    s.apply_msg.clear();
-                    let id = s.monitors.get(i).map(|m| m.id.clone());
-                    s.brightness = id.as_deref().and_then(brightness_of);
-                    s.contrast = id.as_deref().and_then(contrast_of);
-                    s.volume = id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::VOLUME));
-                    s.input_src =
-                        id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::INPUT_SOURCE));
-                    s.color_temp = id
-                        .as_deref()
-                        .and_then(|i| vcp_of(i, display_core::vcp::COLOR_TEMPERATURE));
-                    s.power_state =
-                        id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::POWER_STATE));
-                })
-                .child(text(label).font(type_::LABEL).color(t.text))
+                .selected(active);
+            let row = if m.hdr == Some(true) {
+                row.trailing_accessory(text("HDR").font(type_::LABEL).color(t.text_secondary))
+            } else {
+                row
+            };
+            row.on_press(move |s: &mut State, _tx: &mut Tx| {
+                s.selected = i;
+                s.mode_idx = 0;
+                s.apply_msg.clear();
+                let id = s.monitors.get(i).map(|m| m.id.clone());
+                s.brightness = id.as_deref().and_then(brightness_of);
+                s.contrast = id.as_deref().and_then(contrast_of);
+                s.volume = id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::VOLUME));
+                s.input_src =
+                    id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::INPUT_SOURCE));
+                s.color_temp = id
+                    .as_deref()
+                    .and_then(|i| vcp_of(i, display_core::vcp::COLOR_TEMPERATURE));
+                s.power_state =
+                    id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::POWER_STATE));
+            })
+            .build(&k)
         })
         .collect();
+    let display_list = col().gap(space::S1).children(display_rows);
 
     // Modes: the list only expands on request (it is an enumeration, not a
     // slider, and it is long).
@@ -1677,6 +1682,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
 
     // Everything that scrolls.
+    // Disclosure instead of a boolean toggle row: the header is the control,
+    // the rows are its content (empty while closed, rebuilt on open).
+    let details = detail_rows
+        .into_iter()
+        .fold(
+            rune_kit::Collapsible::new("Details", s.details_open)
+                .key("details")
+                .on_toggle(|s: &mut State| s.details_open = !s.details_open),
+            |list, row| list.child(row),
+        )
+        .build(&k);
     // Appearance: the preference drives both the content and the native
     // chrome; the accent row only tints the tokens we own.
     let theme_row = row()
@@ -1726,28 +1742,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 })
         }));
 
-    let content = col()
-        .key("content")
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(rune::ScrollSpec::default())
-        .gap(space::S3)
-        .child(section(
-            "displays",
-            "Displays",
-            &t,
-            display_rows
-                .into_iter()
-                .chain([
-                    row()
-                        .key("display-order")
-                        .gap(space::S2)
-                        .child(button("display-up", "move up", t, |s, tx| move_display(s, tx, -1)))
-                        .child(button("display-down", "move down", t, |s, tx| move_display(s, tx, 1))),
-                ])
-                .collect(),
-        ))
-        .child(section(
+    let displays_section = section(
+        "displays",
+        "Displays",
+        &t,
+        vec![
+            display_list,
+            row()
+                .key("display-order")
+                .gap(space::S2)
+                .child(button("display-up", "move up", t, |s, tx| move_display(s, tx, -1)))
+                .child(button("display-down", "move down", t, |s, tx| move_display(s, tx, 1))),
+        ],
+    );
+    let mode_section = section(
             "mode",
             "Mode",
             &t,
@@ -1822,8 +1830,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .color(t.text_secondary)
                 .wrap()])
             .collect(),
-        ))
-        .child(section(
+        );
+    let picture_section = section(
             "picture",
             "Picture (DDC/CI)",
             &t,
@@ -1903,8 +1911,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .color(t.text_secondary)
                 .wrap(),
             ],
-        ))
-        .child(section(
+        );
+    let audio_section = section(
             "audio",
             "Audio",
             &t,
@@ -1924,9 +1932,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     )
                     .child(button("audio-next", "next output", t, |s, _| cycle_audio(s))),
             )],
-        ))
-        .child(section("profiles", "Profiles", &t, profile_rows))
-        .child(
+        );
+    let profiles_section = section("profiles", "Profiles", &t, profile_rows);
+    let hotkeys_section = 
             section("hotkeys", "Hotkeys", &t, chord_rows)
                 .child(
                     text(s.hotkey_msg.clone())
@@ -1934,9 +1942,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .font(type_::LABEL)
                         .color(t.text_secondary)
                         .wrap(),
-                ),
-        )
-        .child(section(
+                );
+    let sleep_section = section(
             "sleep",
             "Sleep (AC)",
             &t,
@@ -1988,14 +1995,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .color(t.text_secondary)
                     .wrap(),
             ],
-        ))
-        .child(section(
+        );
+    let appearance_section = section(
             "appearance",
             "Appearance",
             &t,
             vec![theme_row, accent_row],
-        ))
-        .child(section(
+        );
+    let app_section = section(
             "app",
             "App",
             &t,
@@ -2017,14 +2024,45 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     s.show_on_change = !s.show_on_change;
                     save_settings(s);
                 }),
-                toggle("details", "Details", s.details_open, t, &k, |s, _| {
-                    s.details_open = !s.details_open
-                }),
+                details,
             ]
             .into_iter()
-            .chain(detail_rows)
             .collect(),
-        ));
+        );
+    // Only the selected tab's groups are mounted; the rest keep their state
+    // in `State` and rebuild when the tab comes back.
+    let mut shown: Vec<El> = Vec::new();
+    match s.section.min(SECTIONS.len() - 1) {
+        // Mode belongs to the selected display.
+        0 => shown.extend([displays_section, mode_section]),
+        1 => shown.push(picture_section),
+        2 => shown.push(profiles_section),
+        3 => shown.push(hotkeys_section),
+        4 => shown.push(sleep_section),
+        5 => shown.push(audio_section),
+        _ => shown.extend([appearance_section, app_section]),
+    }
+    let section_nav =
+        rune_kit::SegmentedControl::new(&SECTIONS, Some(s.section.min(SECTIONS.len() - 1)))
+            .key("section-nav")
+            .label("Section")
+            .fit()
+            .as_tabs()
+            .on_pick(|s: &mut State, index: usize, _tx: &mut Tx| s.section = index)
+            .build(&k);
+    let content = rune_kit::scroll_bar(
+        &k,
+        "content-area",
+        "content",
+        col()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(rune::ScrollSpec::default())
+            .gap(space::S3)
+            .children(shown),
+    )
+    .grow(1.0)
+    .min_h(0.0);
 
     let window = col()
         .key("window")
@@ -2057,6 +2095,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .color(t.text_secondary),
                 ),
         )
+        .child(section_nav)
         .children(s.toast.as_ref().map(|toast| {
             row()
                 .key("toast")
@@ -2130,11 +2169,30 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// A scene parks the app in one state for a headless render. `--snap-all`
 /// walks this list, so a new scene is added here once and works everywhere.
-const SCENES: &[(&str, fn(&mut State))] = &[("main", scene_main)];
+const SCENES: &[(&str, fn(&mut State))] = &[
+    ("main", scene_main),
+    ("picture", |s| s.section = 1),
+    ("profiles", |s| s.section = 2),
+    ("hotkeys", |s| s.section = 3),
+    ("sleep", |s| s.section = 4),
+    ("audio", |s| s.section = 5),
+    ("appearance", |s| s.section = 6),
+];
 
 fn scene_main(s: &mut State) {
     s.mode = mode_summary();
 }
+
+/// Tabs over the content column; the index is `State.section`.
+const SECTIONS: [&str; 7] = [
+    "Displays",
+    "Picture",
+    "Profiles",
+    "Hotkeys",
+    "Sleep",
+    "Audio",
+    "Appearance",
+];
 
 /// `sudare doctor`: the state a bug report or an agent would otherwise
 /// collect by hand, as plain text lines. Read-only: DDC reads and settings
