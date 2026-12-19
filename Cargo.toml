@@ -15,8 +15,9 @@ members = ["crates/display-core"]
 [dependencies]
 display-core = { path = "crates/display-core" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "62d28a389b5c0dda28a3720425ff5ebf5bb42b18" }
-# Same repo and rev as rune: generic components (Kit, Switch, SegmentedControl, root),
-# no studio/syntax features. Pinned together with rune, never independently.
+# Same repo and rev as rune: generic components (Kit, Switch, SegmentedControl,
+# ShortcutRecorder, root), no studio/syntax features. Pinned together with rune,
+# never independently.
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "62d28a389b5c0dda28a3720425ff5ebf5bb42b18", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

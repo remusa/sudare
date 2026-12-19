@@ -113,8 +113,8 @@ struct State {
     hotkey_status: String,
     /// Effective chord text per binding (saved or default), persisted on save.
     hotkeys: std::collections::BTreeMap<String, String>,
-    /// Editable rows: (binding name, chord text field).
-    chord_edits: Vec<(String, rune::TextEdit)>,
+    /// Editable rows: (binding name, shortcut recorder state).
+    chord_recorders: Vec<(String, rune_kit::ShortcutRecorderState)>,
     hotkey_msg: String,
     /// AC sleep/display-off timeouts (None when unreadable).
     sleep: Option<power::SleepSettings>,
@@ -737,6 +737,28 @@ fn hotkey_bindings(st: &settings::Settings) -> Vec<(String, display_core::Chord)
         .collect()
 }
 
+/// Our chord as Rune's `Shortcut`, for the recorder's initial value. None when
+/// the chord uses a modifier Rune names differently (super/cmd on macOS).
+fn rune_shortcut(chord: &display_core::Chord) -> Option<rune::Shortcut> {
+    use display_core::ChordKey;
+    let key = match chord.key {
+        ChordKey::PageUp => "pageup",
+        ChordKey::PageDown => "pagedown",
+        ChordKey::Home => "home",
+        ChordKey::F14 => "f14",
+        ChordKey::F15 => "f15",
+    };
+    let mut text = String::new();
+    for (set, name) in [(chord.ctrl, "ctrl"), (chord.shift, "shift"), (chord.alt, "alt")] {
+        if set {
+            text.push_str(name);
+            text.push('+');
+        }
+    }
+    text.push_str(key);
+    text.parse().ok()
+}
+
 /// Apply a named profile (or the reserved `primary` toggle). Shared by the
 /// CLI, the stdin commands and the hotkey thread so all three behave alike.
 /// Reads settings fresh every time: another process may have saved one.
@@ -1258,7 +1280,7 @@ fn init() -> State {
     // Chord rows start from the effective binding (saved text if it parses,
     // else the default) so the UI never shows a chord that is not in force.
     let mut hotkeys = settings.hotkeys.clone();
-    let chord_edits: Vec<(String, rune::TextEdit)> = hotkey_bindings(&settings)
+    let chord_recorders: Vec<(String, rune_kit::ShortcutRecorderState)> = hotkey_bindings(&settings)
         .into_iter()
         .map(|(name, chord)| {
             let text = hotkeys
@@ -1267,7 +1289,8 @@ fn init() -> State {
                 .cloned()
                 .unwrap_or_else(|| chord.to_string());
             hotkeys.insert(name.clone(), text.clone());
-            (name, rune::TextEdit::new(&text))
+            let shortcut = display_core::parse_chord(&text).and_then(|c| rune_shortcut(&c));
+            (name, rune_kit::ShortcutRecorderState::new(shortcut))
         })
         .collect();
     State {
@@ -1294,7 +1317,7 @@ fn init() -> State {
         apply_msg: String::new(),
         hotkey_status: String::new(),
         hotkeys,
-        chord_edits,
+        chord_recorders,
         hotkey_msg: String::new(),
         sleep,
         sleep_original: sleep.map(|s| s.standby_min),
@@ -1542,48 +1565,45 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
 
     let chord_rows: Vec<El> = s
-        .chord_edits
+        .chord_recorders
         .iter()
         .enumerate()
-        .map(|(i, (name, edit))| {
-            let save_name = name.clone();
+        .map(|(i, (name, recorder))| {
+            let change_name = name.clone();
             field(
                 name,
                 &t,
-                row()
-                    .gap(space::S2)
-                    .child(
-                        rune::text_input(edit, type_::BODY)
-                            .key(format!("chord-edit-{i}"))
-                            // The visible field label is drawn by `field`, not
-                            // associated with the input; name it for a screen reader.
-                            .label(format!("{name} hotkey"))
-                            .single_line()
-                            .w(200.0)
-                            .on_edit(move |s: &mut State| &mut s.chord_edits[i].1),
-                    )
-                    .child(button(
-                        format!("chord-save-{i}"),
-                        "Save",
-                        t,
-                        move |s, _| {
-                            let text = s.chord_edits[i].1.text.clone();
-                            match display_core::parse_chord(&text) {
-                                Some(chord) => {
-                                    s.hotkeys.insert(save_name.clone(), chord.to_string());
-                                    save_settings(s);
-                                    s.hotkey_msg = format!(
-                                        "{save_name}: {chord} saved; restart Sudare to re-register"
-                                    );
-                                }
-                                None => {
-                                    s.hotkey_msg = format!(
-                                        "{save_name}: bad chord {text:?} (modifier + pgup/pgdn/home/f14/f15)"
-                                    );
-                                }
-                            }
-                        },
-                    )),
+                rune_kit::ShortcutRecorder::new(
+                    format!("chord-edit-{i}"),
+                    recorder,
+                    move |s: &mut State| &mut s.chord_recorders[i].1,
+                )
+                .label(format!("{name} hotkey"))
+                .width(200.0)
+                .on_change(move |s: &mut State, shortcut: Option<&rune::Shortcut>, _tx: &mut Tx| {
+                    let Some(shortcut) = shortcut else {
+                        // Cleared: drop the override and keep the default binding.
+                        s.hotkeys.remove(&change_name);
+                        save_settings(s);
+                        s.hotkey_msg = format!("{change_name}: cleared, using the default");
+                        return Ok(());
+                    };
+                    let text = shortcut.to_string();
+                    match display_core::parse_chord(&text) {
+                        Some(chord) => {
+                            s.hotkeys.insert(change_name.clone(), chord.to_string());
+                            save_settings(s);
+                            s.hotkey_msg = format!(
+                                "{change_name}: {chord} saved; restart Sudare to re-register"
+                            );
+                            Ok(())
+                        }
+                        None => Err(rune::ShortcutError::InvalidAccelerator(format!(
+                            "{text}: use ctrl/shift/alt + pgup/pgdn/home/f14/f15"
+                        ))),
+                    }
+                })
+                .build(&k),
             )
         })
         .collect();
