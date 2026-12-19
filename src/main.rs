@@ -880,17 +880,23 @@ fn apply_profile_ui(s: &mut State, tx: &mut Tx, idx: usize) {
         deadline: tx.clock() + CONFIRM_SECS as f64,
         left: CONFIRM_SECS,
     });
+    // A pending revert is unsaved work: mark the window edited until it is
+    // kept or reverted (visible as the taskbar dot on Windows).
+    tx.set_document_edited(true);
     tx.wake_after(std::time::Duration::from_secs(1));
 }
 
 fn keep_profile(s: &mut State, tx: &mut Tx) {
     if let Some(c) = s.confirm.take() {
+        // The revert is settled: drop the taskbar "edited" dot.
+        tx.set_document_edited(false);
         notify(s, tx, format!("profile {} kept", c.name), false);
     }
 }
 
 fn revert_profile(s: &mut State, tx: &mut Tx) {
     let Some(c) = s.confirm.take() else { return };
+    tx.set_document_edited(false);
     let out = apply_profile_to(&s.monitors, &c.before);
     notify(s, tx, format!("profile {} reverted: {}", c.name, profile_summary(&out)), false);
 }
@@ -979,6 +985,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     let (wake, redraw, revert) = confirm_step(deadline, t, shown);
     if revert {
         s.confirm = None;
+        tx.set_document_edited(false);
         let out = apply_profile_to(&monitors(), &before);
         notify(s, tx, format!("profile {name} not kept, reverted: {}", profile_summary(&out)), false);
         return true;
@@ -2252,15 +2259,49 @@ fn tray_icon() -> TrayIcon {
     TrayIcon::rgba(SIZE, SIZE, icon::mark_rgba(SIZE))
 }
 
-fn tray_menu(show_on_change: bool, login_on: bool, pinned: bool) -> Vec<TrayItem> {
-    vec![
+/// The tray menu for the current state. `pending` is the profile name of a
+/// revert waiting to be kept, which adds its own Keep/Revert entries.
+fn tray_menu(
+    profiles_names: &[String],
+    show_on_change: bool,
+    login_on: bool,
+    pinned: bool,
+    pending: Option<&str>,
+) -> Vec<TrayItem> {
+    let mut profiles: Vec<TrayItem> = profiles_names
+        .iter()
+        .map(|name| TrayItem::action(format!("profile:{name}"), name.clone()))
+        .collect();
+    if profiles.is_empty() {
+        profiles.push(TrayItem::action("profile:none", "No saved profiles"));
+    }
+    let mut menu = vec![
         TrayItem::action("open", "Open Window"),
+        TrayItem::submenu("Profiles", profiles),
+    ];
+    if let Some(name) = pending {
+        menu.push(TrayItem::Separator);
+        menu.push(TrayItem::action("keep", format!("Keep {name}")));
+        menu.push(TrayItem::action("revert", format!("Revert {name}")));
+    }
+    menu.extend([
+        TrayItem::Separator,
         TrayItem::check("displaychange", "Show UI on display change", show_on_change),
         TrayItem::check("pin", "Pin window on top", pinned),
         TrayItem::check("autostart", "Start at login", login_on),
         TrayItem::Separator,
         TrayItem::action("quit", "Quit"),
-    ]
+    ]);
+    menu
+}
+
+/// The tooltip doubles as a status line: a pending revert is the state that
+/// matters when the window is hidden.
+fn tray_tooltip(pending: Option<&str>) -> String {
+    match pending {
+        Some(name) => format!("Sudare - {name} applied, waiting to be kept"),
+        None => "Sudare - click to open".to_string(),
+    }
 }
 
 /// Shown in the window header and by `--version`, from the one place a
@@ -2663,9 +2704,41 @@ fn main() {
             (st.show_ui_on_monitor_change, rune::login_item_status().is_enabled())
         };
         let init_pinned = settings::load().0.pinned_window;
+        let init_profiles: Vec<String> = settings::load().0.profiles.keys().cloned().collect();
+        // The profile of a pending revert, mirrored for the tray. Only tray
+        // events update it; a keep done in the window leaves it stale until
+        // the next event, and the stale Keep/Revert entries are then no-ops.
+        let pending: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let pending_now = {
+            let pending = pending.clone();
+            move || pending.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        };
+        let refresh = {
+            let slot = slot.clone();
+            let pending_now = pending_now.clone();
+            move || {
+                let login = rune::login_item_status().is_enabled();
+                let (st, _) = settings::load();
+                let pending = pending_now();
+                if let Ok(guard) = slot.lock() {
+                    if let Some(tray) = guard.as_ref() {
+                        let names: Vec<String> = st.profiles.keys().cloned().collect();
+                        let _ = tray.set_menu(tray_menu(
+                            &names,
+                            st.show_ui_on_monitor_change,
+                            login,
+                            st.pinned_window,
+                            pending.as_deref(),
+                        ));
+                        tray.set_tooltip(tray_tooltip(pending.as_deref()));
+                    }
+                }
+            }
+        };
         let spec = TraySpec::new(APP_ID, "Sudare", tray_icon())
-            .tooltip("Sudare — click to open")
-            .menu(tray_menu(init_show, init_login, init_pinned));
+            .tooltip(tray_tooltip(None))
+            .menu(tray_menu(&init_profiles, init_show, init_login, init_pinned, None));
         match Tray::new(spec, move |event| match event {
             TrayEvent::Activate { token } => {
                 if let Some(token) = token {
@@ -2676,23 +2749,48 @@ fn main() {
             }
             TrayEvent::Menu(id) => match id.as_str() {
                 "open" => tray_app.open(),
+                // Applying from the tray goes through the window's own path so
+                // the revert timer is armed in state: update, then show it.
+                name if name.starts_with("profile:") => {
+                    let name = name["profile:".len()..].to_string();
+                    if name == "none" {
+                        return;
+                    }
+                    let idx = settings::load()
+                        .0
+                        .profiles
+                        .keys()
+                        .position(|k| *k == name);
+                    if let Some(idx) = idx {
+                        tray_app.update(move |s, tx| apply_profile_ui(s, tx, idx));
+                        if let Ok(mut g) = pending.lock() {
+                            *g = Some(name);
+                        }
+                        tray_app.show();
+                        refresh();
+                    }
+                }
+                "keep" => {
+                    tray_app.update(|s, tx| keep_profile(s, tx));
+                    if let Ok(mut g) = pending.lock() {
+                        *g = None;
+                    }
+                    refresh();
+                }
+                "revert" => {
+                    tray_app.update(|s, tx| revert_profile(s, tx));
+                    if let Ok(mut g) = pending.lock() {
+                        *g = None;
+                    }
+                    refresh();
+                }
                 "displaychange" => {
-                    let next_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    let next_in = next_flag.clone();
-                    tray_app.update(move |s, _| {
+                    tray_app.update(|s, _| {
                         s.show_on_change = !s.show_on_change;
-                        next_in.store(s.show_on_change, std::sync::atomic::Ordering::Relaxed);
                         // Persist to the new settings location only (legacy is read-fallback).
                         save_settings(s);
                     });
-                    let next = next_flag.load(std::sync::atomic::Ordering::Relaxed);
-                    if let Ok(guard) = slot.lock() {
-                        if let Some(tray) = guard.as_ref() {
-                            let login = rune::login_item_status().is_enabled();
-                            let pinned = settings::load().0.pinned_window;
-                            let _ = tray.set_menu(tray_menu(next, login, pinned));
-                        }
-                    }
+                    refresh();
                 }
                 "pin" => {
                     let next_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2704,13 +2802,7 @@ fn main() {
                     });
                     let next = next_flag.load(std::sync::atomic::Ordering::Relaxed);
                     set_pinned(next);
-                    if let Ok(guard) = slot.lock() {
-                        if let Some(tray) = guard.as_ref() {
-                            let login = rune::login_item_status().is_enabled();
-                            let show = settings::load().0.show_ui_on_monitor_change;
-                            let _ = tray.set_menu(tray_menu(show, login, next));
-                        }
-                    }
+                    refresh();
                 }
                 "autostart" => {
                     let on = rune::login_item_status().is_enabled();
@@ -3142,7 +3234,39 @@ fn apply_scale(arg: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{confirm_step, hotkey_bindings, parse_mode, scale_step_for};
+    use super::{confirm_step, hotkey_bindings, parse_mode, scale_step_for, tray_menu, tray_tooltip};
+
+    #[test]
+    fn tray_menu_lists_profiles_and_only_offers_keep_when_pending() {
+        use rune::TrayItem;
+        let names = vec!["gaming".to_string(), "office".to_string()];
+        // Flattens the menu, descending into submenus: profile entries live
+        // inside the Profiles submenu.
+        fn ids(items: Vec<TrayItem>) -> Vec<String> {
+            let mut out = Vec::new();
+            for item in items {
+                match item {
+                    TrayItem::Action { id, .. } => out.push(id),
+                    TrayItem::Submenu { items, .. } => out.extend(ids(items)),
+                    _ => {}
+                }
+            }
+            out
+        }
+        let idle = ids(tray_menu(&names, false, false, false, None));
+        assert!(idle.contains(&"profile:gaming".to_string()));
+        assert!(!idle.contains(&"keep".to_string()));
+
+        let pending = ids(tray_menu(&names, false, false, false, Some("gaming")));
+        assert!(pending.contains(&"keep".to_string()));
+        assert!(pending.contains(&"revert".to_string()));
+
+        // No profiles: the submenu still exists, with a placeholder entry.
+        let empty = ids(tray_menu(&[], false, false, false, None));
+        assert!(empty.contains(&"profile:none".to_string()));
+        assert_eq!(tray_tooltip(Some("gaming")), "Sudare - gaming applied, waiting to be kept");
+        assert_eq!(tray_tooltip(None), "Sudare - click to open");
+    }
 
     #[test]
     fn parse_mode_accepts_wxh_hz_and_rejects_junk() {
