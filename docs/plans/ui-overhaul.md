@@ -215,6 +215,24 @@ same time; the stdin command surface (`status`, `profile ...`) should not change
 
 ## Phase 3 - navigation and layout
 
+**Partly landed 2026-12-18.** Done: the content column is split into seven
+tab groups (Displays, Picture, Profiles, Hotkeys, Sleep, Audio, Appearance) behind
+a kit `SegmentedControl` (`as_tabs`, `fit`), with the selection remembered in
+`State.section`; mode rides on the Displays tab and Appearance carries the theme,
+accent, pin and autostart. The content viewport is wrapped in
+`rune_kit::scroll_bar`, the Details toggle is a `Collapsible`, monitor rows are
+`ListRow`s with a selected state and an HDR accessory, and `--snap-all` now
+renders one scene per tab.
+
+Skipped, with reasons: the mode list stays an inline expander (a
+`Select`/`PopupList` needs overlay state threaded through the view for an
+enumeration of a handful of modes); profiles stay buttons (a per-row `Menu` or
+`SortableList` is its own interaction rewrite, and display reordering is still
+move-up/down); `clip_fade` does not exist on `El` at the pinned Rune rev, and
+`backdrop_blur` exists only on overlay widgets there, so the footer action bar
+stays a plain pinned row - it already sits outside the scroll area, which is
+what keeps Apply/Confirm/Restore reachable.
+
 - Split the column into sections reached by a `SegmentedControl` or
   `shell::TabStrip`: Displays, Picture, Profiles, Hotkeys, Sleep, Audio,
   Appearance (theme/accent/pin/autostart). Remembers the last section in state
