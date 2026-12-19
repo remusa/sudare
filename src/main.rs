@@ -136,12 +136,24 @@ struct State {
     drag: Option<DragState>,
     /// Transient feedback for the last action, shown above the content.
     toast: Option<Toast>,
+    /// Risky action awaiting a dialog's confirmation.
+    pending_action: Option<PendingAction>,
     /// Open state of the mode select popup.
     mode_select: rune_kit::SelectState,
     /// Drag/reorder state of the display list.
     display_sort: rune_kit::SortableState,
     /// Diagnostics block expanded (hidden by default).
     details_open: bool,
+}
+
+/// Something that can hurt (blank the screen, quit with a revert pending)
+/// and so asks in a dialog first.
+#[derive(Clone, PartialEq, Eq)]
+enum PendingAction {
+    /// Turn HDR on/off on this monitor id.
+    Hdr { id: String, enable: bool },
+    /// Quit while a profile apply is still waiting to be kept.
+    QuitWithConfirm,
 }
 
 /// A profile apply waiting for the user to keep it.
@@ -1308,6 +1320,7 @@ fn init() -> State {
         profiles,
         drag: None,
         toast: None,
+        pending_action: None,
         mode_select: rune_kit::SelectState::default(),
         display_sort: rune_kit::SortableState::default(),
         details_open: false,
@@ -1426,7 +1439,7 @@ fn slider(key: &str, knob: Knob, value: Option<u32>, max: u32, k: &rune_kit::Kit
 
 /// [`slider`] at an explicit width, for rows that share space with buttons.
 fn slider_w(key: &str, knob: Knob, value: Option<u32>, max: u32, k: &rune_kit::Kit, w: f32) -> El {
-    rune_kit::Slider::new(format!("{key}-track"), value.unwrap_or(0) as f32)
+    let slider = rune_kit::Slider::new(format!("{key}-track"), value.unwrap_or(0) as f32)
         .range(0.0..=max as f32)
         .step(1.0)
         .knobless()
@@ -1461,7 +1474,13 @@ fn slider_w(key: &str, knob: Knob, value: Option<u32>, max: u32, k: &rune_kit::K
         // A cancelled drag (Escape, lost pointer) restores the old value; it
         // must not write that restored value to the hardware.
         .on_cancel_tx(|s: &mut State, _tx: &mut Tx| s.drag = None)
-        .build(k)
+        .build(k);
+    if value.is_none() {
+        // A tooltip says why it does nothing; the row still shows the slider
+        // so the layout does not jump between monitors.
+        return slider.help("This monitor reports no DDC/CI control for this setting");
+    }
+    slider
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -1612,7 +1631,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             )
             .child(
                 text(match &s.confirm {
-                    Some(c) => format!("keep {}? revert in {}s", c.name, c.left),
+                    // The countdown itself lives in the confirm toast.
+                    Some(c) => format!("keeping {}? see the countdown below", c.name),
                     None if s.profiles.is_empty() => "no saved profiles".to_string(),
                     None => String::new(),
                 })
@@ -1777,24 +1797,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             Err(e) => s.apply_msg = e,
                         }
                     }))
+                    // HDR can blank the screen on some panels: ask in a dialog.
                     .child(button("toggle-hdr", "HDR", t, |s, _| {
                         let Some(m) = s.monitors.get(s.selected) else { return };
-                        let id = m.id.clone();
-                        let enable = !m.hdr.unwrap_or(false);
-                        match set_hdr(&id, enable) {
-                            Ok(()) => {
-                                s.apply_msg =
-                                    format!("HDR {} on {id}", if enable { "on" } else { "off" });
-                                if fixture_enabled() {
-                                    if let Some(m) = s.monitors.get_mut(s.selected) {
-                                        m.hdr = Some(enable);
-                                    }
-                                } else {
-                                    s.monitors = monitors();
-                                }
-                            }
-                            Err(e) => s.apply_msg = e,
-                        }
+                        s.pending_action = Some(PendingAction::Hdr {
+                            id: m.id.clone(),
+                            enable: !m.hdr.unwrap_or(false),
+                        });
                     })),
             ]
             .into_iter()
@@ -1805,11 +1814,25 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .wrap()])
             .collect(),
         );
+    // A monitor with none of the three controls gets one explanation instead
+    // of three bare sliders.
+    let no_ddc = s.brightness.is_none() && s.contrast.is_none() && s.volume.is_none();
     let picture_section = section(
             "picture",
             "Picture (DDC/CI)",
             &t,
             vec![
+                no_ddc
+                    .then(|| {
+                        rune_kit::Callout::warning()
+                            .title("No DDC/CI controls")
+                            .description(
+                                "This monitor reports none of brightness, contrast or volume. \
+                                 Some panels need DDC/CI enabled in their own menu.",
+                            )
+                            .build(&k)
+                    })
+                    .unwrap_or_else(|| el().h(0.0)),
                 field(
                     "brightness",
                     &t,
@@ -2070,27 +2093,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ),
         )
         .child(section_nav)
-        .children(s.toast.as_ref().map(|toast| {
-            row()
-                .key("toast")
-                .w_full()
-                .px(space::S3)
-                .py(space::S2)
-                .radius(radius::MD)
-                .gap(space::S2)
-                .center_y()
-                .fill(if toast.error { t.card } else { t.card })
-                .border(1.0, if toast.error { t.indicator } else { t.card_border })
-                .child(
-                    text(toast.msg.clone())
-                        .key("toast-msg")
-                        .font(type_::LABEL)
-                        .color(if toast.error { t.indicator } else { t.text })
-                        .wrap(),
-                )
-                .child(rune::spacer())
-                .child(button("toast-dismiss", "dismiss", t, |s, _| s.toast = None))
-        }))
         .child(content)
         .child(
             // Footer: always reachable, outside the scroll area.
@@ -2103,8 +2105,103 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     note_display_change(s);
                 }))
                 .child(rune::spacer())
-                .child(button("quit", "Quit", t, |_, tx| tx.quit())),
+                // A pending revert is lost by quitting: ask before dropping it.
+                .child(button("quit", "Quit", t, |s, tx| {
+                    if s.confirm.is_some() {
+                        s.pending_action = Some(PendingAction::QuitWithConfirm);
+                    } else {
+                        tx.quit();
+                    }
+                })),
         );
+
+    // The revert countdown rides in a toast (progress bar = fraction left),
+    // with keep/revert right there; a plain message toast sits under it.
+    let mut toasts: Vec<El> = Vec::new();
+    if let Some(c) = &s.confirm {
+        // `left` is refreshed by poll once a second (the same tick that
+        // drives the countdown text), so the bar steps, it does not glide.
+        toasts.push(
+            rune_kit::Toast::new("confirm-toast", format!("Keep {}?", c.name))
+                .description(format!("reverts in {}s", c.left))
+                .progress(1.0 - (c.left as f64 / CONFIRM_SECS as f64) as f32)
+                .progress_color(t.indicator)
+                .action(&k, "keep", true, |s, tx| keep_profile(s, tx))
+                .action(&k, "revert", false, |s, tx| revert_profile(s, tx))
+                .build(&k),
+        );
+    }
+    if let Some(toast) = &s.toast {
+        toasts.push(
+            rune_kit::Toast::new("toast", toast.msg.clone())
+                .description(if toast.error { "failed" } else { "" })
+                .closable()
+                .on_close(|s: &mut State| s.toast = None)
+                .build(&k),
+        );
+    }
+    if !toasts.is_empty() {
+        overlays.push(
+            toasts
+                .into_iter()
+                .fold(rune_kit::ToastRegion::new(), |region, toast| region.toast(toast))
+                .build(&k),
+        );
+    }
+    if let Some(action) = s.pending_action.clone() {
+        let (title, body, done) = match &action {
+            PendingAction::Hdr { id, enable } => (
+                format!("Turn HDR {}?", if *enable { "on" } else { "off" }),
+                format!("{id} may blank for a moment while it switches."),
+                "Turn it ".to_string() + if *enable { "on" } else { "off" },
+            ),
+            PendingAction::QuitWithConfirm => (
+                "Quit?".to_string(),
+                "A profile change is waiting to be kept; quitting drops the revert."
+                    .to_string(),
+                "Quit anyway".to_string(),
+            ),
+        };
+        let confirm_action = action.clone();
+        rune_kit::Dialog::new("confirm-dialog", title)
+            .open(true)
+            .description(body)
+            .child(
+                row()
+                    .gap(space::S2)
+                    .justify_end()
+                    .w_full()
+                    .child(button("confirm-cancel", "Cancel", t, |s, _| s.pending_action = None))
+                    .child(button("confirm-go", &done, t, move |s, tx| {
+                        s.pending_action = None;
+                        match confirm_action.clone() {
+                            PendingAction::Hdr { id, enable } => match set_hdr(&id, enable) {
+                                Ok(()) => {
+                                    s.apply_msg = format!(
+                                        "HDR {} on {id}",
+                                        if enable { "on" } else { "off" }
+                                    );
+                                    if fixture_enabled() {
+                                        if let Some(m) =
+                                            s.monitors.iter_mut().find(|m| m.id == id)
+                                        {
+                                            m.hdr = Some(enable);
+                                        }
+                                    } else {
+                                        s.monitors = monitors();
+                                    }
+                                }
+                                Err(e) => s.apply_msg = e,
+                            },
+                            PendingAction::QuitWithConfirm => tx.quit(),
+                        }
+                    })),
+            )
+            .on_close(|s: &mut State| s.pending_action = None)
+            // Hug the content instead of filling the window.
+            .fit()
+            .build(&k, &mut overlays);
+    }
 
     rune_kit::root(window, overlays)
 }
@@ -2151,6 +2248,33 @@ const SCENES: &[(&str, fn(&mut State))] = &[
     ("sleep", |s| s.section = 4),
     ("audio", |s| s.section = 5),
     ("appearance", |s| s.section = 6),
+    // Feedback states: a revert countdown, a message toast, a risky-action dialog.
+    ("confirm", |s| {
+        s.section = 2;
+        s.confirm = Some(Confirm {
+            name: "gaming".into(),
+            before: display_core::Profile {
+                name: "before".into(),
+                ignore_missing: false,
+                audio: Vec::new(),
+                monitors: Vec::new(),
+            },
+            deadline: CONFIRM_SECS as f64,
+            left: CONFIRM_SECS,
+        });
+    }),
+    ("toast", |s| {
+        s.toast = Some(Toast {
+            msg: "profile gaming: 2 ok".into(),
+            error: false,
+            until: None,
+            life: 4.0,
+        });
+    }),
+    ("dialog", |s| {
+        s.section = 0;
+        s.pending_action = Some(PendingAction::Hdr { id: "\\.\\DISPLAY1".into(), enable: true });
+    }),
 ];
 
 fn scene_main(s: &mut State) {
