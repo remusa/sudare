@@ -94,6 +94,10 @@ struct State {
     accent: usize,
     /// Snap animations instead of moving them.
     reduce_motion: bool,
+    /// Endpoint ids, most preferred first (drives the audio list and its sort).
+    audio_order: Vec<String>,
+    /// Drag state of the audio preference list.
+    audio_sort: rune_kit::SortableState,
     /// Selected section tab (remembered while the window hides, not persisted).
     section: usize,
     /// Popup dismiss only fires after the window has actually had focus once.
@@ -356,14 +360,34 @@ fn endpoint_name(list: &[display_core::AudioEndpoint], id: &str) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
-/// One line per endpoint, available ones first, the default marked. A profile
+/// Endpoints in the saved preference order; anything not named there follows,
+/// available first then by name. Same order in the UI, the CLI and JSON.
+fn ordered_audio_endpoints() -> Vec<display_core::AudioEndpoint> {
+    let mut list = audio_endpoints();
+    sort_audio_by_preference(&mut list, &settings::load().0.audio_order);
+    list
+}
+
+/// Saved ids first, in their saved order; the rest follow available-first by
+/// name. Pure so the fallback can be tested without hardware or settings.
+fn sort_audio_by_preference(
+    list: &mut [display_core::AudioEndpoint],
+    order: &[String],
+) {
+    list.sort_by_key(|e| {
+        (
+            order.iter().position(|id| id == &e.id).unwrap_or(usize::MAX),
+            !e.available,
+            e.name.to_lowercase(),
+        )
+    });
+}
+
+/// One line per endpoint, in preference order, the default marked. A profile
 /// may still reference an unavailable endpoint (a TV that is off).
 fn audio_lines() -> Vec<String> {
-    let list = audio_endpoints();
     let cur = default_audio();
-    let mut sorted = list.clone();
-    sorted.sort_by_key(|e| (!e.available, e.name.to_lowercase()));
-    sorted
+    ordered_audio_endpoints()
         .iter()
         .map(|e| {
             format!(
@@ -382,8 +406,7 @@ fn audio_lines() -> Vec<String> {
 fn audio_json() -> serde_json::Value {
     let cur = default_audio();
     let cur_id = cur.clone();
-    let mut sorted = audio_endpoints();
-    sorted.sort_by_key(|e| (!e.available, e.name.to_lowercase()));
+    let sorted = ordered_audio_endpoints();
     serde_json::json!({
         "default": cur,
         "endpoints": sorted
@@ -788,6 +811,7 @@ fn save_settings(s: &State) {
     cur.theme = s.theme;
     cur.accent = s.accent;
     cur.reduce_motion = s.reduce_motion;
+    cur.audio_order = s.audio_order.clone();
     if let Err(e) = settings::save(&cur) {
         log_error!("saving settings: {e}");
         eprintln!("sudare: saving settings: {e}");
@@ -881,37 +905,6 @@ fn profile_summary(out: &[(String, Result<(), String>)]) -> String {
     }
 }
 
-/// Switch to the next available playback endpoint (the UI's only audio
-/// action: the full list belongs to the CLI, where profiles are edited).
-fn cycle_audio(s: &mut State) {
-    let avail: Vec<String> = s
-        .audio_endpoints
-        .iter()
-        .filter(|e| e.available)
-        .map(|e| e.id.clone())
-        .collect();
-    if avail.is_empty() {
-        s.apply_msg = "audio: no available output".to_string();
-        return;
-    }
-    let cur = s.audio_default.as_deref();
-    let i = avail
-        .iter()
-        .position(|id| Some(id.as_str()) == cur)
-        .map(|i| (i + 1) % avail.len())
-        .unwrap_or(0);
-    match set_default_audio(&avail[i]) {
-        Ok(()) => {
-            s.audio_endpoints = audio_endpoints();
-            s.audio_default = default_audio();
-            s.apply_msg = format!(
-                "audio: {}",
-                endpoint_name(&s.audio_endpoints, &avail[i])
-            );
-        }
-        Err(e) => s.apply_msg = format!("audio: {e}"),
-    }
-}
 
 /// Apply a saved profile from the window and arm the revert timer. Scripted
 /// applies (CLI, stdin) stay auto-confirmed: a prompt would hang a pipeline.
@@ -1380,6 +1373,8 @@ fn init() -> State {
         theme: settings.theme,
         accent: settings.accent,
         reduce_motion: settings.reduce_motion,
+        audio_order: settings.audio_order,
+        audio_sort: rune_kit::SortableState::default(),
         section: 0,
         had_focus: false,
         monitors,
@@ -2015,26 +2010,90 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .wrap(),
             ],
         );
+    // Every playback endpoint, in the user's preference order: drag (or
+    // keyboard reorder) on the grip persists it, pressing a row switches to it.
+    let audio_default = s.audio_default.clone();
+    let audio_items: Vec<rune_kit::SortableItem> = ordered_audio_endpoints()
+        .into_iter()
+        .enumerate()
+        .map(|(i, endpoint)| {
+            let is_default = Some(&endpoint.id) == audio_default.as_ref();
+            let label = format!(
+                "{}{}{}",
+                endpoint.name,
+                if is_default { "  (default)" } else { "" },
+                if endpoint.available { "" } else { "  (unavailable)" }
+            );
+            let id = endpoint.id.clone();
+            let available = endpoint.available;
+            let list_row = rune_kit::ListRow::new(label.clone())
+                .key(format!("audio-{i}"))
+                .selected(is_default)
+                .on_press(move |s: &mut State, _tx: &mut Tx| {
+                    if !available {
+                        s.apply_msg = format!("{} is not available", endpoint_name(&s.audio_endpoints, &id));
+                        return;
+                    }
+                    match set_audio_now(&id) {
+                        Ok(msg) => {
+                            s.apply_msg = msg;
+                            s.audio_default = default_audio();
+                            s.audio_endpoints = audio_endpoints();
+                        }
+                        Err(e) => s.apply_msg = e,
+                    }
+                })
+                .build(&k);
+            rune_kit::SortableItem::with_handle(endpoint.id, label, move |handle| {
+                row().gap(space::S1).center_y()
+                    .child(handle.bind(
+                        text("\u{283f}").font(type_::LABEL).color(t.text_secondary).px(space::S1),
+                    ))
+                    .child(list_row)
+            })
+        })
+        .collect();
+    let audio_list = rune_kit::SortableList::new("audio-order")
+        .items(audio_items)
+        .scrollable(false)
+        .state(&s.audio_sort, |s: &mut State| &mut s.audio_sort)
+        .on_move(|s: &mut State, mv: rune_kit::SortableMove| {
+            if mv.is_noop() {
+                return;
+            }
+            let mut ids: Vec<String> = ordered_audio_endpoints().into_iter().map(|e| e.id).collect();
+            if mv.from_index >= ids.len() {
+                return;
+            }
+            let id = ids.remove(mv.from_index);
+            let to = mv.to_index.min(ids.len());
+            ids.insert(to, id);
+            s.audio_order = ids.clone();
+            let mut st = settings::load().0;
+            st.audio_order = ids;
+            if let Err(e) = settings::save(&st) {
+                log_error!("saving audio order: {e}");
+            }
+        })
+        .build(&k);
     let audio_section = section(
             "audio",
             "Audio",
             &t,
-            vec![field(
-                "output",
-                &t,
-                row()
-                    .gap(space::S2)
-                    .child(
-                        text(match &s.audio_default {
-                            Some(id) => endpoint_name(&s.audio_endpoints, id),
-                            None => "unknown".to_string(),
-                        })
-                        .key("audio")
-                        .font(type_::BODY)
-                        .color(t.text_secondary),
-                    )
-                    .child(button("audio-next", "next output", t, |s, _| cycle_audio(s))),
-            )],
+            vec![
+                field(
+                    "output",
+                    &t,
+                    text(match &s.audio_default {
+                        Some(id) => endpoint_name(&s.audio_endpoints, id),
+                        None => "unknown".to_string(),
+                    })
+                    .key("audio")
+                    .font(type_::BODY)
+                    .color(t.text_secondary),
+                ),
+                audio_list,
+            ],
         );
     let profiles_section = section("profiles", "Profiles", &t, profile_rows);
     let hotkeys_section = 
@@ -3303,7 +3362,33 @@ fn apply_scale(arg: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{confirm_step, hotkey_bindings, parse_mode, scale_step_for, tray_menu, tray_tooltip};
+    use super::{
+        confirm_step, hotkey_bindings, parse_mode, scale_step_for, sort_audio_by_preference,
+        tray_menu, tray_tooltip,
+    };
+
+    #[test]
+    fn audio_preference_orders_saved_ids_then_available_then_name() {
+        let ep = |id: &str, name: &str, available: bool| display_core::AudioEndpoint {
+            id: id.into(),
+            name: name.into(),
+            available,
+        };
+        let mut list = vec![
+            ep("c", "Zeta", true),
+            ep("a", "Alpha", true),
+            ep("b", "Beta", false),
+        ];
+        // Saved order wins over availability and name.
+        sort_audio_by_preference(&mut list, &["b".into(), "c".into()]);
+        let ids: Vec<&str> = list.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["b", "c", "a"]);
+
+        // Nothing saved: available first, then by name.
+        sort_audio_by_preference(&mut list, &[]);
+        let ids: Vec<&str> = list.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["a", "c", "b"]);
+    }
 
     #[test]
     fn tray_menu_lists_profiles_and_only_offers_keep_when_pending() {
