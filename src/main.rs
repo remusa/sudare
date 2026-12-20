@@ -179,13 +179,20 @@ struct Toast {
     life: f64,
 }
 
-/// A slider gesture in flight. The shown value follows the pointer; the
-/// hardware write happens once, on release, off the UI thread.
+/// A slider gesture in flight. The shown value follows the pointer; live
+/// writes are throttled and each runs on a worker thread, so the knob never
+/// waits for DDC.
 #[derive(Clone, Copy)]
 struct DragState {
     knob: Knob,
     value: u32,
+    /// `Tx::clock()` seconds of the last queued live write.
+    last: f64,
 }
+
+/// Shortest gap between two live writes of one drag. Same order as the old
+/// app's 100 ms slider throttle; the write itself runs off the UI thread.
+const LIVE_WRITE_SECS: f64 = 0.1;
 
 /// How long the window has to sit still before its placement is written.
 const PLACEMENT_SETTLE_SECS: f64 = 1.0;
@@ -661,6 +668,9 @@ static DDC_RESULT: Mutex<Option<(u64, Knob, u32, Result<(), String>)>> = Mutex::
 static DDC_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Latest queued write; older results are ignored when they land late.
 static DDC_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Serializes the hardware writes: two DDC writes to one bus at once is how
+/// a monitor gets stuck reporting a stale value.
+static DDC_LOCK: Mutex<()> = Mutex::new(());
 
 fn commit_knob(s: &mut State, knob: Knob, value: u32, tx: &mut Tx) {
     use std::sync::atomic::Ordering;
@@ -693,6 +703,13 @@ fn commit_knob(s: &mut State, knob: Knob, value: u32, tx: &mut Tx) {
     let seq = DDC_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     DDC_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
     std::thread::spawn(move || {
+        // One DDC write at a time (it is a slow shared bus), and a write that
+        // a newer drag already superseded is dropped instead of landing late.
+        let _guard = DDC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if seq != DDC_GEN.load(Ordering::SeqCst) {
+            DDC_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
         let result = match knob {
             Knob::Brightness => set_brightness(&id, value),
             Knob::Contrast => set_contrast(&id, value),
@@ -1495,10 +1512,9 @@ fn toggle(
         )
 }
 
-/// A horizontal 0..=max slider on the kit's accessible slider. Dragging moves
-/// only the shown value; the release commits it. A DDC write takes tens of
-/// milliseconds and blocks the UI thread, so writing during the drag is what
-/// made the knob trail the cursor - one write on release is the whole point.
+/// A horizontal 0..=max slider on the kit's accessible slider. The shown value
+/// follows the pointer on every move; hardware writes are throttled during the
+/// drag and always happen once on release, each off the UI thread.
 fn slider(key: &str, knob: Knob, value: Option<u32>, max: u32, k: &rune_kit::Kit) -> El {
     slider_w(key, knob, value, max, k, 200.0)
 }
@@ -1519,11 +1535,19 @@ fn slider_w(key: &str, knob: Knob, value: Option<u32>, max: u32, k: &rune_kit::K
         )
         .on_change_tx(move |s: &mut State, v: f32, done: bool, tx: &mut Tx| {
             let v = v.round() as u32;
-            // Every move updates the shown value, so it tracks the pointer
-            // with no hardware round trip in between.
-            s.drag = Some(DragState { knob, value: v });
             if done {
                 s.drag = None;
+                commit_knob(s, knob, v, tx);
+                return;
+            }
+            // Live apply, like the pointer: at most one queued write per
+            // LIVE_WRITE_SECS. The write is on a worker thread, so this never
+            // holds up the knob.
+            let now = tx.clock();
+            let last = s.drag.map_or(now, |ds| ds.last);
+            let due = now - last >= LIVE_WRITE_SECS;
+            s.drag = Some(DragState { knob, value: v, last: if due { now } else { last } });
+            if due {
                 commit_knob(s, knob, v, tx);
             }
         })
