@@ -69,8 +69,8 @@ fn window_handle() -> Option<rune::WindowHandle> {
     WINDOW.lock().ok().and_then(|g| g.clone())
 }
 
-/// Pin = always-on-top floating window; unpinned = parked tray popup that
-/// dismisses on focus loss.
+/// Pin = always-on-top floating window. Unpinned the window still stays open
+/// when it loses focus - only the tray toggle (or Esc / cmd+w) hides it.
 fn set_pinned(pinned: bool) {
     match window_handle() {
         Some(w) => w.set_always_on_top(pinned),
@@ -100,8 +100,6 @@ struct State {
     audio_sort: rune_kit::SortableState,
     /// Selected section tab (remembered while the window hides, not persisted).
     section: usize,
-    /// Popup dismiss only fires after the window has actually had focus once.
-    had_focus: bool,
     monitors: Vec<display_core::MonitorInfo>,
     selected: usize,
     mode_idx: usize,
@@ -1376,7 +1374,6 @@ fn init() -> State {
         audio_order: settings.audio_order,
         audio_sort: rune_kit::SortableState::default(),
         section: 0,
-        had_focus: false,
         monitors,
         selected: 0,
         mode_idx,
@@ -1419,21 +1416,6 @@ fn note_display_change(s: &mut State) -> bool {
         true
     } else {
         false
-    }
-}
-
-/// Parked popup dismisses when it loses focus (after having had it); a
-/// pinned window stays. Hiding never activates anything.
-fn on_focus(s: &mut State, focused: bool, _tx: &mut Tx) {
-    if focused {
-        s.had_focus = true;
-    } else if s.had_focus {
-        s.had_focus = false;
-        if !s.pinned {
-            if let Some(w) = window_handle() {
-                w.hide();
-            }
-        }
     }
 }
 
@@ -2789,7 +2771,6 @@ fn main() {
     // in sync afterwards.
     .color_scheme(saved.theme.color_scheme())
     .keep_running()
-    .on_focus(on_focus)
     .on_placement(on_placement)
     .on_window(move |w| {
         w.set_always_on_top(initial_pinned);
