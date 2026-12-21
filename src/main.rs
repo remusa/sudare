@@ -916,7 +916,22 @@ fn profile_summary(out: &[(String, Result<(), String>)]) -> String {
 
 /// Apply a saved profile from the window and arm the revert timer. Scripted
 /// applies (CLI, stdin) stay auto-confirmed: a prompt would hang a pipeline.
+/// A pending revert owns the window: another profile edit would overwrite the
+/// revert target, so it is refused until the change is kept or reverted.
+/// Returns true when the caller must stop.
+fn locked_by_confirm(s: &mut State) -> bool {
+    if s.confirm.is_some() {
+        s.apply_msg = "a profile change is waiting: keep or revert it first".to_string();
+        true
+    } else {
+        false
+    }
+}
+
 fn apply_profile_ui(s: &mut State, tx: &mut Tx, idx: usize) {
+    if locked_by_confirm(s) {
+        return;
+    }
     let Some(p) = s.profiles.get(idx).cloned() else { return };
     let before = display_core::capture_profile(
         &s.monitors,
@@ -1567,6 +1582,9 @@ fn profile_audio_editor(
                 "remove",
                 t,
                 move |s, _| {
+                    if locked_by_confirm(s) {
+                        return;
+                    }
                     let mut ids: Vec<String> = s
                         .profiles
                         .iter()
@@ -1604,7 +1622,7 @@ fn profile_audio_editor(
         .scrollable(false)
         .state(sort, |s: &mut State| &mut s.profile_audio_sort)
         .on_move(move |s: &mut State, mv: rune_kit::SortableMove| {
-            if mv.is_noop() {
+            if mv.is_noop() || locked_by_confirm(s) {
                 return;
             }
             let mut ids: Vec<String> = s
@@ -1638,6 +1656,9 @@ fn profile_audio_editor(
             .width(220.0)
             .open_state(select, |s: &mut State| &mut s.profile_audio_select)
             .on_choose(move |s: &mut State, label: &str, _tx: &mut Tx| {
+                if locked_by_confirm(s) {
+                    return;
+                }
                 let Some(id) = s
                     .audio_endpoints
                     .iter()
@@ -1662,6 +1683,9 @@ fn profile_audio_editor(
     };
     let clear_name = name.to_string();
     let clear = button("profile-audio-clear", "clear", t, move |s, _| {
+        if locked_by_confirm(s) {
+            return;
+        }
         match save_profile_audio_ids(&clear_name, &[]) {
             Ok(()) => {
                 reload_profiles(s);
@@ -1875,6 +1899,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Profiles: a selectable list on top, the selected one's actions and
     // editors below (one profile at a time, so one editor state is enough).
     let profile_sel = s.profile_sel.min(s.profiles.len().saturating_sub(1));
+    // While a revert is pending, profile edits are refused (see
+    // `locked_by_confirm`); the buttons read as disabled to match.
+    let locked = s.confirm.is_some();
     let profile_list: Vec<El> = if s.profiles.is_empty() {
         vec![
             text("no saved profiles yet - arrange the displays, then save the setup below")
@@ -1916,18 +1943,33 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .color(t.text),
                     )
                     .child(rune::spacer())
-                    .child(button("profile-apply", "Apply", t, move |s, tx| {
-                        match s.profiles.iter().position(|p| p.name == apply_name) {
-                            Some(i) => apply_profile_ui(s, tx, i),
-                            None => s.apply_msg = format!("no profile named {apply_name:?}"),
-                        }
-                    }))
-                    .child(button("profile-delete", "Delete", t, move |s, _| {
-                        s.pending_action = Some(PendingAction::DeleteProfile {
-                            name: delete_name.clone(),
-                        });
-                    })),
+                    .child(
+                        button("profile-apply", "Apply", t, move |s, tx| {
+                            if locked_by_confirm(s) {
+                                return;
+                            }
+                            match s.profiles.iter().position(|p| p.name == apply_name) {
+                                Some(i) => apply_profile_ui(s, tx, i),
+                                None => s.apply_msg = format!("no profile named {apply_name:?}"),
+                            }
+                        })
+                        .disabled(locked),
+                    )
+                    .child(
+                        button("profile-delete", "Delete", t, move |s, _| {
+                            if locked_by_confirm(s) {
+                                return;
+                            }
+                            s.pending_action = Some(PendingAction::DeleteProfile {
+                                name: delete_name.clone(),
+                            });
+                        })
+                        .disabled(locked),
+                    ),
                 toggle("profile-ignore", "Ignore missing", ignore, t, &k, move |s, _| {
+                    if locked_by_confirm(s) {
+                        return;
+                    }
                     match set_ignore_missing(&ignore_name, !ignore) {
                         Ok(()) => {
                             reload_profiles(s);
@@ -1971,6 +2013,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .build(&k),
                     )
                     .child(button("profile-save", "Save current setup", t, |s, _| {
+                        if locked_by_confirm(s) {
+                            return;
+                        }
                         let name = s.new_profile.text.trim().to_string();
                         if name.is_empty() {
                             s.apply_msg = "type a profile name first".to_string();
@@ -2143,6 +2188,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .build(&k, &mut overlays)
                     })
                     .child(button("apply-mode", "Apply", t, |s, _| {
+                        if locked_by_confirm(s) {
+                            return;
+                        }
                         // Win32 ChangeDisplaySettingsExW is synchronous; it can
                         // stall briefly during the switch. Move off-thread when
                         // the UI grows a spinner.
@@ -2166,6 +2214,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     }))
                     // HDR can blank the screen on some panels: ask in a dialog.
                     .child(button("toggle-hdr", "HDR", t, |s, _| {
+                        if locked_by_confirm(s) {
+                            return;
+                        }
                         let Some(m) = s.monitors.get(s.selected) else { return };
                         s.pending_action = Some(PendingAction::Hdr {
                             id: m.id.clone(),
@@ -2789,6 +2840,13 @@ const SCENES: &[(&str, fn(&mut State))] = &[
     // Feedback states: a revert countdown, a message toast, a risky-action dialog.
     ("confirm", |s| {
         s.section = 1;
+        // One saved profile so the locked buttons show next to the countdown.
+        s.profiles = vec![display_core::Profile {
+            name: "gaming".into(),
+            ignore_missing: false,
+            audio: Vec::new(),
+            monitors: Vec::new(),
+        }];
         s.confirm = Some(Confirm {
             name: "gaming".into(),
             before: display_core::Profile {
