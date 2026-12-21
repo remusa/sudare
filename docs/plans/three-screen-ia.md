@@ -34,10 +34,13 @@ Later: Settings grows an About/troubleshooting block instead of a fourth tab.
 
 ## Phases
 
-Progress: Phase 1 shipped in 0.31.0, Phase 2 in 0.32.0, Phase 3 in 0.33.0.
+Progress: Phase 1 shipped in 0.31.0, Phase 2 in 0.32.0, Phase 3 in 0.33.0,
+Phase 5 in 0.34.0, Phase 6 in 0.35.0.
 Phase 3 variation: one selected-profile detail panel (list + actions +
 audio priority + ignore-missing + save-current) instead of inline editors on
 every row - one editor state is enough and the window is narrow.
+Phase 4 is largely covered by Phase 1 (the Settings screen is the grouped
+sections); an About/troubleshooting block is the only part left.
 
 ### Phase 1 - collapse the tabs (no widget changes)
 
