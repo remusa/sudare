@@ -154,6 +154,14 @@ struct State {
     mode_select: rune_kit::SelectState,
     /// Drag/reorder state of the display list.
     display_sort: rune_kit::SortableState,
+    /// Arrangement draft: monitor id -> target desktop origin (x, y), only
+    /// for monitors the user moved in the preview. Empty = live layout.
+    draft_pos: std::collections::HashMap<String, (i32, i32)>,
+    /// A monitor being dragged in the preview: id, the origin the gesture
+    /// started from, and the desktop-pixels-per-canvas-point scale.
+    arrange_drag: Option<ArrangeDrag>,
+    /// Feedback line for the arrangement editor.
+    arrange_msg: String,
     /// Diagnostics block expanded (hidden by default).
     details_open: bool,
 }
@@ -194,6 +202,15 @@ struct Toast {
 /// A slider gesture in flight. The shown value follows the pointer; live
 /// writes are throttled and each runs on a worker thread, so the knob never
 /// waits for DDC.
+/// One preview drag in flight: which monitor, where its origin started
+/// (desktop px), and the canvas-to-desktop scale factor so pointer travel
+/// in window points can be converted the same way the picture was.
+struct ArrangeDrag {
+    id: String,
+    start: (i32, i32),
+    scale: f32,
+}
+
 #[derive(Clone, Copy)]
 struct DragState {
     knob: Knob,
@@ -1534,10 +1551,101 @@ fn init() -> State {
         pending_action: None,
         mode_select: rune_kit::SelectState::default(),
         display_sort: rune_kit::SortableState::default(),
+        draft_pos: std::collections::HashMap::new(),
+        arrange_drag: None,
+        arrange_msg: String::new(),
         details_open: false,
         audio_endpoints,
         audio_default,
         confirm: None,
+    }
+}
+
+/// The rectangle a monitor has in the arrangement draft: the moved origin
+/// when the user dragged it, else the live desktop rectangle.
+fn effective_rect(s: &State, m: &display_core::MonitorInfo) -> Option<display_core::Rect> {
+    let r = m.rect?;
+    match s.draft_pos.get(&m.id) {
+        Some(&(x, y)) => Some(display_core::Rect { x, y, ..r }),
+        None => Some(r),
+    }
+}
+
+/// Every monitor's rectangle as the draft would leave it (order preserved).
+fn draft_rects(s: &State) -> Vec<(String, display_core::Rect)> {
+    s.monitors
+        .iter()
+        .filter_map(|m| effective_rect(s, m).map(|r| (m.id.clone(), r)))
+        .collect()
+}
+
+/// Check the draft before applying: no overlaps and one connected desktop
+/// (`display-core` rules). `Err` explains the first thing wrong.
+fn draft_error(rects: &[(String, display_core::Rect)]) -> Result<(), String> {
+    if rects.is_empty() {
+        return Err("no monitors to arrange".to_string());
+    }
+    let plain: Vec<display_core::Rect> = rects.iter().map(|(_, r)| *r).collect();
+    for (i, r) in plain.iter().enumerate() {
+        if r.x.abs() > 1_000_000 || r.y.abs() > 1_000_000 {
+            return Err("move monitors closer to the desktop origin".to_string());
+        }
+        if plain.iter().skip(i + 1).any(|o| display_core::arrangement::rectangles_overlap(r, o)) {
+            return Err("monitors overlap; drag them apart before saving".to_string());
+        }
+    }
+    if !display_core::arrangement::desktop_connected(&plain) {
+        return Err("display edges must touch; drag the monitors together first".to_string());
+    }
+    Ok(())
+}
+
+/// Drop the draft (the preview returns to the live layout).
+fn discard_arrangement(s: &mut State) {
+    s.draft_pos.clear();
+    s.arrange_drag = None;
+    s.arrange_msg = "layout draft discarded".to_string();
+}
+
+/// Apply the draft: one `set_positions` call with every moved monitor's new
+/// origin, after the overlap/connected checks. On failure the backend rolls
+/// back and the draft stays so the user can fix it.
+fn save_arrangement(s: &mut State) {
+    if s.confirm.is_some() {
+        s.arrange_msg = "a profile change is waiting: keep or revert it first".to_string();
+        return;
+    }
+    if s.draft_pos.is_empty() {
+        s.arrange_msg = "no changes to save".to_string();
+        return;
+    }
+    let rects = draft_rects(s);
+    if let Err(e) = draft_error(&rects) {
+        s.arrange_msg = e;
+        return;
+    }
+    let all: Vec<(String, i32, i32)> = rects.iter().map(|(id, r)| (id.clone(), r.x, r.y)).collect();
+    match set_positions(&all) {
+        Ok(()) => {
+            s.draft_pos.clear();
+            s.arrange_drag = None;
+            if fixture_enabled() {
+                // No hardware: show the effect by updating our copy.
+                for m in &mut s.monitors {
+                    if let Some((_, x, y)) = all.iter().find(|(id, _, _)| *id == m.id) {
+                        if let Some(r) = m.rect.as_mut() {
+                            r.x = *x;
+                            r.y = *y;
+                        }
+                    }
+                }
+            } else {
+                s.monitors = ordered_monitors();
+            }
+            s.arrange_msg = "layout applied".to_string();
+            s.apply_msg = "display layout applied".to_string();
+        }
+        Err(e) => s.arrange_msg = e,
     }
 }
 
@@ -1571,6 +1679,10 @@ fn refresh_selected_monitor(s: &mut State) {
 /// the topology in `State` is stale from whenever the app last looked, so
 /// re-enumerate and re-read the selected monitor's controls before counting.
 fn note_display_change(s: &mut State) -> bool {
+    // A topology change invalidates any draft: its coordinates were relative
+    // to a layout that no longer exists.
+    s.draft_pos.clear();
+    s.arrange_drag = None;
     let prev_id = s.monitors.get(s.selected).map(|m| m.stable_id.clone());
     s.monitors = ordered_monitors();
     s.selected = prev_id
@@ -2278,28 +2390,48 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 })
         }));
 
-    // Arrangement preview: the current desktop topology drawn to scale, so
-    // the relative sizes and positions of the monitors are visible at a
-    // glance (the list below says the same thing in words). Read-only for
-    // now; drag editing comes with the draft model.
-    let arrangement_preview = {
-        const CANVAS_W: f32 = 260.0;
-        const CANVAS_H: f32 = 132.0;
-        let rects: Vec<(i32, i32, u32, u32)> = s
+    // Arrangement preview: the desktop topology drawn to scale. Drag a
+    // monitor to move it (snapping to its neighbours' edges), or focus one
+    // and use the arrows. Moves go into `draft_pos` until Save applies the
+    // whole layout in one `set_positions` call; Discard or a display change
+    // drops the draft.
+    const ARR_CANVAS_W: f32 = 260.0;
+    const ARR_CANVAS_H: f32 = 132.0;
+    // The scale the picture was drawn at: desktop pixels per canvas point,
+    // so pointer travel (window points) converts to desktop pixels.
+    let (arr_boxes, arr_scale) = {
+        let eff: Vec<(i32, i32, u32, u32)> = s
             .monitors
             .iter()
-            .filter_map(|m| m.rect.map(|r| (r.x, r.y, r.width, r.height)))
+            .filter_map(|m| effective_rect(s, m).map(|r| (r.x, r.y, r.width, r.height)))
             .collect();
-        let boxes = preview_boxes(&rects, CANVAS_W, CANVAS_H);
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for &(x, y, w, h) in &eff {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x + w as i32);
+            max_y = max_y.max(y + h as i32);
+        }
+        let span_w = (max_x - min_x).max(1) as f32;
+        let span_h = (max_y - min_y).max(1) as f32;
+        let scale = (ARR_CANVAS_W / span_w).min(ARR_CANVAS_H / span_h);
+        (preview_boxes(&eff, ARR_CANVAS_W, ARR_CANVAS_H), scale)
+    };
+    let arrangement_preview = {
         let mut kids: Vec<El> = Vec::new();
         let mut bi = 0;
         for (i, m) in s.monitors.iter().enumerate() {
             if m.rect.is_none() {
                 continue;
             }
-            let (left, top, w, h) = boxes[bi];
+            let (left, top, w, h) = arr_boxes[bi];
             bi += 1;
             let active = i == s.selected;
+            let drag_id = m.id.clone();
+            let key_id = m.id.clone();
             kids.push(
                 el()
                     .key(format!("arrange-mon-{i}"))
@@ -2319,6 +2451,128 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             refresh_selected_monitor(s);
                         }
                     })
+                    .on_drag({
+                        let id = drag_id;
+                        move |s: &mut State, drag: &mut rune::Drag, _tx: &mut Tx| {
+                            // A pending revert describes the layout the
+                            // desktop should return to; moving monitors now
+                            // would corrupt it. Same lock as `locked_by_confirm`
+                            // but reported in this panel's own message line.
+                            if s.confirm.is_some() {
+                                s.arrange_msg =
+                                    "a profile change is waiting: keep or revert it first".to_string();
+                                return;
+                            }
+                            // Base origin: the drag's start, or the live
+                            // rectangle for a gesture that did not press.
+                            let Some(base) = s
+                                .monitors
+                                .iter()
+                                .find(|m| m.id == id)
+                                .and_then(|m| effective_rect(s, m))
+                            else {
+                                return;
+                            };
+                            match drag.phase {
+                                rune::Phase::Down => {
+                                    s.selected = s.monitors.iter().position(|m| m.id == id).unwrap_or(0);
+                                    s.arrange_drag = Some(ArrangeDrag {
+                                        id: id.clone(),
+                                        start: (base.x, base.y),
+                                        scale: arr_scale.max(0.0001),
+                                    });
+                                    s.arrange_msg.clear();
+                                }
+                                rune::Phase::Move | rune::Phase::Up => {
+                                    let Some(g) = &s.arrange_drag else { return };
+                                    if g.id != id {
+                                        return;
+                                    }
+                                    let (sx, sy, scale) = (g.start.0, g.start.1, g.scale);
+                                    if drag.cancelled() {
+                                        s.draft_pos.remove(&id);
+                                        s.arrange_drag = None;
+                                        return;
+                                    }
+                                    let raw = (
+                                        sx + (drag.dx / scale).round() as i32,
+                                        sy + (drag.dy / scale).round() as i32,
+                                    );
+                                    let others: Vec<display_core::Rect> = s
+                                        .monitors
+                                        .iter()
+                                        .filter(|m| m.id != id)
+                                        .filter_map(|m| effective_rect(s, m))
+                                        .collect();
+                                    // Snap while moving; commit to a
+                                    // touching spot on release.
+                                    let pos = if drag.phase == rune::Phase::Up {
+                                        display_core::arrangement::connected_position(
+                                            (base.width, base.height),
+                                            &others,
+                                            raw,
+                                        )
+                                    } else {
+                                        display_core::arrangement::snap_position(
+                                            (base.width, base.height),
+                                            &others,
+                                            raw,
+                                            10.0 / scale as f64,
+                                        )
+                                    };
+                                    // A drag that ends where the monitor already
+                                    // is leaves no draft entry: nothing to save.
+                                    let live = s
+                                        .monitors
+                                        .iter()
+                                        .find(|m| m.id == id)
+                                        .and_then(|m| m.rect)
+                                        .map(|r| (r.x, r.y));
+                                    if live == Some(pos) {
+                                        s.draft_pos.remove(&id);
+                                    } else {
+                                        s.draft_pos.insert(id.clone(), pos);
+                                    }
+                                    if drag.phase == rune::Phase::Up {
+                                        s.arrange_drag = None;
+                                        s.arrange_msg = format!(
+                                            "moved to {},{} - save to apply",
+                                            pos.0, pos.1
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .on_key({
+                        let id = key_id;
+                        move |s: &mut State, ev: &KeyEvent, _tx: &mut Tx| -> bool {
+                            let step: i32 = if ev.mods.shift { 100 } else { 10 };
+                            let (dx, dy) = match ev.key {
+                                Key::Left => (-step, 0),
+                                Key::Right => (step, 0),
+                                Key::Up => (0, -step),
+                                Key::Down => (0, step),
+                                _ => return false,
+                            };
+                            if s.confirm.is_some() {
+                                s.arrange_msg =
+                                    "a profile change is waiting: keep or revert it first".to_string();
+                                return true;
+                            }
+                            let Some(m) = s.monitors.iter().find(|m| m.id == id) else {
+                                return true;
+                            };
+                            let Some(r) = effective_rect(s, m) else { return true };
+                            s.draft_pos.insert(id.clone(), (r.x + dx, r.y + dy));
+                            s.arrange_msg = format!(
+                                "moved to {},{} - save to apply",
+                                r.x + dx,
+                                r.y + dy
+                            );
+                            true
+                        }
+                    })
                     .child(
                         text(if m.primary { format!("{}*", i + 1) } else { format!("{}", i + 1) })
                             .font(type_::LABEL)
@@ -2334,18 +2588,52 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .color(t.text_secondary),
             );
         }
-        el()
-            .key("arrangement")
-            .label("Display arrangement")
-            .role("group")
-            // Fixed canvas: the boxes are laid out in these pixels, and a
-            // width query does not exist in Rune, so matching the container
-            // to the canvas is what keeps the aspect ratio honest.
-            .size(CANVAS_W, CANVAS_H)
-            .radius(radius::MD)
-            .fill(t.bg)
-            .border(1.0, t.separator)
-            .children(kids)
+        col()
+            .key("arrangement-panel")
+            .gap(space::S2)
+            .child(
+                el()
+                    .key("arrangement")
+                    .label("Display arrangement")
+                    .role("group")
+                    // Fixed canvas: the boxes are laid out in these pixels,
+                    // and a width query does not exist in Rune, so matching
+                    // the container to the canvas is what keeps the aspect
+                    // ratio honest.
+                    .size(ARR_CANVAS_W, ARR_CANVAS_H)
+                    .radius(radius::MD)
+                    .fill(t.bg)
+                    .border(1.0, t.separator)
+                    .children(kids),
+            )
+            .child(
+                row()
+                    .key("arrangement-actions")
+                    .gap(space::S2)
+                    .center_y()
+                    .child(button("arrange-save", "Save layout", t, |s, _| save_arrangement(s)))
+                    .child(button("arrange-discard", "Discard", t, |s, _| {
+                        if s.confirm.is_some() {
+                            s.arrange_msg =
+                                "a profile change is waiting: keep or revert it first".to_string();
+                            return;
+                        }
+                        discard_arrangement(s);
+                    }))
+                    .child(
+                        text(if s.draft_pos.is_empty() {
+                            s.arrange_msg.clone()
+                        } else {
+                            format!("unsaved layout - {}", s.arrange_msg)
+                        })
+                        .key("arrange-msg")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .role("status")
+                        .live_region(rune::LiveRegion::Polite)
+                        .wrap(),
+                    ),
+            )
     };
 
     let displays_section = section(
@@ -4067,8 +4355,9 @@ fn apply_scale(arg: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        confirm_step, hotkey_bindings, parse_mode, parse_positions, preview_boxes, reorder, scale_step_for,
-        sort_audio_by_preference, tray_menu, tray_tooltip,
+        confirm_step, discard_arrangement, draft_error, effective_rect, hotkey_bindings, parse_mode,
+        parse_positions, preview_boxes, reorder, scale_step_for, sort_audio_by_preference, tray_menu,
+        tray_tooltip, State,
     };
 
     #[test]
@@ -4081,6 +4370,61 @@ mod tests {
         // A drag index past the end changes nothing.
         assert!(!reorder(&mut ids, 3, 0));
         assert_eq!(ids, ["a", "b", "c"]);
+    }
+
+    /// Bare State for draft/geometry tests: fixture monitors, nothing else.
+    fn test_state() -> State {
+        State {
+            mode: String::new(),
+            changes: 0,
+            revealed: 0,
+            show_on_change: false,
+            shortcut: String::new(),
+            source: "test",
+            login_on: false,
+            pinned: false,
+            theme: crate::theme::ThemePref::System,
+            accent: 0,
+            reduce_motion: false,
+            audio_order: Vec::new(),
+            audio_sort: rune_kit::SortableState::default(),
+            section: 0,
+            monitors: display_core::fixture_monitors(),
+            selected: 0,
+            mode_idx: 0,
+            brightness: None,
+            contrast: None,
+            volume: None,
+            input_src: None,
+            color_temp: None,
+            power_state: None,
+            apply_msg: String::new(),
+            hotkey_status: String::new(),
+            hotkeys: std::collections::BTreeMap::new(),
+            chord_recorders: Vec::new(),
+            hotkey_msg: String::new(),
+            sleep: None,
+            sleep_original: None,
+            pending_sleep: None,
+            sleep_msg: String::new(),
+            profiles: Vec::new(),
+            profile_sel: 0,
+            profile_audio_sort: rune_kit::SortableState::default(),
+            profile_audio_select: rune_kit::SelectState::default(),
+            new_profile: rune::TextEdit::new(""),
+            drag: None,
+            toast: None,
+            pending_action: None,
+            mode_select: rune_kit::SelectState::default(),
+            display_sort: rune_kit::SortableState::default(),
+            draft_pos: std::collections::HashMap::new(),
+            arrange_drag: None,
+            arrange_msg: String::new(),
+            details_open: false,
+            audio_endpoints: Vec::new(),
+            audio_default: None,
+            confirm: None,
+        }
     }
 
     #[test]
@@ -4145,6 +4489,41 @@ mod tests {
         assert!(parse_mode("2560x1440").is_none());
         assert!(parse_mode("2560@60").is_none());
         assert!(parse_mode("axb@c").is_none());
+    }
+
+    #[test]
+    fn draft_error_refuses_overlap_and_gaps() {
+        use display_core::Rect;
+        let r = |x, y, w, h| ("m".to_string(), Rect { x, y, width: w, height: h });
+        // Side by side, touching: valid.
+        assert!(draft_error(&[r(0, 0, 1920, 1080), r(1920, 0, 1920, 1080)]).is_ok());
+        // Overlap.
+        assert!(draft_error(&[r(0, 0, 1920, 1080), r(1000, 0, 1920, 1080)]).is_err());
+        // Gap: connected check refuses.
+        assert!(draft_error(&[r(0, 0, 1920, 1080), r(3000, 0, 1920, 1080)]).is_err());
+        // Off the coordinate range.
+        assert!(draft_error(&[r(0, 0, 1920, 1080), r(2_000_000, 0, 1920, 1080)]).is_err());
+        assert!(draft_error(&[]).is_err());
+    }
+
+    #[test]
+    fn effective_rect_uses_the_draft_origin_and_falls_back_to_live() {
+        use display_core::Rect;
+        let ms = display_core::fixture_monitors();
+        let mut s = test_state();
+        // The fixture's second monitor sits at 3840,0.
+        assert_eq!(effective_rect(&s, &ms[1]).map(|r| (r.x, r.y)), Some((3840, 0)));
+        s.draft_pos.insert(ms[1].id.clone(), (4000, 100));
+        assert_eq!(
+            effective_rect(&s, &ms[1]),
+            Some(Rect { x: 4000, y: 100, width: 1920, height: 1080 })
+        );
+        // The untouched monitor keeps its live rect.
+        assert_eq!(effective_rect(&s, &ms[0]).map(|r| (r.x, r.y)), Some((0, 0)));
+        // Discard clears it.
+        discard_arrangement(&mut s);
+        assert!(s.draft_pos.is_empty());
+        assert_eq!(effective_rect(&s, &ms[1]).map(|r| (r.x, r.y)), Some((3840, 0)));
     }
 
     #[test]

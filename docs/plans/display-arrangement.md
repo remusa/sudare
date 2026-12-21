@@ -186,15 +186,29 @@ active path instead of swapping two.
   rolls back on failure. stdin `positions [<id> <x> <y> ...]`, CLI `sudare
   positions [<id> <x> <y> ...]`; `parse_positions` + test (22 tests). Fixture
   `set_positions` validates ids only.
-- [ ] 4-6 pending.
-
-Note: the app does not yet enforce `desktop_connected` or overlap checks on
-`set_positions` — that validation belongs to the UI draft (step 5) so the CLI
-stays a raw tool.
-
-Implementation note (step 4): the preview is a fixed 260x132 px canvas
-(`preview_boxes` maps rects into it, aspect preserved, centred) because Rune
-has no width query and fractional positioning would distort aspect. Boxes are
-`El::absolute` children of the canvas, each a pressable button that selects
-the monitor (`arrange-mon-N`), labelled with its list index (`1*` for the
-primary). Read-only: drag/keyboard/draft is step 5.
+- [x] 4. Read-only preview: fixed 260x132 canvas (`preview_boxes` maps rects
+  into it, aspect preserved, centred) — Rune has no width query and fractional
+  positioning would distort aspect. Boxes are `El::absolute` children of the
+  canvas, each a pressable button selecting the monitor (`arrange-mon-N`),
+  labelled with its list index (`1*` for primary).
+- [x] 5. Drag + keyboard + draft: `State.draft_pos: HashMap<id, (x, y)>`,
+  `ArrangeDrag { id, start, scale }`, `arrange_msg`.
+  - drag (`on_drag` on each box): Down freezes start+scale; Move snaps with
+    `snap_position` (tolerance 10 canvas points); Up commits with
+    `connected_position`; a cancelled Up/Esc drops that monitor's draft
+    entry; a drag ending where the monitor already is leaves no draft entry.
+  - keyboard (`on_key` on the box): arrows move 10 desktop px (Shift 100).
+  - `effective_rect` overlays the draft on the live rects; the preview and
+    the validators read it, so the picture follows the drag live.
+  - `draft_error`: no overlaps, all rects connected (`desktop_connected`),
+    |x|,|y| <= 1_000_000, at least one monitor.
+  - `save_arrangement` applies every monitor's target origin in one
+    `set_positions` call; on fixture success it updates the local rects; on
+    failure the backend rolls back and the draft stays.
+  - `discard_arrangement` clears; `note_display_change` also clears (a
+    topology change invalidates the draft).
+  - Save/Discard/`arrange-msg` (role=status, polite) row under the canvas.
+  - While `confirm` is pending, drag/keyboard/Save/Discard refuse and say
+    why in `arrange_msg` (the same lock as `locked_by_confirm`, reported in
+    this panel's own line rather than the Mode row's `apply_msg`).
+- [ ] 6. Optional: geometry in profiles.
