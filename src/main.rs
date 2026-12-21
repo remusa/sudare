@@ -137,6 +137,8 @@ struct State {
     profile_audio_sort: rune_kit::SortableState,
     /// Open state of the "add output" select in the profile editor.
     profile_audio_select: rune_kit::SelectState,
+    /// Name being typed for "save current setup".
+    new_profile: rune::TextEdit,
     /// Playback endpoints (available or not) and the current default.
     audio_endpoints: Vec<display_core::AudioEndpoint>,
     audio_default: Option<String>,
@@ -1416,6 +1418,7 @@ fn init() -> State {
         profile_sel: 0,
         profile_audio_sort: rune_kit::SortableState::default(),
         profile_audio_select: rune_kit::SelectState::default(),
+        new_profile: rune::TextEdit::new(""),
         drag: None,
         toast: None,
         pending_action: None,
@@ -1955,6 +1958,34 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .gap(space::S2)
             .children(profile_list)
             .children(profile_detail)
+            .child(
+                row()
+                    .key("profile-save-row")
+                    .gap(space::S2)
+                    .center_y()
+                    .child(
+                        rune_kit::TextInput::new(&s.new_profile)
+                            .label("New profile name")
+                            .placeholder("new profile name")
+                            .on_edit(|s: &mut State| &mut s.new_profile)
+                            .build(&k),
+                    )
+                    .child(button("profile-save", "Save current setup", t, |s, _| {
+                        let name = s.new_profile.text.trim().to_string();
+                        if name.is_empty() {
+                            s.apply_msg = "type a profile name first".to_string();
+                            return;
+                        }
+                        match save_named_profile(&name) {
+                            Ok(()) => {
+                                s.new_profile = rune::TextEdit::new("");
+                                reload_profiles(s);
+                                s.apply_msg = format!("saved profile {name}");
+                            }
+                            Err(e) => s.apply_msg = e,
+                        }
+                    })),
+            )
             .child(
                 text(match &s.confirm {
                     // The countdown itself lives in the confirm toast.
