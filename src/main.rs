@@ -114,6 +114,8 @@ struct State {
     input_src: Option<(u32, u32)>,
     color_temp: Option<(u32, u32)>,
     power_state: Option<(u32, u32)>,
+    /// A background DDC read for the selected monitor is in flight.
+    controls_loading: bool,
     apply_msg: String,
     /// RegisterHotKey results ("gaming=ok office=FAIL(...)"), empty when off.
     hotkey_status: String,
@@ -217,6 +219,17 @@ struct DragState {
     value: u32,
     /// `Tx::clock()` seconds of the last queued live write.
     last: f64,
+}
+
+/// DDC/CI values of one monitor, read off the UI thread.
+#[derive(Clone, Default)]
+struct Controls {
+    brightness: Option<u32>,
+    contrast: Option<u32>,
+    volume: Option<(u32, u32)>,
+    input_src: Option<(u32, u32)>,
+    color_temp: Option<(u32, u32)>,
+    power_state: Option<(u32, u32)>,
 }
 
 /// Shortest gap between two live writes of one drag. Same order as the old
@@ -754,6 +767,14 @@ static DDC_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 /// a monitor gets stuck reporting a stale value.
 static DDC_LOCK: Mutex<()> = Mutex::new(());
 
+/// A background read of the selected monitor's DDC controls, drained by
+/// `poll`: (generation, monitor id, values).
+static CONTROLS_RESULT: Mutex<Option<(u64, String, Controls)>> = Mutex::new(None);
+/// Reads still running; `poll` keeps waking while this is non-zero.
+static CONTROLS_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Latest queued read; older results are ignored when they land late.
+static CONTROLS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn commit_knob(s: &mut State, knob: Knob, value: u32, tx: &mut Tx) {
     use std::sync::atomic::Ordering;
     if knob == Knob::Standby {
@@ -1178,6 +1199,26 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         }
         ddc_redraw = true;
     }
+    // A background read of the selected monitor's DDC controls.
+    if CONTROLS_IN_FLIGHT.load(Ordering::SeqCst) > 0 {
+        tx.wake_after(std::time::Duration::from_millis(50));
+        ddc_redraw = true;
+    }
+    let controls = CONTROLS_RESULT.lock().ok().and_then(|mut g| g.take());
+    if let Some((seq, id, c)) = controls {
+        if seq == CONTROLS_GEN.load(Ordering::SeqCst)
+            && s.monitors.get(s.selected).map(|m| m.id == id).unwrap_or(false)
+        {
+            s.brightness = c.brightness;
+            s.contrast = c.contrast;
+            s.volume = c.volume;
+            s.input_src = c.input_src;
+            s.color_temp = c.color_temp;
+            s.power_state = c.power_state;
+            s.controls_loading = false;
+        }
+        ddc_redraw = true;
+    }
     // Toast expiry first: it runs whether or not a profile apply is pending.
     let mut redraw = ddc_redraw;
     if let Some(toast) = &mut s.toast {
@@ -1551,6 +1592,7 @@ fn init() -> State {
         input_src,
         color_temp,
         power_state,
+        controls_loading: false,
         apply_msg: String::new(),
         hotkey_status: String::new(),
         hotkeys,
@@ -1684,14 +1726,36 @@ fn refresh_selected_monitor(s: &mut State) {
             m.modes.iter().position(|x| *x == cur)
         })
         .unwrap_or(0);
-    s.brightness = id.as_deref().and_then(brightness_of);
-    s.contrast = id.as_deref().and_then(contrast_of);
-    s.volume = id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::VOLUME));
-    s.input_src = id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::INPUT_SOURCE));
-    s.color_temp = id
-        .as_deref()
-        .and_then(|i| vcp_of(i, display_core::vcp::COLOR_TEMPERATURE));
-    s.power_state = id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::POWER_STATE));
+    // The DDC reads take seconds on some panels and run on a worker thread so
+    // picking a monitor updates the window at once; `poll` fills the values in.
+    s.brightness = None;
+    s.contrast = None;
+    s.volume = None;
+    s.input_src = None;
+    s.color_temp = None;
+    s.power_state = None;
+    let Some(id) = id else {
+        s.controls_loading = false;
+        return;
+    };
+    s.controls_loading = true;
+    let seq = CONTROLS_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    CONTROLS_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+    let worker_id = id.clone();
+    std::thread::spawn(move || {
+        let c = Controls {
+            brightness: brightness_of(&worker_id),
+            contrast: contrast_of(&worker_id),
+            volume: vcp_of(&worker_id, display_core::vcp::VOLUME),
+            input_src: vcp_of(&worker_id, display_core::vcp::INPUT_SOURCE),
+            color_temp: vcp_of(&worker_id, display_core::vcp::COLOR_TEMPERATURE),
+            power_state: vcp_of(&worker_id, display_core::vcp::POWER_STATE),
+        };
+        if let Ok(mut g) = CONTROLS_RESULT.lock() {
+            *g = Some((seq, worker_id, c));
+        }
+        CONTROLS_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    });
 }
 
 /// A display-change event (a monitor turned on or off, resolution changed):
@@ -2763,7 +2827,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             "Picture (DDC/CI)",
             &t,
             vec![
-                no_ddc
+                s.controls_loading
+                    .then(|| {
+                        text("Reading monitor controls...")
+                            .key("controls-loading")
+                            .font(type_::LABEL)
+                            .color(t.text_secondary)
+                    })
+                    .unwrap_or_else(|| el().h(0.0)),
+                (no_ddc && !s.controls_loading)
                     .then(|| {
                         rune_kit::Callout::warning()
                             .title("No DDC/CI controls")
@@ -4434,6 +4506,7 @@ mod tests {
             input_src: None,
             color_temp: None,
             power_state: None,
+            controls_loading: false,
             apply_msg: String::new(),
             hotkey_status: String::new(),
             hotkeys: std::collections::BTreeMap::new(),
