@@ -133,6 +133,10 @@ struct State {
     profiles: Vec<display_core::Profile>,
     /// Selected profile on the Profiles screen (index into `profiles`).
     profile_sel: usize,
+    /// Drag state of the selected profile's audio priority list.
+    profile_audio_sort: rune_kit::SortableState,
+    /// Open state of the "add output" select in the profile editor.
+    profile_audio_select: rune_kit::SelectState,
     /// Playback endpoints (available or not) and the current default.
     audio_endpoints: Vec<display_core::AudioEndpoint>,
     audio_default: Option<String>,
@@ -1410,6 +1414,8 @@ fn init() -> State {
         sleep_msg: String::new(),
         profiles,
         profile_sel: 0,
+        profile_audio_sort: rune_kit::SortableState::default(),
+        profile_audio_select: rune_kit::SelectState::default(),
         drag: None,
         toast: None,
         pending_action: None,
@@ -1503,6 +1509,182 @@ fn toggle(
                 .hide_label()
                 .on_toggle_tx(f)
                 .build(k),
+        )
+}
+
+/// Move `from` to `to` in place; false when `from` is out of range.
+fn reorder(ids: &mut Vec<String>, from: usize, to: usize) -> bool {
+    if from >= ids.len() {
+        return false;
+    }
+    let id = ids.remove(from);
+    let to = to.min(ids.len());
+    ids.insert(to, id);
+    true
+}
+
+/// Persist one profile's audio priority list (`[]` clears it: leave the
+/// audio device alone).
+fn save_profile_audio_ids(name: &str, ids: &[String]) -> Result<(), String> {
+    let mut st = settings::load().0;
+    let entry = st
+        .profiles
+        .get_mut(name)
+        .ok_or_else(|| format!("no profile named {name:?}"))?;
+    entry.audio = if ids.is_empty() {
+        None
+    } else {
+        Some(settings::AudioSetting::Many(ids.to_vec()))
+    };
+    settings::save(&st).map_err(|e| format!("saving settings: {e}"))
+}
+
+/// The selected profile's audio priority list: reorder on the grip, remove a
+/// row, add any endpoint that is not listed yet, or clear it. The order is the
+/// order `apply_profile_to` tries the endpoints in.
+fn profile_audio_editor(
+    name: &str,
+    ids: &[String],
+    endpoints: &[display_core::AudioEndpoint],
+    sort: &rune_kit::SortableState,
+    select: &rune_kit::SelectState,
+    t: tok::Theme,
+    k: &rune_kit::Kit,
+    overlays: &mut Vec<El>,
+) -> El {
+    let items: Vec<rune_kit::SortableItem> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let label = endpoint_name(endpoints, id);
+            let remove_name = name.to_string();
+            let remove_id = id.clone();
+            let remove = button(
+                format!("profile-audio-remove-{i}"),
+                "remove",
+                t,
+                move |s, _| {
+                    let mut ids: Vec<String> = s
+                        .profiles
+                        .iter()
+                        .find(|p| p.name == remove_name)
+                        .map(|p| p.audio.clone())
+                        .unwrap_or_default();
+                    ids.retain(|x| x != &remove_id);
+                    match save_profile_audio_ids(&remove_name, &ids) {
+                        Ok(()) => {
+                            reload_profiles(s);
+                            s.apply_msg = format!("profile {remove_name} audio: updated");
+                        }
+                        Err(e) => s.apply_msg = e,
+                    }
+                },
+            );
+            rune_kit::SortableItem::with_handle(id.clone(), label.clone(), move |handle| {
+                row()
+                    .gap(space::S1)
+                    .center_y()
+                    .child(handle.bind(
+                        text("\u{283f}")
+                            .font(type_::LABEL)
+                            .color(t.text_secondary)
+                            .px(space::S1),
+                    ))
+                    .child(text(label.clone()).font(type_::BODY).color(t.text).grow(1.0))
+                    .child(remove)
+            })
+        })
+        .collect();
+    let move_name = name.to_string();
+    let list = rune_kit::SortableList::new("profile-audio-list")
+        .items(items)
+        .scrollable(false)
+        .state(sort, |s: &mut State| &mut s.profile_audio_sort)
+        .on_move(move |s: &mut State, mv: rune_kit::SortableMove| {
+            if mv.is_noop() {
+                return;
+            }
+            let mut ids: Vec<String> = s
+                .profiles
+                .iter()
+                .find(|p| p.name == move_name)
+                .map(|p| p.audio.clone())
+                .unwrap_or_default();
+            if !reorder(&mut ids, mv.from_index, mv.to_index) {
+                return;
+            }
+            match save_profile_audio_ids(&move_name, &ids) {
+                Ok(()) => reload_profiles(s),
+                Err(e) => s.apply_msg = e,
+            }
+        })
+        .build(k);
+
+    // Endpoints not in the list yet, by name; choosing one appends it.
+    let addable: Vec<String> = ordered_audio_endpoints()
+        .into_iter()
+        .filter(|e| !ids.contains(&e.id))
+        .map(|e| e.name)
+        .collect();
+    let add_name = name.to_string();
+    let add = if addable.is_empty() {
+        el().h(0.0)
+    } else {
+        rune_kit::Select::new("profile-audio-add", &addable)
+            .placeholder("add output")
+            .width(220.0)
+            .open_state(select, |s: &mut State| &mut s.profile_audio_select)
+            .on_choose(move |s: &mut State, label: &str, _tx: &mut Tx| {
+                let Some(id) = s
+                    .audio_endpoints
+                    .iter()
+                    .find(|e| e.name == label)
+                    .map(|e| e.id.clone())
+                else {
+                    return;
+                };
+                let mut ids: Vec<String> = s
+                    .profiles
+                    .iter()
+                    .find(|p| p.name == add_name)
+                    .map(|p| p.audio.clone())
+                    .unwrap_or_default();
+                ids.push(id);
+                match save_profile_audio_ids(&add_name, &ids) {
+                    Ok(()) => reload_profiles(s),
+                    Err(e) => s.apply_msg = e,
+                }
+            })
+            .build(k, overlays)
+    };
+    let clear_name = name.to_string();
+    let clear = button("profile-audio-clear", "clear", t, move |s, _| {
+        match save_profile_audio_ids(&clear_name, &[]) {
+            Ok(()) => {
+                reload_profiles(s);
+                s.apply_msg = format!("profile {clear_name} audio: leave unchanged");
+            }
+            Err(e) => s.apply_msg = e,
+        }
+    });
+
+    col()
+        .key("profile-audio")
+        .gap(space::S2)
+        .child(
+            text("Audio priority (top wins)")
+                .key("profile-audio-title")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        )
+        .child(list)
+        .child(
+            row()
+                .key("profile-audio-actions")
+                .gap(space::S2)
+                .center_y()
+                .child(add)
+                .child(clear),
         )
 }
 
@@ -1754,6 +1936,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         Err(e) => s.apply_msg = e,
                     }
                 }),
+                profile_audio_editor(
+                    &name,
+                    &p.audio,
+                    &s.audio_endpoints,
+                    &s.profile_audio_sort,
+                    &s.profile_audio_select,
+                    t,
+                    &k,
+                    &mut overlays,
+                ),
             ]
         }
     };
@@ -2553,7 +2745,11 @@ const SCENES: &[(&str, fn(&mut State))] = &[
             .map(|name| display_core::Profile {
                 name: (*name).into(),
                 ignore_missing: *name == "office",
-                audio: Vec::new(),
+                audio: if *name == "gaming" {
+                    vec!["hdmi-tv".into(), "speakers".into()]
+                } else {
+                    Vec::new()
+                },
                 monitors: Vec::new(),
             })
             .collect();
@@ -3466,9 +3662,21 @@ fn apply_scale(arg: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        confirm_step, hotkey_bindings, parse_mode, scale_step_for, sort_audio_by_preference,
-        tray_menu, tray_tooltip,
+        confirm_step, hotkey_bindings, parse_mode, reorder, scale_step_for,
+        sort_audio_by_preference, tray_menu, tray_tooltip,
     };
+
+    #[test]
+    fn reorder_moves_and_ignores_a_stale_index() {
+        let mut ids: Vec<String> = ["a", "b", "c"].iter().map(|x| x.to_string()).collect();
+        assert!(reorder(&mut ids, 0, 2));
+        assert_eq!(ids, ["b", "c", "a"]);
+        assert!(reorder(&mut ids, 2, 0));
+        assert_eq!(ids, ["a", "b", "c"]);
+        // A drag index past the end changes nothing.
+        assert!(!reorder(&mut ids, 3, 0));
+        assert_eq!(ids, ["a", "b", "c"]);
+    }
 
     #[test]
     fn audio_preference_orders_saved_ids_then_available_then_name() {
