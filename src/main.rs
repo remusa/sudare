@@ -866,6 +866,7 @@ fn parse_mode(s: &str) -> Option<display_core::Mode> {
 /// Breathing room between the frame of the arrangement canvas and the boxes.
 const PREVIEW_PAD: f32 = 14.0;
 
+#[cfg(test)]
 fn preview_boxes(
     rects: &[(i32, i32, u32, u32)],
     canvas_w: f32,
