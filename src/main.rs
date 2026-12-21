@@ -2276,11 +2276,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 s.pending_action = Some(PendingAction::MonitorSettings { index: i });
             });
             rune_kit::SortableItem::with_handle(m.stable_id.clone(), label, move |handle| {
-                row().gap(space::S1).center_y()
+                row().w_full().gap(space::S1).center_y()
                     .child(handle.bind(
                         text("\u{283f}").font(type_::LABEL).color(t.text_secondary).px(space::S1),
                     ))
-                    .child(list_row)
+                    .child(col().key("mon-row-label").grow(1.0).min_w(0.0).child(list_row))
                     .child(settings)
             })
         })
