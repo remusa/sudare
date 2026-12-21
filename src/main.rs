@@ -3240,8 +3240,14 @@ fn main() {
         scenes: SCENES,
         on_key: Some(on_key),
         poll: Some(poll),
+        // Inter is Rune's built-in face; the mono slot prefers JetBrains Mono
+        // (installed here) and falls back to the system monospace.
+        families: ("Inter", "JetBrains Mono, ui-monospace"),
         ..rune::AppSpec::new("Sudare", (560.0, 520.0), init, view)
     })
+    // Tabular figures: numbers in readouts and sliders keep their width, so a
+    // changing value does not shift the text around it.
+    .family_features("Inter", "'tnum' 1")
     // Native chrome starts on the saved preference; the in-app control keeps it
     // in sync afterwards.
     .color_scheme(saved.theme.color_scheme())
