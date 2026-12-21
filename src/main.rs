@@ -1696,17 +1696,23 @@ fn refresh_selected_monitor(s: &mut State) {
 /// A display-change event (a monitor turned on or off, resolution changed):
 /// the topology in `State` is stale from whenever the app last looked, so
 /// re-enumerate and re-read the selected monitor's controls before counting.
-fn note_display_change(s: &mut State) -> bool {
-    // A topology change invalidates any draft: its coordinates were relative
-    // to a layout that no longer exists.
-    s.draft_pos.clear();
-    s.arrange_drag = None;
+/// Re-enumerate the topology, keeping the selected monitor (by stable id) and
+/// re-reading its controls. Used after any action that changes the topology.
+fn reload_monitors_keep_selection(s: &mut State) {
     let prev_id = s.monitors.get(s.selected).map(|m| m.stable_id.clone());
     s.monitors = ordered_monitors();
     s.selected = prev_id
         .and_then(|id| s.monitors.iter().position(|m| m.stable_id == id))
         .unwrap_or_else(|| s.selected.min(s.monitors.len().saturating_sub(1)));
     refresh_selected_monitor(s);
+}
+
+fn note_display_change(s: &mut State) -> bool {
+    // A topology change invalidates any draft: its coordinates were relative
+    // to a layout that no longer exists.
+    s.draft_pos.clear();
+    s.arrange_drag = None;
+    reload_monitors_keep_selection(s);
     s.changes += 1;
     s.mode = mode_summary();
     if s.show_on_change {
@@ -2708,6 +2714,32 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             id: m.id.clone(),
                             enable: !m.hdr.unwrap_or(false),
                         });
+                    }))
+                    .child(button("make-primary", "Make primary", t, |s, _| {
+                        if locked_by_confirm(s) {
+                            return;
+                        }
+                        let Some(m) = s.monitors.get(s.selected) else { return };
+                        if m.primary {
+                            s.apply_msg = "already primary".to_string();
+                            return;
+                        }
+                        let id = m.id.clone();
+                        match make_primary(&id) {
+                            Ok(()) => {
+                                if fixture_enabled() {
+                                    // No hardware: show the effect by moving the marker.
+                                    for (i, mm) in s.monitors.iter_mut().enumerate() {
+                                        mm.primary = i == s.selected;
+                                    }
+                                } else {
+                                    reload_monitors_keep_selection(s);
+                                }
+                                s.draft_pos.clear();
+                                s.apply_msg = format!("{id} is now primary");
+                            }
+                            Err(e) => s.apply_msg = e,
+                        }
                     })),
             ]
             .into_iter()
