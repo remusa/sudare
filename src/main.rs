@@ -2177,14 +2177,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // in `State` and rebuild when the tab comes back.
     let mut shown: Vec<El> = Vec::new();
     match s.section.min(SECTIONS.len() - 1) {
-        // Mode belongs to the selected display.
-        0 => shown.extend([displays_section, mode_section]),
-        1 => shown.push(picture_section),
-        2 => shown.push(profiles_section),
-        3 => shown.push(hotkeys_section),
-        4 => shown.push(sleep_section),
-        5 => shown.push(audio_section),
-        _ => shown.extend([appearance_section, app_section]),
+        // Displays: the monitor list and everything that acts on the selected
+        // monitor - mode and picture controls included.
+        0 => shown.extend([displays_section, mode_section, picture_section]),
+        1 => shown.push(profiles_section),
+        // Settings: every preference, grouped by its own section heading.
+        _ => shown.extend([
+            hotkeys_section,
+            sleep_section,
+            audio_section,
+            appearance_section,
+            app_section,
+        ]),
     }
     let section_nav =
         rune_kit::SegmentedControl::new(&SECTIONS, Some(s.section.min(SECTIONS.len() - 1)))
@@ -2423,15 +2427,11 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// walks this list, so a new scene is added here once and works everywhere.
 const SCENES: &[(&str, fn(&mut State))] = &[
     ("main", scene_main),
-    ("picture", |s| s.section = 1),
-    ("profiles", |s| s.section = 2),
-    ("hotkeys", |s| s.section = 3),
-    ("sleep", |s| s.section = 4),
-    ("audio", |s| s.section = 5),
-    ("appearance", |s| s.section = 6),
+    ("profiles", |s| s.section = 1),
+    ("settings", |s| s.section = 2),
     // Feedback states: a revert countdown, a message toast, a risky-action dialog.
     ("confirm", |s| {
-        s.section = 2;
+        s.section = 1;
         s.confirm = Some(Confirm {
             name: "gaming".into(),
             before: display_core::Profile {
@@ -2463,15 +2463,7 @@ fn scene_main(s: &mut State) {
 }
 
 /// Tabs over the content column; the index is `State.section`.
-const SECTIONS: [&str; 7] = [
-    "Displays",
-    "Picture",
-    "Profiles",
-    "Hotkeys",
-    "Sleep",
-    "Audio",
-    "Appearance",
-];
+const SECTIONS: [&str; 3] = ["Displays", "Profiles", "Settings"];
 
 /// `sudare doctor`: the state a bug report or an agent would otherwise
 /// collect by hand, as plain text lines. Read-only: DDC reads and settings
