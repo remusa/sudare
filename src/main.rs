@@ -131,6 +131,8 @@ struct State {
     sleep_msg: String,
     /// Saved profiles shown in the window (settings entries as profiles).
     profiles: Vec<display_core::Profile>,
+    /// Selected profile on the Profiles screen (index into `profiles`).
+    profile_sel: usize,
     /// Playback endpoints (available or not) and the current default.
     audio_endpoints: Vec<display_core::AudioEndpoint>,
     audio_default: Option<String>,
@@ -158,6 +160,8 @@ enum PendingAction {
     Hdr { id: String, enable: bool },
     /// Quit while a profile apply is still waiting to be kept.
     QuitWithConfirm,
+    /// Delete this saved profile.
+    DeleteProfile { name: String },
 }
 
 /// A profile apply waiting for the user to keep it.
@@ -1074,6 +1078,18 @@ fn confirm_step(deadline: f64, t: f64, shown: u32) -> (Option<f64>, bool, bool) 
 }
 
 /// Toggle a profile's ignore-missing option (applies despite detached monitors).
+/// Rebuild the window's profile list from settings after an edit or delete,
+/// keeping the selection on a valid row.
+fn reload_profiles(s: &mut State) {
+    let st = settings::load().0;
+    s.profiles = st
+        .profiles
+        .iter()
+        .map(|(k, e)| settings::entry_to_profile(k, e))
+        .collect();
+    s.profile_sel = s.profile_sel.min(s.profiles.len().saturating_sub(1));
+}
+
 fn set_ignore_missing(name: &str, on: bool) -> Result<(), String> {
     let mut st = settings::load().0;
     let entry = st
@@ -1393,6 +1409,7 @@ fn init() -> State {
         pending_sleep: None,
         sleep_msg: String::new(),
         profiles,
+        profile_sel: 0,
         drag: None,
         toast: None,
         pending_action: None,
@@ -1670,29 +1687,86 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         })
         .collect();
 
+    // Profiles: a selectable list on top, the selected one's actions and
+    // editors below (one profile at a time, so one editor state is enough).
+    let profile_sel = s.profile_sel.min(s.profiles.len().saturating_sub(1));
+    let profile_list: Vec<El> = if s.profiles.is_empty() {
+        vec![
+            text("no saved profiles yet - arrange the displays, then save the setup below")
+                .key("profiles-empty")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        ]
+    } else {
+        s.profiles
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                rune_kit::ListRow::new(p.name.clone())
+                    .key(format!("profile-{i}"))
+                    .selected(i == profile_sel)
+                    .on_press(move |s: &mut State, _tx: &mut Tx| s.profile_sel = i)
+                    .build(&k)
+            })
+            .collect()
+    };
+    let profile_detail: Vec<El> = match s.profiles.get(profile_sel) {
+        None => Vec::new(),
+        Some(p) => {
+            let name = p.name.clone();
+            let ignore = p.ignore_missing;
+            let apply_name = name.clone();
+            let delete_name = name.clone();
+            let ignore_name = name.clone();
+            vec![
+                row()
+                    .key("profile-detail")
+                    .gap(space::S2)
+                    .center_y()
+                    .child(
+                        text(name.clone())
+                            .key("profile-name")
+                            .font(type_::BODY)
+                            .color(t.text),
+                    )
+                    .child(rune::spacer())
+                    .child(button("profile-apply", "Apply", t, move |s, tx| {
+                        match s.profiles.iter().position(|p| p.name == apply_name) {
+                            Some(i) => apply_profile_ui(s, tx, i),
+                            None => s.apply_msg = format!("no profile named {apply_name:?}"),
+                        }
+                    }))
+                    .child(button("profile-delete", "Delete", t, move |s, _| {
+                        s.pending_action = Some(PendingAction::DeleteProfile {
+                            name: delete_name.clone(),
+                        });
+                    })),
+                toggle("profile-ignore", "Ignore missing", ignore, t, &k, move |s, _| {
+                    match set_ignore_missing(&ignore_name, !ignore) {
+                        Ok(()) => {
+                            reload_profiles(s);
+                            s.apply_msg = format!(
+                                "profile {ignore_name}: ignore-missing {}",
+                                if !ignore { "on" } else { "off" }
+                            );
+                        }
+                        Err(e) => s.apply_msg = e,
+                    }
+                }),
+            ]
+        }
+    };
     let profile_rows: Vec<El> = vec![
-        row()
-            .key("profiles-row")
+        col()
+            .key("profiles-panel")
             .gap(space::S2)
-            .center_y()
-            .children(s.profiles.iter().enumerate().map(|(i, p)| {
-                button(p.name.clone(), &p.name, t, move |s, tx| apply_profile_ui(s, tx, i))
-            }))
-            .children(
-                s.confirm
-                    .is_some()
-                    .then(|| button("profile-keep", "keep", t, |s, tx| keep_profile(s, tx))),
-            )
-            .children(
-                s.confirm
-                    .is_some()
-                    .then(|| button("profile-revert", "revert", t, |s, tx| revert_profile(s, tx))),
-            )
+            .children(profile_list)
+            .children(profile_detail)
             .child(
                 text(match &s.confirm {
                     // The countdown itself lives in the confirm toast.
                     Some(c) => format!("keeping {}? see the countdown below", c.name),
-                    None if s.profiles.is_empty() => "no saved profiles".to_string(),
                     None => String::new(),
                 })
                 .key("profiles")
@@ -2337,6 +2411,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .to_string(),
                 "Quit anyway".to_string(),
             ),
+            PendingAction::DeleteProfile { name } => (
+                format!("Delete {name}?"),
+                "The saved profile goes away; your displays are not changed.".to_string(),
+                "Delete".to_string(),
+            ),
         };
         let confirm_action = action.clone();
         rune_kit::Dialog::new("confirm-dialog", title)
@@ -2370,6 +2449,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 Err(e) => s.apply_msg = e,
                             },
                             PendingAction::QuitWithConfirm => tx.quit(),
+                            PendingAction::DeleteProfile { name } => {
+                                let mut st = settings::load().0;
+                                if st.profiles.remove(&name).is_some() {
+                                    match settings::save(&st) {
+                                        Ok(()) => {
+                                            reload_profiles(s);
+                                            s.apply_msg = format!("profile {name} deleted");
+                                        }
+                                        Err(e) => s.apply_msg = format!("saving settings: {e}"),
+                                    }
+                                } else {
+                                    s.apply_msg = format!("no profile named {name:?}");
+                                }
+                            }
                         }
                     })),
             )
@@ -2452,7 +2545,19 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// walks this list, so a new scene is added here once and works everywhere.
 const SCENES: &[(&str, fn(&mut State))] = &[
     ("main", scene_main),
-    ("profiles", |s| s.section = 1),
+    ("profiles", |s| {
+        s.section = 1;
+        // Two saved profiles so the list and the detail panel both render.
+        s.profiles = ["gaming", "office"]
+            .iter()
+            .map(|name| display_core::Profile {
+                name: (*name).into(),
+                ignore_missing: *name == "office",
+                audio: Vec::new(),
+                monitors: Vec::new(),
+            })
+            .collect();
+    }),
     ("settings", |s| s.section = 2),
     // Feedback states: a revert countdown, a message toast, a risky-action dialog.
     ("confirm", |s| {
