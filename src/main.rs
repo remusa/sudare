@@ -282,8 +282,12 @@ fn monitor_lines() -> Vec<String> {
             // cur_in_modes=false means the UI selector cannot start on the
             // live mode: the driver did not list it.
             let cur_in_modes = m.current.map(|c| m.modes.contains(&c));
+            let rect = m
+                .rect
+                .map(|r| format!("{}x{}+{}+{}", r.width, r.height, r.x, r.y))
+                .unwrap_or_else(|| "-".into());
             format!(
-                "{} stable={} name={:?} primary={} current={:?} cur_in_modes={:?} scale={:?} hdr={:?} modes={}",
+                "{} stable={} name={:?} primary={} current={:?} cur_in_modes={:?} scale={:?} hdr={:?} rect={} modes={}",
                 m.id,
                 m.stable_id,
                 m.name,
@@ -292,6 +296,7 @@ fn monitor_lines() -> Vec<String> {
                 cur_in_modes,
                 m.scale_percent,
                 m.hdr,
+                rect,
                 m.modes.len()
             )
         })
@@ -313,6 +318,12 @@ fn monitors_json() -> serde_json::Value {
                     "curInModes": m.current.map(|c| m.modes.contains(&c)),
                     "scale": m.scale_percent,
                     "hdr": m.hdr,
+                    "rect": m.rect.map(|r| serde_json::json!({
+                        "x": r.x,
+                        "y": r.y,
+                        "width": r.width,
+                        "height": r.height,
+                    })),
                     "modes": m.modes.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
                 })
             })
@@ -3059,8 +3070,12 @@ fn run_doctor() {
             Some(false) => "off",
             None => "unknown",
         };
+        let rect = m
+            .rect
+            .map(|r| format!("{}x{}+{}+{}", r.width, r.height, r.x, r.y))
+            .unwrap_or_else(|| "-".into());
         println!(
-            "  {} stable={} name={:?} primary={} current={} cur_in_modes={:?} scale={} hdr={} modes={} caps={:?}",
+            "  {} stable={} name={:?} primary={} current={} cur_in_modes={:?} scale={} hdr={} rect={} modes={} caps={:?}",
             m.id,
             m.stable_id,
             m.name,
@@ -3069,6 +3084,7 @@ fn run_doctor() {
             cur_in_modes,
             scale,
             hdr,
+            rect,
             m.modes.len(),
             caps_of(&m.id)
         );

@@ -777,6 +777,15 @@ fn monitor_info(h: HMONITOR, targets: &[TargetEntry]) -> Option<MonitorInfo> {
     let device_name = wide_str(&info.szDevice);
     // MONITORINFOF_PRIMARY (dwFlags bit 0)
     let primary = info.monitorInfo.dwFlags & 0x1 != 0;
+    // rcMonitor is the full monitor rectangle in physical desktop pixels
+    // (virtual screen coordinates); it is what the arrangement view draws.
+    let rc = info.monitorInfo.rcMonitor;
+    let rect = Some(crate::Rect {
+        x: rc.left,
+        y: rc.top,
+        width: (rc.right - rc.left).max(0) as u32,
+        height: (rc.bottom - rc.top).max(0) as u32,
+    });
     let modes = enumerate_modes(&device_name);
     let current = current_mode(&device_name);
     let scale_percent = scale_dpi(h);
@@ -789,7 +798,7 @@ fn monitor_info(h: HMONITOR, targets: &[TargetEntry]) -> Option<MonitorInfo> {
         .unwrap_or_else(|| device_name.clone());
     let name = target.map(|t| t.friendly_name.clone()).unwrap_or_default();
     let hdr = target.and_then(|t| t.hdr_supported.then_some(t.hdr_enabled));
-    Some(MonitorInfo { id: device_name, stable_id, name, primary, current, scale_percent, hdr, modes })
+    Some(MonitorInfo { id: device_name, stable_id, name, primary, current, scale_percent, hdr, rect, modes })
 }
 
 /// Per-monitor DPI awareness, so GetDpiForMonitor reports the monitor's real

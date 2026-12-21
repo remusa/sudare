@@ -63,8 +63,22 @@ pub struct MonitorInfo {
     pub scale_percent: Option<u32>,
     /// HDR: `None` = not supported/unknown, `Some(enabled)` = supported.
     pub hdr: Option<bool>,
+    /// Desktop rectangle in physical pixels: `(x, y, width, height)`, same
+    /// space as the Windows virtual desktop. `x,y` is the top-left of the
+    /// monitor's desktop origin; the primary is at `(0, 0)`. `None` when the
+    /// platform does not report one (stub backend).
+    pub rect: Option<Rect>,
     /// All unique modes the driver reports for this display.
     pub modes: Vec<Mode>,
+}
+
+/// A rectangle in physical desktop pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Windows per-monitor scale steps, in order (the list Settings cycles).
@@ -846,7 +860,7 @@ static FIXTURE_CONTRAST: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomi
 
 /// Two-monitor fixture: primary 4K240 + secondary 1080p60.
 pub fn sample_fixture() -> FixtureBackend {
-    let m = |id: &str, primary: bool, cur: Mode, modes: Vec<Mode>| MonitorInfo {
+    let m = |id: &str, primary: bool, rect: Rect, cur: Mode, modes: Vec<Mode>| MonitorInfo {
         id: id.to_string(),
         stable_id: format!("{id}#stable"),
         name: if primary { "Primary display" } else { "Second screen" }.to_string(),
@@ -854,12 +868,15 @@ pub fn sample_fixture() -> FixtureBackend {
         current: Some(cur),
         scale_percent: Some(if primary { 150 } else { 100 }),
         hdr: if primary { Some(true) } else { None },
+        rect: Some(rect),
         modes: dedupe_sort_modes(modes),
     };
     FixtureBackend(vec![
         m(
             r"\\.\DISPLAY1",
             true,
+            // Desktop origin (0,0), 3840x2160; the 1080p sits to its right.
+            Rect { x: 0, y: 0, width: 3840, height: 2160 },
             Mode { width: 3840, height: 2160, refresh_hz: 240 },
             vec![
                 Mode { width: 3840, height: 2160, refresh_hz: 240 },
@@ -871,6 +888,8 @@ pub fn sample_fixture() -> FixtureBackend {
         m(
             r"\\.\DISPLAY2",
             false,
+            // Touches DISPLAY1's right edge, aligned at the top.
+            Rect { x: 3840, y: 0, width: 1920, height: 1080 },
             Mode { width: 1920, height: 1080, refresh_hz: 60 },
             vec![Mode { width: 1920, height: 1080, refresh_hz: 60 }],
         ),
@@ -1090,6 +1109,7 @@ mod tests {
             current: cur,
             scale_percent: None,
             hdr: None,
+            rect: None,
             modes: vec![],
         }
     }
