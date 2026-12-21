@@ -2177,9 +2177,34 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // in `State` and rebuild when the tab comes back.
     let mut shown: Vec<El> = Vec::new();
     match s.section.min(SECTIONS.len() - 1) {
-        // Displays: the monitor list and everything that acts on the selected
-        // monitor - mode and picture controls included.
-        0 => shown.extend([displays_section, mode_section, picture_section]),
+        // Displays: the monitor list beside everything that acts on the
+        // selected monitor - mode and picture controls. The row wraps, so a
+        // narrow window stacks them exactly as before and a wide one splits
+        // them into two columns, with no width query needed.
+        0 => shown.push(
+            row()
+                .key("displays-split")
+                .gap(space::S3)
+                .flex_wrap()
+                .child(
+                    col()
+                        .key("displays-column")
+                        .gap(space::S3)
+                        .flex_basis(300.0)
+                        .min_w(260.0)
+                        .grow(1.0)
+                        .child(displays_section),
+                )
+                .child(
+                    col()
+                        .key("monitor-detail")
+                        .gap(space::S3)
+                        .flex_basis(320.0)
+                        .min_w(280.0)
+                        .grow(1.0)
+                        .children([mode_section, picture_section]),
+                ),
+        ),
         1 => shown.push(profiles_section),
         // Settings: every preference, grouped by its own section heading.
         _ => shown.extend([
