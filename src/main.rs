@@ -657,6 +657,29 @@ fn make_primary(id: &str) -> Result<(), String> {
     }
 }
 
+/// Move active display sources: all at once, since `SetDisplayConfig` takes
+/// the whole layout (see `DisplayBackend::set_positions`). Before applying,
+/// capture the current positions and put them back if the apply fails.
+fn set_positions(positions: &[(String, i32, i32)]) -> Result<(), String> {
+    if fixture_enabled() {
+        return display_core::fixture_set_positions(positions);
+    }
+    let previous: Vec<(String, i32, i32)> = monitors()
+        .into_iter()
+        .filter_map(|m| m.rect.map(|r| (m.id, r.x, r.y)))
+        .collect();
+    match display_core::set_positions(positions) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // Best-effort rollback to the layout the caller was looking at.
+            if !previous.is_empty() && previous != positions {
+                let _ = display_core::set_positions(&previous);
+            }
+            Err(e)
+        }
+    }
+}
+
 fn sleep_settings() -> Result<power::SleepSettings, String> {
     if fixture_enabled() {
         // Canned: 15 min standby, 10 min screen off.
@@ -817,6 +840,28 @@ fn selected_mode(s: &State) -> Option<display_core::Mode> {
 /// Parse `WxH@Hz` (stdin `apply` command; scripted hardware checks).
 fn parse_mode(s: &str) -> Option<display_core::Mode> {
     s.parse().ok()
+}
+
+/// Parse `positions <id> <x> <y> [<id> <x> <y> ...]`, validating each id
+/// against the live monitor list (so a typo is refused, not applied).
+/// Only the moved sources are returned; `SetDisplayConfig` takes the full
+/// layout, and the backend sets only those entries' positions.
+fn parse_positions(text: &str, ms: &[display_core::MonitorInfo]) -> Result<Vec<(String, i32, i32)>, String> {
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    if parts.is_empty() || parts.len() % 3 != 0 {
+        return Err("positions wants <id> <x> <y> triples".to_string());
+    }
+    let mut out = Vec::new();
+    for triple in parts.chunks(3) {
+        let id = triple[0].to_string();
+        if !ms.iter().any(|m| m.id == id) {
+            return Err(format!("unknown monitor {id:?}"));
+        }
+        let x: i32 = triple[1].parse().map_err(|_| format!("bad x {:?}", triple[1]))?;
+        let y: i32 = triple[2].parse().map_err(|_| format!("bad y {:?}", triple[2]))?;
+        out.push((id, x, y));
+    }
+    Ok(out)
 }
 
 /// Persist the settings the app currently owns. Load-modify-write so fields
@@ -3212,6 +3257,35 @@ fn main() {
         return;
     }
 
+    // `sudare positions` reads rects, `sudare positions <id> <x> <y> ...` moves
+    // them (same guards as the stdin command).
+    if args.first().map(String::as_str) == Some("positions") {
+        let rest = args[1..].join(" ");
+        if rest.trim().is_empty() {
+            for m in monitors() {
+                match m.rect {
+                    Some(r) => println!("{} x={} y={} w={} h={}", m.id, r.x, r.y, r.width, r.height),
+                    None => println!("{} no rectangle", m.id),
+                }
+            }
+        } else {
+            match parse_positions(&rest, &monitors()) {
+                Ok(pairs) => match set_positions(&pairs) {
+                    Ok(()) => println!("sudare: moved {} display(s)", pairs.len()),
+                    Err(e) => {
+                        eprintln!("sudare: positions failed: {e}");
+                        std::process::exit(1);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("sudare: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        return;
+    }
+
     // `sudare scale` reads, `sudare scale <pct>` writes (same guards as stdin).
     if args.first().map(String::as_str) == Some("scale") {
         match args.get(1) {
@@ -3734,12 +3808,34 @@ fn main() {
                         commands.show();
                     }
                 }
+                "positions" => {
+                    for m in monitors() {
+                        match m.rect {
+                            Some(r) => eprintln!(
+                                "sudare: {} x={} y={} w={} h={}",
+                                m.id, r.x, r.y, r.width, r.height
+                            ),
+                            None => eprintln!("sudare: {} no rectangle", m.id),
+                        }
+                    }
+                }
+                other if other.starts_with("positions ") => {
+                    // `positions <id> <x> <y> [<id> <x> <y> ...]`: move every
+                    // named source in one apply; the rest keep their spots.
+                    match parse_positions(&other["positions ".len()..], &monitors()) {
+                        Ok(pairs) => match set_positions(&pairs) {
+                            Ok(()) => eprintln!("sudare: moved {} display(s)", pairs.len()),
+                            Err(e) => eprintln!("sudare: positions failed: {e}"),
+                        },
+                        Err(e) => eprintln!("sudare: {e}"),
+                    }
+                }
                 "primary" => {
                     report_profile(apply_named_profile("primary"), "primary");
                     commands.show();
                 }
                 other => eprintln!(
-                    "sudare: unknown command {other:?} (status | monitors | brightness [pct] | contrast [pct] | volume [pct] | vcp <code> [raw now] | caps | scale [pct|--step n|restore] | audio [endpoint] | apply WxH@Hz | hdr on|off | hotkey <name> <chord> | hotkeys | profile <name> | profile save <name> | profile ignore-missing <name> on|off | profile audio <name> <endpoint|none> | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit)"
+                    "sudare: unknown command {other:?} (status | monitors | positions [<id> <x> <y> ...] | brightness [pct] | contrast [pct] | volume [pct] | vcp <code> [raw now] | caps | scale [pct|--step n|restore] | audio [endpoint] | apply WxH@Hz | hdr on|off | hotkey <name> <chord> | hotkeys | profile <name> | profile save <name> | profile ignore-missing <name> on|off | profile audio <name> <endpoint|none> | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit)"
                 ),
             }
         }
@@ -3862,7 +3958,7 @@ fn apply_scale(arg: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        confirm_step, hotkey_bindings, parse_mode, reorder, scale_step_for,
+        confirm_step, hotkey_bindings, parse_mode, parse_positions, reorder, scale_step_for,
         sort_audio_by_preference, tray_menu, tray_tooltip,
     };
 
@@ -3940,6 +4036,18 @@ mod tests {
         assert!(parse_mode("2560x1440").is_none());
         assert!(parse_mode("2560@60").is_none());
         assert!(parse_mode("axb@c").is_none());
+    }
+
+    #[test]
+    fn parse_positions_takes_triples_and_refuses_unknown_ids() {
+        let ms = display_core::fixture_monitors();
+        let id = ms[1].id.clone();
+        let parsed = parse_positions(&format!("{id} 100 -50"), &ms).expect("valid triples");
+        assert_eq!(parsed, vec![(id.clone(), 100, -50)]);
+        assert!(parse_positions("", &ms).is_err());
+        assert!(parse_positions("a 1", &ms).is_err());
+        assert!(parse_positions("nope 1 2",&ms).is_err());
+        assert!(parse_positions(&format!("{id} x 2"), &ms).is_err());
     }
 
     #[test]

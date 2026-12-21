@@ -168,3 +168,26 @@ active path instead of swapping two.
    `main`; snapshot.
 5. Drag + keyboard + draft + Save/Discard + locked guard.
 6. Optional: geometry in profiles.
+
+## Progress
+
+- [x] 1. `MonitorInfo.rect: Option<Rect>` from `MONITORINFOEXW.rcMonitor`
+  (`windows.rs::monitor_info`); fixture rects 3840x2160+0+0 / 1920x1080+3840+0;
+  `monitors` line `rect=WxH+X+Y`, `monitors --json` `rect`, doctor, `sudare
+  positions`. `f64e9c9`.
+- [x] 2. `crates/display-core/src/arrangement.rs`: `snap_position`,
+  `rectangles_overlap`, `edges_touch`, `desktop_connected`,
+  `connected_position` + 5 tests. `009234c`.
+- [x] 3. `DisplayBackend::set_positions(&[(id,x,y)])` (Windows:
+  QueryDisplayConfig active paths, set each named source mode position, one
+  `SetDisplayConfig(SDC_APPLY|SDC_USE_SUPPLIED_DISPLAY_CONFIG|
+  SDC_SAVE_TO_DATABASE)`; refuses unknown names and conflicting positions for
+  one mirrored source). App `set_positions` captures the current rects and
+  rolls back on failure. stdin `positions [<id> <x> <y> ...]`, CLI `sudare
+  positions [<id> <x> <y> ...]`; `parse_positions` + test (22 tests). Fixture
+  `set_positions` validates ids only.
+- [ ] 4-6 pending.
+
+Note: the app does not yet enforce `desktop_connected` or overlap checks on
+`set_positions` — that validation belongs to the UI draft (step 5) so the CLI
+stays a raw tool.

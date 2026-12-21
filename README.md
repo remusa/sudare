@@ -49,6 +49,8 @@ cargo run -- monitors --json  # machine-readable monitor list
 cargo run -- scale --json     # scale readout as JSON
 cargo run -- audio --json     # audio endpoints as JSON
 cargo run -- profile list --json
+cargo run -- positions             # desktop rectangle per monitor (x= y= w= h=)
+cargo run -- positions '<id>' <x> <y>  # move displays (all active sources at once)
 SUDARE_FIXTURE=1 cargo run     # canned two-monitor topology, no hardware needed
 SUDARE_LOG=debug cargo run    # verbose file log (see below)
 cargo run -- profile gaming       # apply a saved profile (no window; exit 1 on failure)

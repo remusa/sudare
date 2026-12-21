@@ -183,6 +183,13 @@ pub trait DisplayBackend: Send + Sync {
         Err("HDR switching is not supported on this platform yet".to_string())
     }
 
+    /// Move active display sources to new desktop origins, all at once.
+    /// `positions` are `(monitor id, x, y)`. Default: unsupported.
+    fn set_positions(&self, positions: &[(String, i32, i32)]) -> Result<(), String> {
+        let _ = positions;
+        Err("moving displays is not supported on this platform yet".to_string())
+    }
+
     /// Make one monitor the primary (its desktop origin becomes (0,0)).
     /// Default: unsupported.
     fn make_primary(&self, monitor_id: &str) -> Result<(), String> {
@@ -728,6 +735,16 @@ impl DisplayBackend for FixtureBackend {
         Ok(())
     }
 
+    /// Fixture move: every named id must be one of the canned monitors.
+    fn set_positions(&self, positions: &[(String, i32, i32)]) -> Result<(), String> {
+        for (id, _, _) in positions {
+            if !self.0.iter().any(|m| &m.id == id) {
+                return Err(format!("{id} not found"));
+            }
+        }
+        Ok(())
+    }
+
     /// Canned step 0 (= recommended) for every fixture monitor; writes are
     /// simulated so the guarded flow is exercisable headless.
     fn audio_endpoints(&self) -> Vec<AudioEndpoint> {
@@ -1003,6 +1020,16 @@ pub fn set_hdr(monitor_id: &str, enable: bool) -> Result<(), String> {
 /// Make one monitor primary on the real backend.
 pub fn make_primary(monitor_id: &str) -> Result<(), String> {
     backend().make_primary(monitor_id)
+}
+
+/// Move active display sources on the real backend.
+pub fn set_positions(positions: &[(String, i32, i32)]) -> Result<(), String> {
+    backend().set_positions(positions)
+}
+
+/// Move displays against the fixture backend.
+pub fn fixture_set_positions(positions: &[(String, i32, i32)]) -> Result<(), String> {
+    sample_fixture().set_positions(positions)
 }
 
 /// Read a monitor's brightness (percent) on the real backend.

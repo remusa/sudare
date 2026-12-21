@@ -306,6 +306,97 @@ impl DisplayBackend for WindowsBackend {
         }
     }
 
+    /// Move active display sources to new desktop origins, all in one
+    /// `SetDisplayConfig` call (the only way: it takes the whole layout, so
+    /// moving one source onto another's space only works when the whole set
+    /// is supplied). `positions` are `(GDI device name, x, y)`; each must
+    /// name an active source. `SDC_SAVE_TO_DATABASE` persists across reboots.
+    fn set_positions(&self, positions: &[(String, i32, i32)]) -> Result<(), String> {
+        use windows::Win32::Devices::Display::{
+            SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
+        };
+        for _ in 0..5 {
+            let mut num_paths: u32 = 0;
+            let mut num_modes: u32 = 0;
+            // SAFETY: out-params are valid locals.
+            let rc = unsafe {
+                GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes)
+            };
+            if rc != ERROR_SUCCESS {
+                return Err(format!("GetDisplayConfigBufferSizes failed with code {}", rc.0));
+            }
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes as usize];
+            // SAFETY: buffers sized from the call above; counts are in/out.
+            let rc = unsafe {
+                QueryDisplayConfig(
+                    QDC_ONLY_ACTIVE_PATHS,
+                    &mut num_paths,
+                    paths.as_mut_ptr(),
+                    &mut num_modes,
+                    modes.as_mut_ptr(),
+                    None,
+                )
+            };
+            if rc == ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            if rc != ERROR_SUCCESS {
+                return Err(format!("QueryDisplayConfig failed with code {}", rc.0));
+            }
+            paths.truncate(num_paths as usize);
+            modes.truncate(num_modes as usize);
+
+            // Map every supplied name to a source mode index; a name that is
+            // not an active source is an error (the caller saw a stale list).
+            let mut wanted: Vec<(u32, (i32, i32))> = Vec::new();
+            for (name, x, y) in positions {
+                let mi = paths
+                    .iter()
+                    .filter_map(|p| {
+                        source_name(p).filter(|n| n == name).map(|_| unsafe {
+                            // SAFETY: active paths always carry a valid source mode index.
+                            p.sourceInfo.Anonymous.modeInfoIdx
+                        })
+                    })
+                    .next();
+                match mi {
+                    Some(mi) => wanted.push((mi, (*x, *y))),
+                    None => return Err(format!("{name} not found in DisplayConfig")),
+                }
+            }
+            // Mirrored paths share one source mode; conflicting positions for
+            // the same source cannot both win.
+            for (i, (mi, pos)) in wanted.iter().enumerate() {
+                if wanted[..i]
+                    .iter()
+                    .any(|(other, p)| other == mi && p != pos)
+                {
+                    return Err("two monitors share one source with different positions".to_string());
+                }
+            }
+            for (mi, (x, y)) in &wanted {
+                if let Some(m) = modes.get_mut(*mi as usize) {
+                    // SAFETY: the union access is valid for a source mode index.
+                    unsafe {
+                        m.Anonymous.sourceMode.position.x = *x;
+                        m.Anonymous.sourceMode.position.y = *y;
+                    }
+                }
+            }
+            let flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE;
+            // SAFETY: arrays are the full active configuration with positions
+            // changed; SDC_APPLY validates before applying.
+            let rc = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), flags) };
+            return if rc == 0 {
+                Ok(())
+            } else {
+                Err(format!("SetDisplayConfig failed with code {rc}"))
+            };
+        }
+        Err("display configuration kept changing; try again".to_string())
+    }
+
     /// Make one display the primary by moving the desktop origin to it
     /// (MSDN: the primary is the source whose position is (0,0)). The old
     /// primary takes the target's previous position, so no two sources
