@@ -113,6 +113,9 @@ pub struct MonitorEntry {
     pub stable_id: String,
     pub mode: Option<String>,
     pub hdr: Option<bool>,
+    /// Desktop origin when the profile was saved; `None` leaves the monitor
+    /// where it is (profiles written before positions were captured).
+    pub position: Option<[i32; 2]>,
 }
 
 /// One endpoint (the legacy shape) or a priority list.
@@ -160,6 +163,7 @@ pub fn profile_to_entry(p: &display_core::Profile) -> ProfileEntry {
                 stable_id: m.stable_id.clone(),
                 mode: m.mode.map(|m| m.to_string()),
                 hdr: m.hdr,
+                position: m.position.map(|(x, y)| [x, y]),
             })
             .collect(),
     }
@@ -179,6 +183,7 @@ pub fn entry_to_profile(name: &str, e: &ProfileEntry) -> display_core::Profile {
                 stable_id: m.stable_id.clone(),
                 mode: m.mode.as_deref().and_then(|s| s.parse().ok()),
                 hdr: m.hdr,
+                position: m.position.map(|[x, y]| (x, y)),
             })
             .collect(),
     }
@@ -381,6 +386,7 @@ mod tests {
                 stable_id: "uid-1".into(),
                 mode: Some(display_core::Mode { width: 2560, height: 1440, refresh_hz: 120 }),
                 hdr: Some(true),
+                position: Some((0, 0)),
             }],
         };
         st.profiles.insert("gaming".into(), profile_to_entry(&profile));

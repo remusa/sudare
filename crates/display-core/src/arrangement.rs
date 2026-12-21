@@ -154,12 +154,146 @@ pub fn connected_position(moving: (u32, u32), others: &[Rect], pos: (i32, i32)) 
     best.map(|(p, _)| p).unwrap_or(pos)
 }
 
+/// Close gaps left when a saved layout's monitors are partly gone (Monarch's
+/// `closeDisconnectedGroups`): group rects by edge contact, keep the primary's
+/// group (or the first one when no rect is flagged), then slide the nearest
+/// other group against the attached set until everything is one connected
+/// desktop. `Err` when no non-overlapping placement exists.
+pub fn close_disconnected_groups(rects: &[Rect]) -> Result<Vec<Rect>, String> {
+    let mut result: Vec<Rect> = rects.to_vec();
+    if result.is_empty() || desktop_connected(&result) {
+        return Ok(result);
+    }
+    // Groups of indices reachable through edge contact. Seeds are taken in
+    // order, so group 0 holds the first rect: callers pass the primary first
+    // and the primary's group is the one that stays put.
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut unassigned: Vec<usize> = (0..result.len()).collect();
+    while !unassigned.is_empty() {
+        let seed = unassigned.remove(0);
+        let mut group = vec![seed];
+        loop {
+            let mut grew = false;
+            let mut i = 0;
+            while i < unassigned.len() {
+                let j = unassigned[i];
+                let touches = group.iter().any(|&g| {
+                    edges_touch(&result[g], &result[j])
+                        || (result[g].x == result[j].x
+                            && result[g].y == result[j].y
+                            && result[g].width == result[j].width
+                            && result[g].height == result[j].height)
+                });
+                if touches {
+                    group.push(j);
+                    unassigned.remove(i);
+                    grew = true;
+                } else {
+                    i += 1;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        groups.push(group);
+    }
+    if groups.len() < 2 {
+        return Ok(result);
+    }
+    // Keep the first group (the caller's order puts the primary first); move
+    // the others against it while staying clear of everything already placed.
+    let mut attached: Vec<usize> = groups.remove(0);
+    while !groups.is_empty() {
+        let mut best: Option<(i64, usize, i32, i32)> = None; // (dist, group, dx, dy)
+        for (gi, group) in groups.iter().enumerate() {
+            for &moving in group {
+                for &anchor in &attached {
+                    let a = result[anchor];
+                    let m = result[moving];
+                    let mw = m.width as i32;
+                    let mh = m.height as i32;
+                    let x = m.x.max(a.x - mw + 1).min(a.x + a.width as i32 - 1);
+                    let y = m.y.max(a.y - mh + 1).min(a.y + a.height as i32 - 1);
+                    let candidates = [
+                        (a.x - mw, y),
+                        (a.x + a.width as i32, y),
+                        (x, a.y - mh),
+                        (x, a.y + a.height as i32),
+                        (a.x - mw, a.y),
+                        (a.x + a.width as i32, a.y),
+                        (a.x - mw, a.y + a.height as i32 - mh),
+                        (a.x + a.width as i32, a.y + a.height as i32 - mh),
+                        (a.x, a.y - mh),
+                        (a.x, a.y + a.height as i32),
+                        (a.x + a.width as i32 - mw, a.y - mh),
+                        (a.x + a.width as i32 - mw, a.y + a.height as i32),
+                    ];
+                    for (px, py) in candidates {
+                        let dx = px - m.x;
+                        let dy = py - m.y;
+                        // The whole group moves together.
+                        let fits = group.iter().all(|&i| {
+                            let r = result[i];
+                            let moved = Rect { x: r.x + dx, y: r.y + dy, ..r };
+                            moved.x.abs() <= 1_000_000
+                                && moved.y.abs() <= 1_000_000
+                                && result
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(j, _)| !group.contains(j))
+                                    .all(|(_, o)| !rectangles_overlap(&moved, o))
+                        });
+                        if !fits {
+                            continue;
+                        }
+                        let d = (dx as i64) * (dx as i64) + (dy as i64) * (dy as i64);
+                        if best.map_or(true, |(bd, ..)| d < bd) {
+                            best = Some((d, gi, dx, dy));
+                        }
+                    }
+                }
+            }
+        }
+        let Some((_, gi, dx, dy)) = best else {
+            return Err("cannot close gaps left by missing displays without overlap".to_string());
+        };
+        let group = groups.remove(gi);
+        for &i in &group {
+            result[i].x += dx;
+            result[i].y += dy;
+        }
+        attached.extend(group);
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn r(x: i32, y: i32, w: u32, h: u32) -> Rect {
         Rect { x, y, width: w, height: h }
+    }
+
+    #[test]
+    fn close_disconnected_groups_slides_a_stray_monitor_against_the_first() {
+        // Primary 0..3840; a stray monitor far to the right.
+        let g = close_disconnected_groups(&[r(0, 0, 3840, 2160), r(9000, 0, 1920, 1080)]).unwrap();
+        assert!(desktop_connected(&g));
+        assert_eq!((g[0].x, g[0].y), (0, 0));
+        // Already connected: unchanged.
+        let same = vec![r(0, 0, 3840, 2160), r(3840, 0, 1920, 1080)];
+        assert_eq!(close_disconnected_groups(&same).unwrap(), same);
+        // Three monitors, one stray: all connected, no overlap.
+        let three = vec![
+            r(0, 0, 3840, 2160),
+            r(3840, 0, 1920, 1080),
+            r(12000, 5000, 1920, 1080),
+        ];
+        let out = close_disconnected_groups(&three).unwrap();
+        assert!(desktop_connected(&out));
+        assert_eq!((out[0].x, out[0].y), (0, 0));
     }
 
     #[test]

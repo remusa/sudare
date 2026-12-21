@@ -211,4 +211,13 @@ active path instead of swapping two.
   - While `confirm` is pending, drag/keyboard/Save/Discard refuse and say
     why in `arrange_msg` (the same lock as `locked_by_confirm`, reported in
     this panel's own line rather than the Mode row's `apply_msg`).
-- [ ] 6. Optional: geometry in profiles.
+- [x] 6. Geometry in profiles: `MonitorSetting.position: Option<(i32, i32)>`
+  (`MonitorEntry.position: Option<[i32; 2]>`, `#[serde(default)]` so old
+  profiles read `null` = leave the monitor where it is). `capture_profile`
+  records each monitor's live origin. `apply_profile` runs
+  `profile_positions` after mode/HDR and before audio: one `set_positions`
+  with every attached monitor's target (primary first), refused when it
+  overlaps, and passed through `arrangement::close_disconnected_groups` when
+  a saved monitor is missing so the desktop stays connected. The revert timer
+  captures the before-profile with positions too. `profile list --json`
+  shows `position`.

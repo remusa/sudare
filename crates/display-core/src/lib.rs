@@ -414,6 +414,9 @@ pub struct MonitorSetting {
     pub stable_id: String,
     pub mode: Option<Mode>,
     pub hdr: Option<bool>,
+    /// Desktop origin `(x, y)` in physical pixels when the profile was saved.
+    /// `None` leaves the monitor where it is (pre-geometry profiles).
+    pub position: Option<(i32, i32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -428,6 +431,63 @@ pub struct Profile {
     pub monitors: Vec<MonitorSetting>,
 }
 
+
+/// The `set_positions` list a profile wants: every attached monitor's target
+/// origin (saved position when the profile has one, else the live rect), with
+/// gaps closed when a monitor in the saved layout is missing
+/// ([`arrangement::close_disconnected_groups`]). `Ok(None)` when nothing moves;
+/// `Err` when the result would overlap or cannot be joined.
+fn profile_positions(
+    profile: &Profile,
+    monitors: &[MonitorInfo],
+) -> Result<Option<Vec<(String, i32, i32)>>, String> {
+    let mut rects: Vec<crate::Rect> = Vec::new();
+    let mut ids: Vec<String> = Vec::new();
+    let mut changed = false;
+    // Primary first: `close_disconnected_groups` keeps the first rect's group
+    // and moves the stragglers, so the primary must lead.
+    let ordered: Vec<&MonitorInfo> = monitors
+        .iter()
+        .filter(|m| m.primary)
+        .chain(monitors.iter().filter(|m| !m.primary))
+        .collect();
+    for m in ordered {
+        let Some(live) = m.rect else { continue };
+        let saved = profile
+            .monitors
+            .iter()
+            .find(|s| s.stable_id == m.stable_id)
+            .and_then(|s| s.position);
+        let (x, y) = saved.unwrap_or((live.x, live.y));
+        if (x, y) != (live.x, live.y) {
+            changed = true;
+        }
+        rects.push(crate::Rect { x, y, ..live });
+        ids.push(m.id.clone());
+    }
+    if !changed || rects.is_empty() {
+        return Ok(None);
+    }
+    if rects.iter().enumerate().any(|(i, a)| {
+        rects.iter().skip(i + 1).any(|b| arrangement::rectangles_overlap(a, b))
+    }) {
+        return Err("profile positions overlap".to_string());
+    }
+    let rects = if arrangement::desktop_connected(&rects) {
+        rects
+    } else {
+        // A monitor in the saved layout is gone: close the gap the way the
+        // editor would rather than leave a floating desktop.
+        arrangement::close_disconnected_groups(&rects)?
+    };
+    Ok(Some(
+        ids.into_iter()
+            .zip(rects)
+            .map(|(id, r)| (id, r.x, r.y))
+            .collect(),
+    ))
+}
+
 /// Capture the live state as a profile (`sudare profile save <name>`).
 pub fn capture_profile(monitors: &[MonitorInfo], name: &str, audio: Vec<String>) -> Profile {
     Profile {
@@ -440,6 +500,7 @@ pub fn capture_profile(monitors: &[MonitorInfo], name: &str, audio: Vec<String>)
                 stable_id: m.stable_id.clone(),
                 mode: m.current,
                 hdr: m.hdr,
+                position: m.rect.map(|r| (r.x, r.y)),
             })
             .collect(),
     }
@@ -491,6 +552,15 @@ pub fn apply_profile(
                 ));
             }
         }
+    }
+    // Positions: one `set_positions` call with every attached monitor whose
+    // saved origin differs from the live one, validated against the same
+    // rules the editor uses (no overlap, one connected desktop). Monitors the
+    // profile does not mention keep their live position.
+    match profile_positions(profile, monitors) {
+        Ok(Some(moves)) => out.push((format!("layout {}", moves.len()), backend.set_positions(&moves))),
+        Ok(None) => {}
+        Err(e) => out.push(("layout".to_string(), Err(e))),
     }
     // Displays first: an HDMI endpoint only appears after the display does.
     if !profile.audio.is_empty() {
@@ -1245,6 +1315,47 @@ mod tests {
     }
 
     #[test]
+    fn profile_positions_move_monitors_and_close_gaps() {
+        let fixture = sample_fixture();
+        let ms = fixture.monitors();
+        let saved = capture_profile(&ms, "gaming", Vec::new());
+        // Captured from live: no move.
+        assert!(profile_positions(&saved, &ms).unwrap().is_none());
+        // A profile that wants the second monitor below the first lands as
+        // one set_positions call (with the primary at 0,0).
+        let mut moved = saved.clone();
+        moved.monitors[1].position = Some((0, 2160));
+        let moves = profile_positions(&moved, &ms).unwrap().unwrap();
+        assert_eq!(moves.len(), 2);
+        assert!(moves.iter().any(|(_, x, y)| (*x, *y) == (0, 2160)));
+        let out = apply_profile(&fixture, &ms, &moved);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].0.starts_with("layout"), "{}", out[0].0);
+        assert_eq!(out[0].1, Ok(()));
+        // A saved position that would overlap the other is refused.
+        let mut overlap = saved.clone();
+        overlap.monitors[1].position = Some((1000, 0));
+        let out = apply_profile(&fixture, &ms, &overlap);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].1.is_err());
+        // A monitor missing from the layout leaves a gap: positions still
+        // come out connected (the stray is slid back against the primary).
+        let mut gap = saved.clone();
+        gap.monitors[1].position = Some((9000, 0));
+        let moves = profile_positions(&gap, &ms).unwrap().unwrap();
+        let rects: Vec<Rect> = moves
+            .iter()
+            .map(|(_, x, y)| Rect {
+                x: *x,
+                y: *y,
+                width: if *y == 0 && *x == 0 { 3840 } else { 1920 },
+                height: if *x == 0 && *y == 0 { 2160 } else { 1080 },
+            })
+            .collect();
+        assert!(arrangement::desktop_connected(&rects), "{rects:?}");
+    }
+
+    #[test]
     fn profile_roundtrip_applies_only_differences() {
         let fixture = sample_fixture();
         let ms = fixture.monitors();
@@ -1275,6 +1386,7 @@ mod tests {
             stable_id: "detached".into(),
             mode: Some(Mode { width: 800, height: 600, refresh_hz: 60 }),
             hdr: None,
+            position: None,
         });
         let out = apply_profile(&fixture, &ms, &gone);
         assert_eq!(out.len(), 1);
