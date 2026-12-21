@@ -178,6 +178,8 @@ enum PendingAction {
     QuitWithConfirm,
     /// Delete this saved profile.
     DeleteProfile { name: String },
+    /// The per-monitor settings dialog for the monitor at this index.
+    MonitorSettings { index: usize },
 }
 
 /// A profile apply waiting for the user to keep it.
@@ -1716,7 +1718,63 @@ fn save_arrangement(s: &mut State) {
 /// Re-read everything that depends on the selected monitor: its current mode
 /// index and its DDC controls. Used when the selection moves and when the
 /// display topology changes.
+/// Apply the mode picked in the mode selector to the selected monitor.
+fn apply_selected_mode(s: &mut State) {
+    if locked_by_confirm(s) {
+        return;
+    }
+    // Win32 ChangeDisplaySettingsExW is synchronous; it can stall briefly
+    // during the switch. Move off-thread when the UI grows a spinner.
+    let Some(m) = s.monitors.get(s.selected) else { return };
+    let Some(mode) = m.modes.get(s.mode_idx).copied() else { return };
+    let id = m.id.clone();
+    match apply_mode(&id, mode) {
+        Ok(()) => {
+            s.apply_msg = format!("applied {mode} on {id}");
+            if fixture_enabled() {
+                // No hardware: show the effect by updating our copy.
+                if let Some(m) = s.monitors.get_mut(s.selected) {
+                    m.current = Some(mode);
+                }
+            } else {
+                s.monitors = monitors();
+            }
+        }
+        Err(e) => s.apply_msg = e,
+    }
+}
+
+/// Make the selected monitor primary (swap its desktop origin with the
+/// current primary's).
+fn make_selected_primary(s: &mut State) {
+    if locked_by_confirm(s) {
+        return;
+    }
+    let Some(m) = s.monitors.get(s.selected) else { return };
+    if m.primary {
+        s.apply_msg = "already primary".to_string();
+        return;
+    }
+    let id = m.id.clone();
+    match make_primary(&id) {
+        Ok(()) => {
+            if fixture_enabled() {
+                // No hardware: show the effect by moving the marker.
+                for (i, mm) in s.monitors.iter_mut().enumerate() {
+                    mm.primary = i == s.selected;
+                }
+            } else {
+                reload_monitors_keep_selection(s);
+            }
+            s.draft_pos.clear();
+            s.apply_msg = format!("{id} is now primary");
+        }
+        Err(e) => s.apply_msg = e,
+    }
+}
+
 fn refresh_selected_monitor(s: &mut State) {
+    use std::sync::atomic::Ordering;
     let id = s.monitors.get(s.selected).map(|m| m.id.clone());
     s.mode_idx = s
         .monitors
@@ -2122,7 +2180,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .iter()
         .enumerate()
         .map(|(i, m)| {
-            let label = monitor_label(m);
+            // Number and primary marker are always shown, not only on the
+            // selected row: "1 ● Primary ..." / "2 ○ Second ...".
+            let label = format!("{} {}", i + 1, monitor_label(m));
             let active = i == s.selected;
             // The label already carries the HDR/SDR marker (monitor_label).
             let list_row = rune_kit::ListRow::new(label.clone())
@@ -2134,12 +2194,19 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     refresh_selected_monitor(s);
                 })
                 .build(&k);
+            let settings = button(format!("mon-settings-{i}"), "Settings", t, move |s, _| {
+                s.selected = i;
+                s.apply_msg.clear();
+                refresh_selected_monitor(s);
+                s.pending_action = Some(PendingAction::MonitorSettings { index: i });
+            });
             rune_kit::SortableItem::with_handle(m.stable_id.clone(), label, move |handle| {
                 row().gap(space::S1).center_y()
                     .child(handle.bind(
                         text("\u{283f}").font(type_::LABEL).color(t.text_secondary).px(space::S1),
                     ))
                     .child(list_row)
+                    .child(settings)
             })
         })
         .collect();
@@ -2744,31 +2811,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             })
                             .build(&k, &mut overlays)
                     })
-                    .child(button("apply-mode", "Apply", t, |s, _| {
-                        if locked_by_confirm(s) {
-                            return;
-                        }
-                        // Win32 ChangeDisplaySettingsExW is synchronous; it can
-                        // stall briefly during the switch. Move off-thread when
-                        // the UI grows a spinner.
-                        let Some(m) = s.monitors.get(s.selected) else { return };
-                        let Some(mode) = m.modes.get(s.mode_idx).copied() else { return };
-                        let id = m.id.clone();
-                        match apply_mode(&id, mode) {
-                            Ok(()) => {
-                                s.apply_msg = format!("applied {mode} on {id}");
-                                if fixture_enabled() {
-                                    // No hardware: show the effect by updating our copy.
-                                    if let Some(m) = s.monitors.get_mut(s.selected) {
-                                        m.current = Some(mode);
-                                    }
-                                } else {
-                                    s.monitors = monitors();
-                                }
-                            }
-                            Err(e) => s.apply_msg = e,
-                        }
-                    }))
+                    .child(button("apply-mode", "Apply", t, |s, _| apply_selected_mode(s)))
                     // HDR can blank the screen on some panels: ask in a dialog.
                     .child(button("toggle-hdr", "HDR", t, |s, _| {
                         if locked_by_confirm(s) {
@@ -2781,30 +2824,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         });
                     }))
                     .child(button("make-primary", "Make primary", t, |s, _| {
-                        if locked_by_confirm(s) {
-                            return;
-                        }
-                        let Some(m) = s.monitors.get(s.selected) else { return };
-                        if m.primary {
-                            s.apply_msg = "already primary".to_string();
-                            return;
-                        }
-                        let id = m.id.clone();
-                        match make_primary(&id) {
-                            Ok(()) => {
-                                if fixture_enabled() {
-                                    // No hardware: show the effect by moving the marker.
-                                    for (i, mm) in s.monitors.iter_mut().enumerate() {
-                                        mm.primary = i == s.selected;
-                                    }
-                                } else {
-                                    reload_monitors_keep_selection(s);
-                                }
-                                s.draft_pos.clear();
-                                s.apply_msg = format!("{id} is now primary");
-                            }
-                            Err(e) => s.apply_msg = e,
-                        }
+                        make_selected_primary(s)
                     })),
             ]
             .into_iter()
@@ -3170,6 +3190,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .wrap(),
         ],
     );
+    let detail_title = s
+        .monitors
+        .get(s.selected)
+        .map(|m| {
+            let name = if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() };
+            format!(
+                "Monitor {} - {name}{}",
+                s.selected + 1,
+                if m.primary { " (Primary)" } else { "" }
+            )
+        })
+        .unwrap_or_default();
     // Only the selected tab's groups are mounted; the rest keep their state
     // in `State` and rebuild when the tab comes back.
     let mut shown: Vec<El> = Vec::new();
@@ -3199,6 +3231,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .flex_basis(320.0)
                         .min_w(280.0)
                         .grow(1.0)
+                        .child(
+                            text(detail_title)
+                                .key("monitor-detail-title")
+                                .font(type_::BODY)
+                                .color(t.text),
+                        )
                         .children([mode_section, picture_section]),
                 ),
         ),
@@ -3323,6 +3361,135 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
     if let Some(action) = s.pending_action.clone() {
+        if let PendingAction::MonitorSettings { index } = action {
+            let idx = index.min(s.monitors.len().saturating_sub(1));
+            let m = s.monitors.get(idx).cloned();
+            let name = m
+                .as_ref()
+                .map(|m| if m.name.is_empty() { m.id.clone() } else { m.name.clone() })
+                .unwrap_or_default();
+            let title = match &m {
+                Some(m) if m.primary => format!("Monitor {} - {name} (Primary)", idx + 1),
+                _ => format!("Monitor {} - {name}", idx + 1),
+            };
+            let mode_opts: Vec<String> = m
+                .as_ref()
+                .map(|m| m.modes.iter().map(|x| x.to_string()).collect())
+                .unwrap_or_default();
+            let cur = selected_mode(s).map(|x| x.to_string());
+            let trigger = rune_kit::Select::new("dlg-mode-select", &mode_opts)
+                .current(cur.as_deref())
+                .placeholder("choose a mode")
+                .width(240.0)
+                .open_state(&s.mode_select, |s: &mut State| &mut s.mode_select)
+                .on_choose(|s: &mut State, label: &str, _tx: &mut Tx| {
+                    if let Some(i) = s
+                        .monitors
+                        .get(s.selected)
+                        .and_then(|m| m.modes.iter().position(|x| x.to_string() == label))
+                    {
+                        s.mode_idx = i;
+                    }
+                })
+                .build_trigger(&k);
+            let body = col()
+                .key("monitor-settings-body")
+                .gap(space::S2)
+                .child(
+                    text(format!(
+                        "{} - {}",
+                        m.as_ref().map(monitor_label).unwrap_or_default(),
+                        if s.controls_loading {
+                            "reading controls...".to_string()
+                        } else {
+                            format!(
+                                "brightness {} - contrast {} - volume {}",
+                                s.brightness
+                                    .map(|v| format!("{v}%"))
+                                    .unwrap_or_else(|| "n/a".into()),
+                                s.contrast
+                                    .map(|v| format!("{v}%"))
+                                    .unwrap_or_else(|| "n/a".into()),
+                                s.volume
+                                    .map(|(v, max)| format!("{v}/{max}"))
+                                    .unwrap_or_else(|| "n/a".into()),
+                            )
+                        }
+                    ))
+                    .key("monitor-settings-summary")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+                )
+                .child(
+                    row()
+                        .key("monitor-settings-mode")
+                        .gap(space::S2)
+                        .center_y()
+                        .child(trigger)
+                        .child(button("dlg-apply-mode", "Apply", t, |s, _| {
+                            apply_selected_mode(s)
+                        })),
+                )
+                .child(
+                    row()
+                        .key("monitor-settings-actions")
+                        .gap(space::S2)
+                        .center_y()
+                        .child(button("dlg-toggle-hdr", "HDR", t, move |s, _| {
+                            if locked_by_confirm(s) {
+                                return;
+                            }
+                            let Some(m) = s.monitors.get(s.selected) else { return };
+                            s.pending_action = Some(PendingAction::Hdr {
+                                id: m.id.clone(),
+                                enable: !m.hdr.unwrap_or(false),
+                            });
+                        }))
+                        .child(button("dlg-make-primary", "Make primary", t, |s, _| {
+                            make_selected_primary(s)
+                        })),
+                )
+                .child(
+                    text(s.apply_msg.clone())
+                        .key("dlg-msg")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .role("status")
+                        .live_region(rune::LiveRegion::Polite)
+                        .wrap(),
+                );
+            rune_kit::Dialog::new("monitor-settings-dialog", title)
+                .open(true)
+                .child(body)
+                .child(
+                    row()
+                        .key("monitor-settings-footer")
+                        .gap(space::S2)
+                        .justify_end()
+                        .w_full()
+                        .child(button("dlg-close", "Close", t, |s, _| s.pending_action = None)),
+                )
+                .on_close(|s: &mut State| s.pending_action = None)
+                .fit()
+                .build(&k, &mut overlays);
+            // The mode listbox must paint above the dialog: mount its overlay
+            // after the dialog itself.
+            rune_kit::Select::new("dlg-mode-select", &mode_opts)
+                .current(cur.as_deref())
+                .placeholder("choose a mode")
+                .width(240.0)
+                .open_state(&s.mode_select, |s: &mut State| &mut s.mode_select)
+                .on_choose(|s: &mut State, label: &str, _tx: &mut Tx| {
+                    if let Some(i) = s
+                        .monitors
+                        .get(s.selected)
+                        .and_then(|m| m.modes.iter().position(|x| x.to_string() == label))
+                    {
+                        s.mode_idx = i;
+                    }
+                })
+                .build_overlay(&k, &mut overlays);
+        } else {
         let (title, body, done) = match &action {
             PendingAction::Hdr { id, enable } => (
                 format!("Turn HDR {}?", if *enable { "on" } else { "off" }),
@@ -3339,6 +3506,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 format!("Delete {name}?"),
                 "The saved profile goes away; your displays are not changed.".to_string(),
                 "Delete".to_string(),
+            ),
+            // Handled above; unreachable in this branch.
+            PendingAction::MonitorSettings { .. } => (
+                String::new(),
+                String::new(),
+                String::new(),
             ),
         };
         let confirm_action = action.clone();
@@ -3373,6 +3546,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 Err(e) => s.apply_msg = e,
                             },
                             PendingAction::QuitWithConfirm => tx.quit(),
+                            PendingAction::MonitorSettings { .. } => {}
                             PendingAction::DeleteProfile { name } => {
                                 let mut st = settings::load().0;
                                 if st.profiles.remove(&name).is_some() {
@@ -3394,6 +3568,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             // Hug the content instead of filling the window.
             .fit()
             .build(&k, &mut overlays);
+        }
     }
 
     rune_kit::root(window, overlays)
@@ -3520,6 +3695,10 @@ const SCENES: &[(&str, fn(&mut State))] = &[
     ("dialog", |s| {
         s.section = 0;
         s.pending_action = Some(PendingAction::Hdr { id: "\\.\\DISPLAY1".into(), enable: true });
+    }),
+    ("monitor-settings", |s| {
+        s.section = 0;
+        s.pending_action = Some(PendingAction::MonitorSettings { index: 0 });
     }),
 ];
 
