@@ -101,6 +101,8 @@ struct State {
     /// Selected section tab (remembered while the window hides, not persisted).
     section: usize,
     monitors: Vec<display_core::MonitorInfo>,
+    /// Known displays that are software-detached (not in `monitors`).
+    detached: Vec<display_core::KnownMonitor>,
     selected: usize,
     mode_idx: usize,
     /// DDC/CI brightness (percent) of the selected monitor; None = no control.
@@ -303,6 +305,59 @@ fn monitors() -> Vec<display_core::MonitorInfo> {
         display_core::fixture_monitors()
     } else {
         display_core::monitors()
+    }
+}
+
+/// Every display the system knows about, attached or detached.
+fn known_monitors() -> Vec<display_core::KnownMonitor> {
+    if fixture_enabled() {
+        display_core::sample_fixture().known_monitors()
+    } else {
+        display_core::known_monitors()
+    }
+}
+
+/// Detach or attach one display by stable id, refreshing the window's lists.
+fn set_monitor_enabled(s: &mut State, stable_id: &str, enable: bool) {
+    if locked_by_confirm(s) {
+        return;
+    }
+    if fixture_enabled() {
+        // No hardware: move the monitor between the attached and detached
+        // lists so the UI flow is exercisable headless.
+        let sid = stable_id.to_string();
+        if enable {
+            s.detached.retain(|k| k.stable_id != sid);
+            s.apply_msg = format!("attached {stable_id}");
+        } else if let Some(pos) = s.monitors.iter().position(|m| m.stable_id == sid) {
+            if s.monitors.len() < 2 {
+                s.apply_msg = "cannot detach the last display".to_string();
+                return;
+            }
+            let m = s.monitors.remove(pos);
+            s.detached.push(display_core::KnownMonitor {
+                stable_id: m.stable_id.clone(),
+                name: m.name.clone(),
+                active: false,
+            });
+            s.selected = s.selected.min(s.monitors.len() - 1);
+            s.draft_pos.clear();
+            refresh_selected_monitor(s);
+            s.apply_msg = format!("detached {stable_id}");
+        }
+        return;
+    }
+    match display_core::set_enabled(&[(stable_id.to_string(), enable)]) {
+        Ok(()) => {
+            s.draft_pos.clear();
+            reload_monitors_keep_selection(s);
+            s.apply_msg = format!(
+                "{} {}",
+                if enable { "attached" } else { "detached" },
+                stable_id
+            );
+        }
+        Err(e) => s.apply_msg = e,
     }
 }
 
@@ -687,6 +742,14 @@ fn make_primary(id: &str) -> Result<(), String> {
     } else {
         display_core::make_primary(id)
     }
+}
+
+/// Attach/detach one display by stable id (fixture-aware).
+fn set_enabled_one(stable_id: &str, enable: bool) -> Result<(), String> {
+    if fixture_enabled() {
+        return display_core::sample_fixture().set_enabled(&[(stable_id.to_string(), enable)]);
+    }
+    display_core::set_enabled(&[(stable_id.to_string(), enable)])
 }
 
 /// Move active display sources: all at once, since `SetDisplayConfig` takes
@@ -1087,8 +1150,10 @@ fn apply_profile_ui(s: &mut State, tx: &mut Tx, idx: usize) {
         return;
     }
     let Some(p) = s.profiles.get(idx).cloned() else { return };
-    let before = display_core::capture_profile(
+    let detached: Vec<String> = s.detached.iter().map(|k| k.stable_id.clone()).collect();
+    let before = display_core::capture_profile_with_known(
         &s.monitors,
+        &detached,
         "before",
         s.audio_default.iter().cloned().collect(),
     );
@@ -1098,6 +1163,8 @@ fn apply_profile_ui(s: &mut State, tx: &mut Tx, idx: usize) {
     if out.iter().all(|(_, r)| r.is_err()) {
         return;
     }
+    // Attach/detach changed the topology: refresh the lists.
+    reload_monitors_keep_selection(s);
     s.confirm = Some(Confirm {
         name: p.name,
         before,
@@ -1122,6 +1189,7 @@ fn revert_profile(s: &mut State, tx: &mut Tx) {
     let Some(c) = s.confirm.take() else { return };
     tx.set_document_edited(false);
     let out = apply_profile_to(&s.monitors, &c.before);
+    reload_monitors_keep_selection(s);
     notify(s, tx, format!("profile {} reverted: {}", c.name, profile_summary(&out)), false);
 }
 
@@ -1358,7 +1426,12 @@ fn save_named_profile(name: &str) -> Result<(), String> {
         return Err("\"primary\" is reserved for the primary-toggle action".to_string());
     }
     let audio: Vec<String> = default_audio().into_iter().collect();
-    let profile = display_core::capture_profile(&monitors(), name, audio);
+    let detached: Vec<String> = known_monitors()
+        .into_iter()
+        .filter(|k| !k.active)
+        .map(|k| k.stable_id)
+        .collect();
+    let profile = display_core::capture_profile_with_known(&monitors(), &detached, name, audio);
     if profile.monitors.is_empty() {
         return Err("no monitors to capture".to_string());
     }
@@ -1585,6 +1658,7 @@ fn init() -> State {
         audio_order: settings.audio_order,
         audio_sort: rune_kit::SortableState::default(),
         section: 0,
+        detached: known_monitors().into_iter().filter(|k| !k.active).collect(),
         monitors,
         selected: 0,
         mode_idx,
@@ -1823,6 +1897,7 @@ fn refresh_selected_monitor(s: &mut State) {
 /// re-reading its controls. Used after any action that changes the topology.
 fn reload_monitors_keep_selection(s: &mut State) {
     let prev_id = s.monitors.get(s.selected).map(|m| m.stable_id.clone());
+    s.detached = known_monitors().into_iter().filter(|k| !k.active).collect();
     s.monitors = ordered_monitors();
     s.selected = prev_id
         .and_then(|id| s.monitors.iter().position(|m| m.stable_id == id))
@@ -2777,11 +2852,44 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             )
     };
 
+    // Displays that were detached (software-disabled): listed below the
+    // attached ones with the way back, so a detach is never a one-way door.
+    let detached_panel = if s.detached.is_empty() {
+        el().h(0.0)
+    } else {
+        let mut rows: Vec<El> = vec![
+            text("Detached displays")
+                .key("detached-title")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        ];
+        for (i, k) in s.detached.iter().enumerate() {
+            let sid = k.stable_id.clone();
+            let label = if k.name.is_empty() { k.stable_id.clone() } else { k.name.clone() };
+            rows.push(
+                row()
+                    .key(format!("detached-{i}"))
+                    .gap(space::S2)
+                    .center_y()
+                    .child(
+                        text(label)
+                            .key(format!("detached-name-{i}"))
+                            .font(type_::BODY)
+                            .color(t.text)
+                            .grow(1.0),
+                    )
+                    .child(button(format!("attach-{i}"), "Attach", t, move |s, _| {
+                        set_monitor_enabled(s, &sid, true)
+                    })),
+            );
+        }
+        col().key("detached-panel").gap(space::S1).children(rows)
+    };
     let displays_section = section(
         "displays",
         "Displays",
         &t,
-        vec![arrangement_preview, display_list],
+        vec![arrangement_preview, display_list, detached_panel],
     );
     let mode_section = section(
             "mode",
@@ -3372,6 +3480,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 Some(m) if m.primary => format!("Monitor {} - {name} (Primary)", idx + 1),
                 _ => format!("Monitor {} - {name}", idx + 1),
             };
+            let sid = m.as_ref().map(|m| m.stable_id.clone()).unwrap_or_default();
             let mode_opts: Vec<String> = m
                 .as_ref()
                 .map(|m| m.modes.iter().map(|x| x.to_string()).collect())
@@ -3447,6 +3556,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         }))
                         .child(button("dlg-make-primary", "Make primary", t, |s, _| {
                             make_selected_primary(s)
+                        }))
+                        .child(button("dlg-detach", "Detach", t, move |s, _| {
+                            if locked_by_confirm(s) {
+                                return;
+                            }
+                            set_monitor_enabled(s, &sid, false);
+                            s.pending_action = None;
                         })),
                 )
                 .child(
@@ -3965,6 +4081,57 @@ fn main() {
                     eprintln!("sudare: {e}");
                     std::process::exit(1);
                 }
+            }
+        }
+        return;
+    }
+
+    // `sudare known [--json]`: every display the system knows about, attached
+    // or detached (software-disabled). Read-only.
+    if args.first().map(String::as_str) == Some("known") {
+        let known = known_monitors();
+        if args.iter().any(|a| a == "--json") {
+            let json: Vec<serde_json::Value> = known
+                .iter()
+                .map(|k| {
+                    serde_json::json!({
+                        "stableId": k.stable_id,
+                        "name": k.name,
+                        "active": k.active,
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&json).unwrap_or_default());
+        } else {
+            for k in &known {
+                println!(
+                    "{} stable={} name={:?}",
+                    if k.active { "attached" } else { "detached" },
+                    k.stable_id,
+                    k.name
+                );
+            }
+        }
+        return;
+    }
+
+    // `sudare detach <stable-id>` / `sudare attach <stable-id>`: one display.
+    if let Some(first) = args.first().map(String::as_str)
+        && matches!(first, "detach" | "attach")
+    {
+        let enable = first == "attach";
+        let Some(sid) = args.get(1) else {
+            eprintln!("sudare: {first} needs a monitor stable id (see `sudare known`)");
+            std::process::exit(1);
+        };
+        match set_enabled_one(sid, enable) {
+            Ok(()) => println!(
+                "sudare: {} {sid}",
+                if enable { "attached" } else { "detached" }
+            ),
+            Err(e) => {
+                eprintln!("sudare: {first} failed: {e}");
+                std::process::exit(1);
             }
         }
         return;
@@ -4676,6 +4843,7 @@ mod tests {
             audio_order: Vec::new(),
             audio_sort: rune_kit::SortableState::default(),
             section: 0,
+            detached: Vec::new(),
             monitors: display_core::fixture_monitors(),
             selected: 0,
             mode_idx: 0,

@@ -3,8 +3,8 @@
 //! `WM_DISPLAYCHANGE` watcher window. Written from Win32 docs.
 
 use super::{
-    AudioEndpoint, ChangeCallback, Chord, DisplayBackend, HotkeyResults, Mode, MonitorInfo,
-    dedupe_sort_modes,
+    AudioEndpoint, ChangeCallback, Chord, DisplayBackend, HotkeyResults, KnownMonitor, Mode,
+    MonitorInfo, dedupe_sort_modes,
 };
 use std::ffi::c_void;
 use std::os::windows::io::IntoRawHandle;
@@ -19,7 +19,10 @@ use windows::Win32::Devices::Display::{
     GetDisplayConfigBufferSizes, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
     CapabilitiesRequestAndCapabilitiesReply, GetCapabilitiesStringLength,
     GetPhysicalMonitorsFromHMONITOR, GetVCPFeatureAndVCPFeatureReply, MC_VCP_CODE_TYPE,
-    PHYSICAL_MONITOR, QueryDisplayConfig, QDC_ONLY_ACTIVE_PATHS, SetMonitorBrightness, SetVCPFeature,
+    PHYSICAL_MONITOR, QueryDisplayConfig, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS,
+    SDC_ALLOW_CHANGES, SDC_APPLY, SDC_NO_OPTIMIZATION, SDC_SAVE_TO_DATABASE,
+    SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VALIDATE, SetDisplayConfig,
+    SetMonitorBrightness, SetVCPFeature,
 };
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, LUID};
 use windows::Win32::Media::Audio::{
@@ -484,6 +487,157 @@ impl DisplayBackend for WindowsBackend {
         Err("display configuration kept changing; try again".to_string())
     }
 
+    /// Every display the system knows about, attached or detached, from
+    /// `QDC_ALL_PATHS` so a software-detached TV is still listed (and can be
+    /// re-attached).
+    fn known_monitors(&self) -> Vec<KnownMonitor> {
+        let Some((all_paths, _)) = query_display_config(QDC_ALL_PATHS) else {
+            return Vec::new();
+        };
+        let mut out: Vec<KnownMonitor> = Vec::new();
+        for p in &all_paths {
+            if !p.targetInfo.targetAvailable.as_bool() {
+                continue;
+            }
+            let Some((device_path, friendly)) = target_name(p) else { continue };
+            if device_path.is_empty() {
+                continue;
+            }
+            if out
+                .iter()
+                .any(|k| k.stable_id.eq_ignore_ascii_case(&device_path))
+            {
+                continue;
+            }
+            out.push(KnownMonitor {
+                stable_id: device_path,
+                name: friendly,
+                active: p.flags & PATH_ACTIVE != 0,
+            });
+        }
+        out
+    }
+
+    /// Attach/detach displays by stable id in one `SetDisplayConfig` call.
+    /// Active targets are reused from the active topology (keeping their
+    /// source/target modes); a re-attached target supplies its path from
+    /// `QDC_ALL_PATHS` with no explicit mode so Windows picks the default,
+    /// then the caller sets the mode. `SDC_VALIDATE` runs first; a plan with
+    /// a mode-less attached path may retry with `SDC_ALLOW_CHANGES`.
+    fn set_enabled(&self, changes: &[(String, bool)]) -> Result<(), String> {
+        let Some((act_paths, act_modes)) = query_display_config(QDC_ONLY_ACTIVE_PATHS) else {
+            return Err("QueryDisplayConfig(active) failed".to_string());
+        };
+        let Some((all_paths, _)) = query_display_config(QDC_ALL_PATHS) else {
+            return Err("QueryDisplayConfig(all) failed".to_string());
+        };
+        let key_of = |p: &DISPLAYCONFIG_PATH_INFO| -> Option<String> {
+            target_name(p).map(|(d, _)| d.to_ascii_lowercase())
+        };
+        let mut desired: Vec<String> = act_paths.iter().filter_map(key_of).collect();
+        for (sid, enable) in changes {
+            let key = sid.to_ascii_lowercase();
+            let known = all_paths.iter().any(|p| {
+                p.targetInfo.targetAvailable.as_bool()
+                    && key_of(p).as_deref() == Some(key.as_str())
+            });
+            if !known {
+                return Err(format!("{sid} is not a known display"));
+            }
+            if *enable {
+                if !desired.contains(&key) {
+                    desired.push(key);
+                }
+            } else {
+                desired.retain(|d| d != &key);
+            }
+        }
+        if desired.is_empty() {
+            return Err("cannot detach the last display".to_string());
+        }
+        let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
+        for key in &desired {
+            if let Some(p) = act_paths
+                .iter()
+                .find(|p| key_of(p).as_deref() == Some(key.as_str()))
+            {
+                paths.push(*p);
+                continue;
+            }
+            // Re-attach: take an available path for the target, preferring a
+            // source no other desired display is using.
+            let mut cands: Vec<&DISPLAYCONFIG_PATH_INFO> = all_paths
+                .iter()
+                .filter(|p| {
+                    p.targetInfo.targetAvailable.as_bool()
+                        && key_of(p).as_deref() == Some(key.as_str())
+                })
+                .collect();
+            let used_sources: Vec<(u32, u32)> = paths
+                .iter()
+                .map(|q| (q.sourceInfo.adapterId.LowPart, q.sourceInfo.id))
+                .collect();
+            cands.sort_by_key(|p| {
+                used_sources.contains(&(p.sourceInfo.adapterId.LowPart, p.sourceInfo.id))
+            });
+            let Some(&mut_p) = cands.first() else {
+                return Err(format!("no available path for {key}"));
+            };
+            let mut np = *mut_p;
+            np.flags |= PATH_ACTIVE;
+            // SAFETY: union access on a path copy; modeInfoIdx is the active member.
+            unsafe {
+                np.sourceInfo.Anonymous.modeInfoIdx = MODE_INDEX_INVALID;
+                np.targetInfo.Anonymous.modeInfoIdx = MODE_INDEX_INVALID;
+            }
+            np.targetInfo.refreshRate.Numerator = 0;
+            np.targetInfo.refreshRate.Denominator = 0;
+            np.targetInfo.scanLineOrdering =
+                windows::Win32::Devices::Display::DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
+            if np.targetInfo.rotation.0 == 0 {
+                np.targetInfo.rotation =
+                    windows::Win32::Devices::Display::DISPLAYCONFIG_ROTATION_IDENTITY;
+            }
+            if np.targetInfo.scaling.0 == 0 {
+                np.targetInfo.scaling =
+                    windows::Win32::Devices::Display::DISPLAYCONFIG_SCALING_PREFERRED;
+            }
+            paths.push(np);
+        }
+        let modes = act_modes;
+        let mode_less = paths.iter().any(|p| {
+            // SAFETY: union access; modeInfoIdx is the active member.
+            let mi = unsafe { p.targetInfo.Anonymous.modeInfoIdx };
+            mi == MODE_INDEX_INVALID
+        });
+        let base = SDC_USE_SUPPLIED_DISPLAY_CONFIG;
+        // SAFETY: arrays are a complete display configuration; SDC_VALIDATE
+        // checks without applying.
+        let mut flags = base;
+        let mut rc = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), SDC_VALIDATE | base) };
+        if rc != 0 && mode_less {
+            flags = base | SDC_ALLOW_CHANGES;
+            // SAFETY: same, allowing Windows to resolve the mode-less path.
+            rc = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), SDC_VALIDATE | flags) };
+        }
+        if rc != 0 {
+            return Err(format!("SetDisplayConfig validation failed with code {rc}"));
+        }
+        // SAFETY: validated configuration; apply and persist.
+        let rc = unsafe {
+            SetDisplayConfig(
+                Some(&paths),
+                Some(&modes),
+                SDC_APPLY | flags | SDC_SAVE_TO_DATABASE | SDC_NO_OPTIMIZATION,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format!("SetDisplayConfig failed with code {rc}"))
+        }
+    }
+
     fn scale_setting(&self, monitor_id: &str) -> Result<Option<(String, i32)>, String> {
         let stable = stable_id_of(monitor_id)?;
         read_scale_step(&stable).map(Some)
@@ -764,6 +918,64 @@ struct TargetEntry {
     hdr_enabled: bool,
     adapter_id: LUID,
     target_id: u32,
+}
+
+/// Bit 0 of `DISPLAYCONFIG_PATH_INFO.flags` (MSDN DISPLAYCONFIG_PATH_ACTIVE).
+const PATH_ACTIVE: u32 = 1;
+/// `DISPLAYCONFIG_PATH_*_INFO.modeInfoIdx` "not supplied" sentinel (MSDN).
+const MODE_INDEX_INVALID: u32 = u32::MAX;
+
+/// `QueryDisplayConfig` with the buffer-size retry loop, for the given
+/// query flags. `None` on failure.
+fn query_display_config(
+    flags: windows::Win32::Devices::Display::QUERY_DISPLAY_CONFIG_FLAGS,
+) -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
+    for _ in 0..5 {
+        let mut num_paths: u32 = 0;
+        let mut num_modes: u32 = 0;
+        // SAFETY: out-params are valid locals.
+        let rc = unsafe { GetDisplayConfigBufferSizes(flags, &mut num_paths, &mut num_modes) };
+        if rc != ERROR_SUCCESS {
+            return None;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes as usize];
+        // SAFETY: buffers sized from the call above; counts are in/out.
+        let rc = unsafe {
+            QueryDisplayConfig(
+                flags,
+                &mut num_paths,
+                paths.as_mut_ptr(),
+                &mut num_modes,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if rc == ERROR_INSUFFICIENT_BUFFER {
+            continue;
+        }
+        if rc != ERROR_SUCCESS {
+            return None;
+        }
+        paths.truncate(num_paths as usize);
+        modes.truncate(num_modes as usize);
+        return Some((paths, modes));
+    }
+    None
+}
+
+/// Target device path + friendly name of any path (active or not).
+fn target_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<(String, String)> {
+    let mut tgt = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+    tgt.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+    tgt.header.size = std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+    tgt.header.adapterId = path.targetInfo.adapterId;
+    tgt.header.id = path.targetInfo.id;
+    // SAFETY: valid request packet for this path's target.
+    if unsafe { DisplayConfigGetDeviceInfo(&mut tgt.header) } != 0 {
+        return None;
+    }
+    Some((wide_str(&tgt.monitorDevicePath), wide_str(&tgt.monitorFriendlyDeviceName)))
 }
 
 fn query_active_targets() -> Vec<TargetEntry> {

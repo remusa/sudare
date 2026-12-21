@@ -116,6 +116,14 @@ pub struct MonitorEntry {
     /// Desktop origin when the profile was saved; `None` leaves the monitor
     /// where it is (profiles written before positions were captured).
     pub position: Option<[i32; 2]>,
+    /// `false` = the profile detaches this display. Absent in older profiles,
+    /// which means attached.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// One endpoint (the legacy shape) or a priority list.
@@ -164,6 +172,7 @@ pub fn profile_to_entry(p: &display_core::Profile) -> ProfileEntry {
                 mode: m.mode.map(|m| m.to_string()),
                 hdr: m.hdr,
                 position: m.position.map(|(x, y)| [x, y]),
+                enabled: m.enabled,
             })
             .collect(),
     }
@@ -184,6 +193,7 @@ pub fn entry_to_profile(name: &str, e: &ProfileEntry) -> display_core::Profile {
                 mode: m.mode.as_deref().and_then(|s| s.parse().ok()),
                 hdr: m.hdr,
                 position: m.position.map(|[x, y]| (x, y)),
+                enabled: m.enabled,
             })
             .collect(),
     }
@@ -387,6 +397,7 @@ mod tests {
                 mode: Some(display_core::Mode { width: 2560, height: 1440, refresh_hz: 120 }),
                 hdr: Some(true),
                 position: Some((0, 0)),
+                enabled: true,
             }],
         };
         st.profiles.insert("gaming".into(), profile_to_entry(&profile));
@@ -399,6 +410,17 @@ mod tests {
         assert_eq!(back.hotkeys["gaming"], "ctrl+shift+alt+pgup");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn legacy_monitor_entry_without_enabled_reads_as_enabled() {
+        let e: MonitorEntry =
+            serde_json::from_str(r#"{"stableId":"x","mode":null,"hdr":null,"position":null}"#)
+                .unwrap();
+        assert!(e.enabled);
+        let off: MonitorEntry =
+            serde_json::from_str(r#"{"stableId":"y","enabled":false}"#).unwrap();
+        assert!(!off.enabled);
     }
 
     #[test]

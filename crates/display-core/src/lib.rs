@@ -197,6 +197,22 @@ pub trait DisplayBackend: Send + Sync {
         Err("primary switching is not supported on this platform yet".to_string())
     }
 
+    /// Every display the system knows about, attached or detached. Default:
+    /// only the attached ones (no detach on this platform).
+    fn known_monitors(&self) -> Vec<KnownMonitor> {
+        self.monitors()
+            .into_iter()
+            .map(|m| KnownMonitor { stable_id: m.stable_id, name: m.name, active: true })
+            .collect()
+    }
+
+    /// Attach or detach displays by stable id in one layout change.
+    /// Default: unsupported.
+    fn set_enabled(&self, changes: &[(String, bool)]) -> Result<(), String> {
+        let _ = changes;
+        Err("detaching displays is not supported on this platform yet".to_string())
+    }
+
     /// Stored per-monitor scale step and the platform key holding it
     /// (0 = the recommended scale). Default: unsupported.
     fn scale_setting(&self, monitor_id: &str) -> Result<Option<(String, i32)>, String> {
@@ -417,6 +433,17 @@ pub struct MonitorSetting {
     /// Desktop origin `(x, y)` in physical pixels when the profile was saved.
     /// `None` leaves the monitor where it is (pre-geometry profiles).
     pub position: Option<(i32, i32)>,
+    /// `false` = the profile detaches this display (software disconnect).
+    /// `true` = attached; also what profiles written before this field imply.
+    pub enabled: bool,
+}
+
+/// A display the system knows about, attached or detached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownMonitor {
+    pub stable_id: String,
+    pub name: String,
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -490,20 +517,39 @@ fn profile_positions(
 
 /// Capture the live state as a profile (`sudare profile save <name>`).
 pub fn capture_profile(monitors: &[MonitorInfo], name: &str, audio: Vec<String>) -> Profile {
-    Profile {
-        name: name.to_string(),
-        ignore_missing: false,
-        audio,
-        monitors: monitors
-            .iter()
-            .map(|m| MonitorSetting {
-                stable_id: m.stable_id.clone(),
-                mode: m.current,
-                hdr: m.hdr,
-                position: m.rect.map(|r| (r.x, r.y)),
-            })
-            .collect(),
+    capture_profile_with_known(monitors, &[], name, audio)
+}
+
+/// Like [`capture_profile`], also recording detached displays (`enabled:
+/// false`, no mode/HDR/position) so applying the profile re-detaches them.
+pub fn capture_profile_with_known(
+    monitors: &[MonitorInfo],
+    detached: &[String],
+    name: &str,
+    audio: Vec<String>,
+) -> Profile {
+    let mut out: Vec<MonitorSetting> = monitors
+        .iter()
+        .map(|m| MonitorSetting {
+            stable_id: m.stable_id.clone(),
+            mode: m.current,
+            hdr: m.hdr,
+            position: m.rect.map(|r| (r.x, r.y)),
+            enabled: true,
+        })
+        .collect();
+    for id in detached {
+        if !out.iter().any(|m| m.stable_id == *id) {
+            out.push(MonitorSetting {
+                stable_id: id.clone(),
+                mode: None,
+                hdr: None,
+                position: None,
+                enabled: false,
+            });
+        }
     }
+    Profile { name: name.to_string(), ignore_missing: false, audio, monitors: out }
 }
 
 /// Apply a profile: every entry is either a change with its result or an
@@ -520,8 +566,46 @@ pub fn apply_profile(
         return vec![("display".to_string(), Err("no monitor attached".into()))];
     }
     let mut out = Vec::new();
+    // Attach/detach first: a display has to exist before its mode can be set.
+    let known = backend.known_monitors();
+    let mut changes: Vec<(String, bool)> = Vec::new();
     for want in &profile.monitors {
-        let mut hits = monitors.iter().filter(|m| m.stable_id == want.stable_id);
+        let active = monitors.iter().any(|m| m.stable_id == want.stable_id);
+        if want.enabled && !active {
+            // Only a display the system still knows about can be re-attached;
+            // a truly gone one keeps the old missing-monitor rule below.
+            if known
+                .iter()
+                .any(|k| k.stable_id == want.stable_id && !k.active)
+            {
+                changes.push((want.stable_id.clone(), true));
+            }
+        } else if !want.enabled && active {
+            changes.push((want.stable_id.clone(), false));
+        }
+    }
+    let mut live: Vec<MonitorInfo> = monitors.to_vec();
+    if !changes.is_empty() {
+        let desc = changes
+            .iter()
+            .map(|(id, on)| format!("{} {id}", if *on { "attach" } else { "detach" }))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let res = backend.set_enabled(&changes);
+        let ok = res.is_ok();
+        out.push((desc, res));
+        // Re-read the topology: attaching can assign new GDI names and modes.
+        if ok {
+            live = backend.monitors();
+        }
+    }
+    for want in &profile.monitors {
+        if !want.enabled {
+            // Detached (or the detach failed and it is still there): nothing
+            // else in this entry to apply.
+            continue;
+        }
+        let mut hits = live.iter().filter(|m| m.stable_id == want.stable_id);
         let now = match (hits.next(), hits.next()) {
             (None, _) => {
                 if profile.ignore_missing {
@@ -557,7 +641,7 @@ pub fn apply_profile(
     // saved origin differs from the live one, validated against the same
     // rules the editor uses (no overlap, one connected desktop). Monitors the
     // profile does not mention keep their live position.
-    match profile_positions(profile, monitors) {
+    match profile_positions(profile, &live) {
         Ok(Some(moves)) => out.push((format!("layout {}", moves.len()), backend.set_positions(&moves))),
         Ok(None) => {}
         Err(e) => out.push(("layout".to_string(), Err(e))),
@@ -784,11 +868,53 @@ pub fn summarize(monitors: &[MonitorInfo]) -> String {
 
 /// Canned backend for development/testing without hardware (no monitor
 /// attached, CI runners). Also the fixture the UI renders in tests.
-pub struct FixtureBackend(pub Vec<MonitorInfo>);
+/// `disabled` holds the stable ids this instance pretends are detached.
+pub struct FixtureBackend {
+    pub all: Vec<MonitorInfo>,
+    disabled: std::sync::Mutex<Vec<String>>,
+}
+
+impl FixtureBackend {
+    pub fn new(all: Vec<MonitorInfo>) -> Self {
+        FixtureBackend { all, disabled: std::sync::Mutex::new(Vec::new()) }
+    }
+}
 
 impl DisplayBackend for FixtureBackend {
     fn monitors(&self) -> Vec<MonitorInfo> {
-        self.0.clone()
+        let off = self.disabled.lock().map(|g| g.clone()).unwrap_or_default();
+        self.all.iter().filter(|m| !off.contains(&m.stable_id)).cloned().collect()
+    }
+
+    fn known_monitors(&self) -> Vec<KnownMonitor> {
+        let off = self.disabled.lock().map(|g| g.clone()).unwrap_or_default();
+        self.all
+            .iter()
+            .map(|m| KnownMonitor {
+                stable_id: m.stable_id.clone(),
+                name: m.name.clone(),
+                active: !off.contains(&m.stable_id),
+            })
+            .collect()
+    }
+
+    fn set_enabled(&self, changes: &[(String, bool)]) -> Result<(), String> {
+        let mut off = self.disabled.lock().map_err(|e| e.to_string())?;
+        let mut next = off.clone();
+        for (id, enable) in changes {
+            if !self.all.iter().any(|m| &m.stable_id == id) {
+                return Err(format!("{id} not found"));
+            }
+            next.retain(|d| d != id);
+            if !enable {
+                next.push(id.clone());
+            }
+        }
+        if next.len() >= self.all.len() {
+            return Err("cannot detach the last display".to_string());
+        }
+        *off = next;
+        Ok(())
     }
 
     /// Fixture applies always succeed; the app updates its own copy so the
@@ -808,7 +934,7 @@ impl DisplayBackend for FixtureBackend {
     /// Fixture move: every named id must be one of the canned monitors.
     fn set_positions(&self, positions: &[(String, i32, i32)]) -> Result<(), String> {
         for (id, _, _) in positions {
-            if !self.0.iter().any(|m| &m.id == id) {
+            if !self.all.iter().any(|m| &m.id == id) {
                 return Err(format!("{id} not found"));
             }
         }
@@ -844,7 +970,7 @@ impl DisplayBackend for FixtureBackend {
     }
 
     fn scale_setting(&self, monitor_id: &str) -> Result<Option<(String, i32)>, String> {
-        Ok(self.0.iter().find(|m| m.id == monitor_id).map(|m| {
+        Ok(self.all.iter().find(|m| m.id == monitor_id).map(|m| {
             (
                 format!("{}-key", m.stable_id),
                 FIXTURE_SCALE_STEP.load(std::sync::atomic::Ordering::Relaxed),
@@ -960,7 +1086,7 @@ pub fn sample_fixture() -> FixtureBackend {
         rect: Some(rect),
         modes: dedupe_sort_modes(modes),
     };
-    FixtureBackend(vec![
+    FixtureBackend::new(vec![
         m(
             r"\\.\DISPLAY1",
             true,
@@ -1100,6 +1226,16 @@ pub fn set_positions(positions: &[(String, i32, i32)]) -> Result<(), String> {
 /// Move displays against the fixture backend.
 pub fn fixture_set_positions(positions: &[(String, i32, i32)]) -> Result<(), String> {
     sample_fixture().set_positions(positions)
+}
+
+/// Every display the system knows about, attached or detached.
+pub fn known_monitors() -> Vec<KnownMonitor> {
+    backend().known_monitors()
+}
+
+/// Attach/detach displays by stable id on the real backend.
+pub fn set_enabled(changes: &[(String, bool)]) -> Result<(), String> {
+    backend().set_enabled(changes)
 }
 
 /// Read a monitor's brightness (percent) on the real backend.
@@ -1387,6 +1523,7 @@ mod tests {
             mode: Some(Mode { width: 800, height: 600, refresh_hz: 60 }),
             hdr: None,
             position: None,
+            enabled: true,
         });
         let out = apply_profile(&fixture, &ms, &gone);
         assert_eq!(out.len(), 1);
@@ -1399,6 +1536,49 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].1, Ok(()));
         assert!(out[0].0.contains("skipped"), "{}", out[0].0);
+    }
+
+    #[test]
+    fn profiles_capture_and_apply_detach_state() {
+        let fixture = sample_fixture();
+        let all = fixture.monitors();
+        let sid = all[1].stable_id.clone();
+        assert_eq!(fixture.known_monitors().len(), 2);
+        assert!(fixture.known_monitors().iter().all(|k| k.active));
+        fixture.set_enabled(&[(sid.clone(), false)]).unwrap();
+        let active = fixture.monitors();
+        assert_eq!(active.len(), 1);
+        assert!(!fixture.known_monitors().iter().find(|k| k.stable_id == sid).unwrap().active);
+
+        // Captured while detached: the disabled entry has no mode/hdr/position.
+        let saved = capture_profile_with_known(&active, &[sid.clone()], "tv only", Vec::new());
+        let off = saved.monitors.iter().find(|m| m.stable_id == sid).unwrap();
+        assert!(!off.enabled && off.mode.is_none() && off.position.is_none());
+
+        // Applying with it already detached leaves it detached.
+        let out = apply_profile(&fixture, &active, &saved);
+        assert!(out.iter().all(|(_, r)| r.is_ok()), "{out:?}");
+        assert_eq!(fixture.monitors().len(), 1);
+
+        // Applying with both attached detaches the second.
+        fixture.set_enabled(&[(sid.clone(), true)]).unwrap();
+        assert_eq!(fixture.monitors().len(), 2);
+        let both = fixture.monitors();
+        let out = apply_profile(&fixture, &both, &saved);
+        assert!(out.iter().any(|(what, r)| what.contains("detach") && r.is_ok()), "{out:?}");
+        assert_eq!(fixture.monitors().len(), 1);
+
+        // A profile with it enabled re-attaches it.
+        let mut on = saved.clone();
+        on.monitors.iter_mut().find(|m| m.stable_id == sid).unwrap().enabled = true;
+        let out = apply_profile(&fixture, &fixture.monitors(), &on);
+        assert!(out.iter().any(|(what, r)| what.contains("attach") && r.is_ok()), "{out:?}");
+        assert_eq!(fixture.monitors().len(), 2);
+
+        // Refuses to detach the last display.
+        let first = fixture.monitors()[0].stable_id.clone();
+        assert!(fixture.set_enabled(&[(first.clone(), false), (sid.clone(), false)]).is_err());
+        assert_eq!(fixture.monitors().len(), 2);
     }
 
     #[test]
