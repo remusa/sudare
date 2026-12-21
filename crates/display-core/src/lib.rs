@@ -9,6 +9,8 @@
 
 use std::sync::Arc;
 
+pub mod arrangement;
+
 #[cfg(windows)]
 mod windows;
 
