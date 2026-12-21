@@ -863,12 +863,25 @@ fn parse_mode(s: &str) -> Option<display_core::Mode> {
 /// (`canvas_w` x `canvas_h`), preserving aspect and centring the layout.
 /// Returns one `(left, top, width, height)` per monitor, in the same order;
 /// monitors without a rectangle are skipped.
+/// Breathing room between the frame of the arrangement canvas and the boxes.
+const PREVIEW_PAD: f32 = 14.0;
+
 fn preview_boxes(
     rects: &[(i32, i32, u32, u32)],
     canvas_w: f32,
     canvas_h: f32,
 ) -> Vec<(f32, f32, f32, f32)> {
-    let Some(first) = rects.first() else { return Vec::new() };
+    preview_layout(rects, canvas_w, canvas_h).0
+}
+
+/// [`preview_boxes`] plus the scale the picture was drawn at (desktop pixels
+/// per canvas point), so pointer travel converts to desktop pixels.
+fn preview_layout(
+    rects: &[(i32, i32, u32, u32)],
+    canvas_w: f32,
+    canvas_h: f32,
+) -> (Vec<(f32, f32, f32, f32)>, f32) {
+    let Some(first) = rects.first() else { return (Vec::new(), 1.0) };
     let mut min_x = first.0;
     let mut min_y = first.1;
     let mut max_x = first.0 + first.2 as i32;
@@ -881,20 +894,25 @@ fn preview_boxes(
     }
     let span_w = (max_x - min_x).max(1) as f32;
     let span_h = (max_y - min_y).max(1) as f32;
-    let scale = (canvas_w / span_w).min(canvas_h / span_h);
-    let off_x = (canvas_w - span_w * scale) / 2.0;
-    let off_y = (canvas_h - span_h * scale) / 2.0;
-    rects
-        .iter()
-        .map(|&(x, y, w, h)| {
-            (
-                off_x + (x - min_x) as f32 * scale,
-                off_y + (y - min_y) as f32 * scale,
-                w as f32 * scale,
-                h as f32 * scale,
-            )
-        })
-        .collect()
+    let inner_w = (canvas_w - 2.0 * PREVIEW_PAD).max(1.0);
+    let inner_h = (canvas_h - 2.0 * PREVIEW_PAD).max(1.0);
+    let scale = (inner_w / span_w).min(inner_h / span_h);
+    let off_x = PREVIEW_PAD + (inner_w - span_w * scale) / 2.0;
+    let off_y = PREVIEW_PAD + (inner_h - span_h * scale) / 2.0;
+    (
+        rects
+            .iter()
+            .map(|&(x, y, w, h)| {
+                (
+                    off_x + (x - min_x) as f32 * scale,
+                    off_y + (y - min_y) as f32 * scale,
+                    w as f32 * scale,
+                    h as f32 * scale,
+                )
+            })
+            .collect(),
+        scale,
+    )
 }
 
 
@@ -2397,28 +2415,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // drops the draft.
     const ARR_CANVAS_W: f32 = 260.0;
     const ARR_CANVAS_H: f32 = 132.0;
-    // The scale the picture was drawn at: desktop pixels per canvas point,
-    // so pointer travel (window points) converts to desktop pixels.
     let (arr_boxes, arr_scale) = {
         let eff: Vec<(i32, i32, u32, u32)> = s
             .monitors
             .iter()
             .filter_map(|m| effective_rect(s, m).map(|r| (r.x, r.y, r.width, r.height)))
             .collect();
-        let mut min_x = i32::MAX;
-        let mut min_y = i32::MAX;
-        let mut max_x = i32::MIN;
-        let mut max_y = i32::MIN;
-        for &(x, y, w, h) in &eff {
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x + w as i32);
-            max_y = max_y.max(y + h as i32);
-        }
-        let span_w = (max_x - min_x).max(1) as f32;
-        let span_h = (max_y - min_y).max(1) as f32;
-        let scale = (ARR_CANVAS_W / span_w).min(ARR_CANVAS_H / span_h);
-        (preview_boxes(&eff, ARR_CANVAS_W, ARR_CANVAS_H), scale)
+        preview_layout(&eff, ARR_CANVAS_W, ARR_CANVAS_H)
     };
     let arrangement_preview = {
         let mut kids: Vec<El> = Vec::new();
@@ -4357,7 +4360,7 @@ mod tests {
     use super::{
         confirm_step, discard_arrangement, draft_error, effective_rect, hotkey_bindings, parse_mode,
         parse_positions, preview_boxes, reorder, scale_step_for, sort_audio_by_preference, tray_menu,
-        tray_tooltip, State,
+        tray_tooltip, State, PREVIEW_PAD,
     };
 
     #[test]
@@ -4539,8 +4542,12 @@ mod tests {
         // Second monitor touches the first one's right edge, top-aligned.
         assert!((l1 - (l0 + w0)).abs() < 0.01);
         assert!((t0 - t1).abs() < 0.01);
-        // The whole layout scales to the canvas width (5760x2160 -> 260 wide).
-        assert!((w0 + w1 - 260.0).abs() < 0.01);
+        // The whole layout scales to the padded canvas width (5760x2160 ->
+        // 260 - 2 * PREVIEW_PAD wide) and sits inside the padding.
+        assert!((l0 - PREVIEW_PAD).abs() < 0.01, "{l0}");
+        assert!((w0 + w1 - (260.0 - 2.0 * PREVIEW_PAD)).abs() < 0.01);
+        // Height is also inside the padded canvas.
+        assert!(t0 >= PREVIEW_PAD && t0 + h0 <= 132.0 - PREVIEW_PAD + 0.01);
         // Negative coordinates and gaps are honoured.
         let gap = [(0, 0, 1000, 500), (-1000, 200, 500, 500)];
         let g = preview_boxes(&gap, 200.0, 200.0);
