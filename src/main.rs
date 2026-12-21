@@ -2538,6 +2538,56 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .into_iter()
             .collect(),
         );
+    // About: what a bug report needs first - the version, where the files
+    // live, and the one command that dumps the rest.
+    let about_section = section(
+        "about",
+        "About",
+        &t,
+        vec![
+            field(
+                "version",
+                &t,
+                text(format!("{VERSION} ({}-{})", std::env::consts::OS, std::env::consts::ARCH))
+                    .key("about-version")
+                    .font(type_::BODY)
+                    .color(t.text_secondary),
+            ),
+            field(
+                "settings",
+                &t,
+                text(format!(
+                    "{} (from {})",
+                    settings::new_settings_path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    s.source
+                ))
+                .key("about-settings")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+            ),
+            field(
+                "log",
+                &t,
+                text(
+                    log::path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "no log (no home directory)".to_string()),
+                )
+                .key("about-log")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+            ),
+            text("Run `sudare doctor` in a terminal for a full dump; `sudare --json` readouts are on `audio`, `monitors`, `scale` and `profile list`.")
+                .key("about-hint")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        ],
+    );
     // Only the selected tab's groups are mounted; the rest keep their state
     // in `State` and rebuild when the tab comes back.
     let mut shown: Vec<El> = Vec::new();
@@ -2578,6 +2628,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             audio_section,
             appearance_section,
             app_section,
+            about_section,
         ]),
     }
     let section_nav =
