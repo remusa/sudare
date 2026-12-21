@@ -1449,7 +1449,39 @@ fn init() -> State {
 /// Shared display-change bookkeeping. Returns true when the caller should
 /// reveal the window (setting on). Reveal itself is `show()` only — the
 /// spike's core invariant under test.
+/// Re-read everything that depends on the selected monitor: its current mode
+/// index and its DDC controls. Used when the selection moves and when the
+/// display topology changes.
+fn refresh_selected_monitor(s: &mut State) {
+    let id = s.monitors.get(s.selected).map(|m| m.id.clone());
+    s.mode_idx = s
+        .monitors
+        .get(s.selected)
+        .and_then(|m| {
+            let cur = m.current?;
+            m.modes.iter().position(|x| *x == cur)
+        })
+        .unwrap_or(0);
+    s.brightness = id.as_deref().and_then(brightness_of);
+    s.contrast = id.as_deref().and_then(contrast_of);
+    s.volume = id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::VOLUME));
+    s.input_src = id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::INPUT_SOURCE));
+    s.color_temp = id
+        .as_deref()
+        .and_then(|i| vcp_of(i, display_core::vcp::COLOR_TEMPERATURE));
+    s.power_state = id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::POWER_STATE));
+}
+
+/// A display-change event (a monitor turned on or off, resolution changed):
+/// the topology in `State` is stale from whenever the app last looked, so
+/// re-enumerate and re-read the selected monitor's controls before counting.
 fn note_display_change(s: &mut State) -> bool {
+    let prev_id = s.monitors.get(s.selected).map(|m| m.stable_id.clone());
+    s.monitors = ordered_monitors();
+    s.selected = prev_id
+        .and_then(|id| s.monitors.iter().position(|m| m.stable_id == id))
+        .unwrap_or_else(|| s.selected.min(s.monitors.len().saturating_sub(1)));
+    refresh_selected_monitor(s);
     s.changes += 1;
     s.mode = mode_summary();
     if s.show_on_change {
@@ -1802,19 +1834,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .selected(active)
                 .on_press(move |s: &mut State, _tx: &mut Tx| {
                     s.selected = i;
-                    s.mode_idx = 0;
                     s.apply_msg.clear();
-                    let id = s.monitors.get(i).map(|m| m.id.clone());
-                    s.brightness = id.as_deref().and_then(brightness_of);
-                    s.contrast = id.as_deref().and_then(contrast_of);
-                    s.volume = id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::VOLUME));
-                    s.input_src =
-                        id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::INPUT_SOURCE));
-                    s.color_temp = id
-                        .as_deref()
-                        .and_then(|i| vcp_of(i, display_core::vcp::COLOR_TEMPERATURE));
-                    s.power_state =
-                        id.as_deref().and_then(|i| vcp_of(i, display_core::vcp::POWER_STATE));
+                    refresh_selected_monitor(s);
                 })
                 .build(&k);
             rune_kit::SortableItem::with_handle(m.stable_id.clone(), label, move |handle| {
