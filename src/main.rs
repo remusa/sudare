@@ -1998,6 +1998,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         col()
             .key("profiles-panel")
             .gap(space::S2)
+            .child(
+                text(format!(
+                    "{} saved",
+                    s.profiles.len()
+                ))
+                .key("profiles-count")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+            )
             .children(profile_list)
             .children(profile_detail)
             .child(
@@ -2229,6 +2238,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .key("apply-msg")
                 .font(type_::LABEL)
                 .color(t.text_secondary)
+                // Announced when it changes: it is the only feedback for
+                // many actions (errors included).
+                .role("status")
+                .live_region(rune::LiveRegion::Polite)
                 .wrap()])
             .collect(),
         );
@@ -2433,6 +2446,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .key("hotkey-msg")
                         .font(type_::LABEL)
                         .color(t.text_secondary)
+                        .role("status")
+                        .live_region(rune::LiveRegion::Polite)
                         .wrap(),
                 );
     let sleep_section = section(
@@ -2485,6 +2500,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .key("sleep-msg")
                     .font(type_::LABEL)
                     .color(t.text_secondary)
+                    .role("status")
+                    .live_region(rune::LiveRegion::Polite)
                     .wrap(),
             ],
         );
