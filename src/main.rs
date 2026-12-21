@@ -842,6 +842,45 @@ fn parse_mode(s: &str) -> Option<display_core::Mode> {
     s.parse().ok()
 }
 
+/// Map monitor desktop rectangles into a fixed preview canvas
+/// (`canvas_w` x `canvas_h`), preserving aspect and centring the layout.
+/// Returns one `(left, top, width, height)` per monitor, in the same order;
+/// monitors without a rectangle are skipped.
+fn preview_boxes(
+    rects: &[(i32, i32, u32, u32)],
+    canvas_w: f32,
+    canvas_h: f32,
+) -> Vec<(f32, f32, f32, f32)> {
+    let Some(first) = rects.first() else { return Vec::new() };
+    let mut min_x = first.0;
+    let mut min_y = first.1;
+    let mut max_x = first.0 + first.2 as i32;
+    let mut max_y = first.1 + first.3 as i32;
+    for &(x, y, w, h) in rects {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x + w as i32);
+        max_y = max_y.max(y + h as i32);
+    }
+    let span_w = (max_x - min_x).max(1) as f32;
+    let span_h = (max_y - min_y).max(1) as f32;
+    let scale = (canvas_w / span_w).min(canvas_h / span_h);
+    let off_x = (canvas_w - span_w * scale) / 2.0;
+    let off_y = (canvas_h - span_h * scale) / 2.0;
+    rects
+        .iter()
+        .map(|&(x, y, w, h)| {
+            (
+                off_x + (x - min_x) as f32 * scale,
+                off_y + (y - min_y) as f32 * scale,
+                w as f32 * scale,
+                h as f32 * scale,
+            )
+        })
+        .collect()
+}
+
+
 /// Parse `positions <id> <x> <y> [<id> <x> <y> ...]`, validating each id
 /// against the live monitor list (so a typo is refused, not applied).
 /// Only the moved sources are returned; `SetDisplayConfig` takes the full
@@ -2239,11 +2278,81 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 })
         }));
 
+    // Arrangement preview: the current desktop topology drawn to scale, so
+    // the relative sizes and positions of the monitors are visible at a
+    // glance (the list below says the same thing in words). Read-only for
+    // now; drag editing comes with the draft model.
+    let arrangement_preview = {
+        const CANVAS_W: f32 = 260.0;
+        const CANVAS_H: f32 = 132.0;
+        let rects: Vec<(i32, i32, u32, u32)> = s
+            .monitors
+            .iter()
+            .filter_map(|m| m.rect.map(|r| (r.x, r.y, r.width, r.height)))
+            .collect();
+        let boxes = preview_boxes(&rects, CANVAS_W, CANVAS_H);
+        let mut kids: Vec<El> = Vec::new();
+        let mut bi = 0;
+        for (i, m) in s.monitors.iter().enumerate() {
+            if m.rect.is_none() {
+                continue;
+            }
+            let (left, top, w, h) = boxes[bi];
+            bi += 1;
+            let active = i == s.selected;
+            kids.push(
+                el()
+                    .key(format!("arrange-mon-{i}"))
+                    .role("button")
+                    .label(format!("monitor {}", monitor_label(m)))
+                    .absolute(left, top)
+                    .size(w, h)
+                    .radius(3.0)
+                    .fill(if active { t.indicator } else { t.card })
+                    .border(if active { 1.5 } else { 1.0 }, t.card_border)
+                    .focusable(true)
+                    .on_press({
+                        let i = i;
+                        move |s: &mut State, _tx: &mut Tx| {
+                            s.selected = i;
+                            s.apply_msg.clear();
+                            refresh_selected_monitor(s);
+                        }
+                    })
+                    .child(
+                        text(if m.primary { format!("{}*", i + 1) } else { format!("{}", i + 1) })
+                            .font(type_::LABEL)
+                            .color(if active { t.bg } else { t.text_secondary }),
+                    ),
+            );
+        }
+        if kids.is_empty() {
+            kids.push(
+                text("no monitor geometry")
+                    .key("arrange-empty")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            );
+        }
+        el()
+            .key("arrangement")
+            .label("Display arrangement")
+            .role("group")
+            // Fixed canvas: the boxes are laid out in these pixels, and a
+            // width query does not exist in Rune, so matching the container
+            // to the canvas is what keeps the aspect ratio honest.
+            .size(CANVAS_W, CANVAS_H)
+            .radius(radius::MD)
+            .fill(t.bg)
+            .border(1.0, t.separator)
+            .children(kids)
+    };
+
     let displays_section = section(
         "displays",
         "Displays",
         &t,
-        vec![display_list],
+        vec![arrangement_preview, display_list],
     );
     let mode_section = section(
             "mode",
@@ -3958,7 +4067,7 @@ fn apply_scale(arg: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        confirm_step, hotkey_bindings, parse_mode, parse_positions, reorder, scale_step_for,
+        confirm_step, hotkey_bindings, parse_mode, parse_positions, preview_boxes, reorder, scale_step_for,
         sort_audio_by_preference, tray_menu, tray_tooltip,
     };
 
@@ -4036,6 +4145,29 @@ mod tests {
         assert!(parse_mode("2560x1440").is_none());
         assert!(parse_mode("2560@60").is_none());
         assert!(parse_mode("axb@c").is_none());
+    }
+
+    #[test]
+    fn preview_boxes_preserve_aspect_and_place_side_by_side() {
+        let rects = [(0, 0, 3840u32, 2160u32), (3840, 0, 1920, 1080)];
+        let bx = preview_boxes(&rects, 260.0, 132.0);
+        assert_eq!(bx.len(), 2);
+        let (l0, t0, w0, h0) = bx[0];
+        let (l1, t1, w1, h1) = bx[1];
+        // Same aspect as the source rectangles.
+        assert!((w0 / h0 - 3840.0 / 2160.0).abs() < 0.01);
+        assert!((w1 / h1 - 1920.0 / 1080.0).abs() < 0.01);
+        // Second monitor touches the first one's right edge, top-aligned.
+        assert!((l1 - (l0 + w0)).abs() < 0.01);
+        assert!((t0 - t1).abs() < 0.01);
+        // The whole layout scales to the canvas width (5760x2160 -> 260 wide).
+        assert!((w0 + w1 - 260.0).abs() < 0.01);
+        // Negative coordinates and gaps are honoured.
+        let gap = [(0, 0, 1000, 500), (-1000, 200, 500, 500)];
+        let g = preview_boxes(&gap, 200.0, 200.0);
+        assert!(g[1].0 < g[0].0);
+        assert!(g[1].1 > g[0].1);
+        assert!(preview_boxes(&[], 260.0, 132.0).is_empty());
     }
 
     #[test]

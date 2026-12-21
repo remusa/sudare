@@ -191,3 +191,10 @@ active path instead of swapping two.
 Note: the app does not yet enforce `desktop_connected` or overlap checks on
 `set_positions` — that validation belongs to the UI draft (step 5) so the CLI
 stays a raw tool.
+
+Implementation note (step 4): the preview is a fixed 260x132 px canvas
+(`preview_boxes` maps rects into it, aspect preserved, centred) because Rune
+has no width query and fractional positioning would distort aspect. Boxes are
+`El::absolute` children of the canvas, each a pressable button that selects
+the monitor (`arrange-mon-N`), labelled with its list index (`1*` for the
+primary). Read-only: drag/keyboard/draft is step 5.
