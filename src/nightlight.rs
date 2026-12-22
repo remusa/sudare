@@ -812,6 +812,101 @@ pub fn pause_reason(_nl: &NightLightSettings) -> Option<String> {
     None
 }
 
+/// Read-only status for `sudare night-light [--json]` and `doctor`: what the
+/// schedule resolves to right now, the target, why the filter would pause,
+/// and which outputs accept gamma (HDR skipped). Never writes a ramp.
+pub fn status_json() -> serde_json::Value {
+    let st = crate::settings::load().0;
+    let nl = st.night_light.clone();
+    let monitors = display_core::monitors();
+    let gamma: Vec<serde_json::Value> = monitors
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "id": m.id,
+                "name": m.name,
+                "hdr": m.hdr,
+                "hdrSkipped": m.hdr == Some(true),
+                "gamma": m.hdr != Some(true) && display_core::gamma::supports(&m.id),
+            })
+        })
+        .collect();
+    let Some(nl) = nl else {
+        return serde_json::json!({
+            "installed": false,
+            "enabled": false,
+            "monitors": gamma,
+        });
+    };
+    let now = local_now();
+    let events = now.and_then(|n| {
+        nl.resolve_events(n.year, n.day_of_year, n.utc_offset_minutes)
+            .map(|e| (n, e))
+    });
+    let phase = events.map(|(n, e)| nl.phase(n.minutes, e));
+    let brightness = phase.map(|p| match nl.brightness_mode {
+        BrightnessMode::Gamma => p.brightness,
+        BrightnessMode::Nits => perceptual_percent(p.brightness),
+    });
+    let hhmm = |minutes: f64| {
+        let m = minutes.rem_euclid(1440.0).round() as i64;
+        format!("{:02}:{:02}", m / 60, m % 60)
+    };
+    serde_json::json!({
+        "installed": true,
+        "enabled": nl.enabled,
+        "schedule": match &nl.schedule {
+            Schedule::Manual { day_time, night_time } => serde_json::json!({
+                "mode": "manual", "dayTime": day_time, "nightTime": night_time,
+            }),
+            Schedule::Location { lat, lon } => serde_json::json!({
+                "mode": "location", "lat": lat, "lon": lon,
+            }),
+        },
+        "dayEvent": events.map(|(_, e)| hhmm(e.0)),
+        "nightEvent": events.map(|(_, e)| hhmm(e.1)),
+        "phase": phase.map(|p| p.label()),
+        "temperatureK": phase.map(|p| p.temperature_k),
+        "brightness": brightness,
+        "brightnessMode": match nl.brightness_mode {
+            BrightnessMode::Gamma => "gamma",
+            BrightnessMode::Nits => "nits",
+        },
+        "transitionMinutes": nl.transition_minutes,
+        "offsetMinutes": nl.transition_offset_minutes,
+        "gammaSmoothing": nl.gamma_smoothing,
+        "gammaPollMs": nl.gamma_poll_ms,
+        "fullscreenPause": nl.fullscreen_pause,
+        "whitelist": nl.whitelist,
+        "paused": pause_reason(&nl),
+        "monitors": gamma,
+    })
+}
+
+/// One-line summaries for the non-JSON CLI output.
+pub fn status_lines() -> Vec<String> {
+    let v = status_json();
+    if !v["installed"].as_bool().unwrap_or(false) {
+        return vec!["night light: off (no nightLight block in settings)".into()];
+    }
+    let s = |k: &str| v[k].as_str().unwrap_or("-").to_string();
+    vec![
+        format!(
+            "night light: {}  phase={}  {} K  {}% ({})",
+            if v["enabled"].as_bool().unwrap_or(false) { "on" } else { "off" },
+            s("phase"),
+            v["temperatureK"].as_u64().map(|x| x.to_string()).unwrap_or_else(|| "-".into()),
+            v["brightness"].as_u64().map(|x| x.to_string()).unwrap_or_else(|| "-".into()),
+            s("brightnessMode"),
+        ),
+        format!(
+            "schedule: {}  day={}  night={}",
+            s("schedule.mode"), s("dayEvent"), s("nightEvent")
+        ),
+        format!("paused: {}", s("paused")),
+    ]
+}
+
 /// Start the night-light worker: one tick per second, reading the live
 /// settings each time so a save in the UI is picked up within a second.
 pub fn spawn() {

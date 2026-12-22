@@ -1,6 +1,7 @@
 # Night light (LightBulb-style gamma temperature/brightness)
 
-Status: draft, 2026-12-21
+Status: phases 1-6 landed 2026-12-22 (0.45.0); deferred: whitelist editor, time/lat-lon text inputs, location fields and hotkeys.
+Original draft: 2026-12-21
 Source of ideas: `Tyrrrz/LightBulb` (MIT, C#/WPF, Windows). Read-only reference —
 feature list from its README plus the user's list below.
 Scope: Windows-first. No DDC/CI involved: this is a GPU gamma ramp filter, not

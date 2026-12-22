@@ -104,6 +104,8 @@ struct State {
     monitors: Vec<display_core::MonitorInfo>,
     /// Known displays that are software-detached (not in `monitors`).
     detached: Vec<display_core::KnownMonitor>,
+    /// Night light block from settings (None = feature untouched/off).
+    night_light: Option<nightlight::NightLightSettings>,
     selected: usize,
     mode_idx: usize,
     /// DDC/CI brightness (percent) of the selected monitor; None = no control.
@@ -1613,6 +1615,7 @@ fn init() -> State {
         })
         .unwrap_or(0);
     let sleep = sleep_settings().ok();
+    let night_light = settings.night_light.clone();
     let brightness = monitors.first().and_then(|m| brightness_of(&m.id));
     let contrast = monitors.first().and_then(|m| contrast_of(&m.id));
     let first = monitors.first().map(|m| m.id.clone());
@@ -1660,6 +1663,7 @@ fn init() -> State {
         audio_sort: rune_kit::SortableState::default(),
         section: 0,
         detached: known_monitors().into_iter().filter(|k| !k.active).collect(),
+        night_light,
         monitors,
         selected: 0,
         mode_idx,
@@ -1959,6 +1963,51 @@ fn section(key: &str, title: &str, t: &tok::Theme, rows: Vec<El>) -> El {
 
 /// A row whose label sits in a fixed-width column, so controls line up down
 /// the page instead of drifting with the label's length.
+/// Store a whole night-light block, save, and refresh the window's copy.
+fn nl_save(s: &mut State, nl: nightlight::NightLightSettings) {
+    s.night_light = Some(nl.clone());
+    let mut st = settings::load().0;
+    st.night_light = Some(nl);
+    if let Err(e) = settings::save(&st) {
+        log_error!("saving night light: {e}");
+    }
+}
+
+/// Change the night-light block, save, and refresh the window's copy.
+fn nl_update(s: &mut State, f: impl FnOnce(&mut nightlight::NightLightSettings)) {
+    let mut nl = s
+        .night_light
+        .clone()
+        .unwrap_or_else(nightlight::NightLightSettings::default);
+    f(&mut nl);
+    nl_save(s, nl);
+}
+
+/// One stepper press (sign +/-1) on a night-light field: temperatures step
+/// 100 K, brightness 5%, transition 5 min, offset 15 min, times 15 min (wrapped
+/// around midnight), poll interval 500 ms. Values clamp to usable ranges.
+fn nl_step(nl: &mut nightlight::NightLightSettings, key: &str, sign: i32) {
+    let clamp = |v: i64, lo: i64, hi: i64| v.clamp(lo, hi);
+    match key {
+        "day-k" => nl.day_temperature_k = clamp(nl.day_temperature_k as i64 + sign as i64 * 100, 2000, 6600) as u32,
+        "night-k" => nl.night_temperature_k = clamp(nl.night_temperature_k as i64 + sign as i64 * 100, 2000, 6600) as u32,
+        "day-pct" => nl.day_brightness = clamp(nl.day_brightness as i64 + sign as i64 * 5, 0, 100) as u32,
+        "night-pct" => nl.night_brightness = clamp(nl.night_brightness as i64 + sign as i64 * 5, 0, 100) as u32,
+        "transition" => nl.transition_minutes = clamp(nl.transition_minutes as i64 + sign as i64 * 5, 0, 120) as i32,
+        "offset" => nl.transition_offset_minutes = clamp(nl.transition_offset_minutes as i64 + sign as i64 * 15, -60, 60) as i32,
+        "poll" => nl.gamma_poll_ms = clamp(nl.gamma_poll_ms as i64 + sign as i64 * 500, 0, 10000) as u32,
+        "day-time" | "night-time" => {
+            if let nightlight::Schedule::Manual { day_time, night_time } = &mut nl.schedule {
+                let field = if key == "day-time" { day_time } else { night_time };
+                let mins = nightlight::NightLightSettings::parse_hhmm(field).unwrap_or(420.0) as i64;
+                let next = (mins + sign as i64 * 15).rem_euclid(1440);
+                *field = format!("{:02}:{:02}", next / 60, next % 60);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn field(label: &str, t: &tok::Theme, control: El) -> El {
     row()
         .w_full()
@@ -3131,6 +3180,130 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
         })
         .build(&k);
+    let nl = s.night_light.clone();
+    let nightlight_section = match nl {
+        None => section(
+            "nightlight",
+            "Night light",
+            &t,
+            vec![
+                text("Gamma colour-temperature filter with a day/night schedule. Not set up yet.")
+                    .key("nightlight-none")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .wrap(),
+                button("nightlight-init", "Enable night light", t, |s, _| {
+                    let mut d = nightlight::NightLightSettings::default();
+                    d.enabled = true;
+                    nl_save(s, d);
+                }),
+            ],
+        ),
+        Some(nl) => {
+            let step = |key: &'static str, label: &'static str, shown: String, dec: &'static str, inc: &'static str| {
+                field(
+                    label,
+                    &t,
+                    row()
+                        .gap(space::S2)
+                        .center_y()
+                        .child(button(format!("nightlight-{key}-dec"), dec, t, move |s, _| {
+                            nl_update(s, |nl| nl_step(nl, key, -1))
+                        }))
+                        .child(text(shown).key(format!("nightlight-{key}")).font(type_::BODY).color(t.text))
+                        .child(button(format!("nightlight-{key}-inc"), inc, t, move |s, _| {
+                            nl_update(s, |nl| nl_step(nl, key, 1))
+                        })),
+                )
+            };
+            let (day_time, night_time) = match &nl.schedule {
+                nightlight::Schedule::Manual { day_time, night_time } => {
+                    (day_time.clone(), night_time.clone())
+                }
+                nightlight::Schedule::Location { .. } => ("location".into(), "location".into()),
+            };
+            let mode_row = field(
+                "schedule",
+                &t,
+                row()
+                    .gap(space::S2)
+                    .child(button("nightlight-sched-manual", "Manual", t, |s, _| {
+                        nl_update(s, |nl| {
+                            nl.schedule = nightlight::Schedule::Manual {
+                                day_time: "07:00".into(),
+                                night_time: "22:00".into(),
+                            }
+                        })
+                    }))
+                    .child(button("nightlight-sched-location", "Location", t, |s, _| {
+                        nl_update(s, |nl| {
+                            nl.schedule = nightlight::Schedule::Location { lat: 35.68, lon: 139.69 }
+                        })
+                    })),
+            );
+            let mode_bits = field(
+                "brightness",
+                &t,
+                row()
+                    .gap(space::S2)
+                    .child(button("nightlight-mode-gamma", "Gamma %", t, |s, _| {
+                        nl_update(s, |nl| nl.brightness_mode = nightlight::BrightnessMode::Gamma)
+                    }))
+                    .child(button("nightlight-mode-nits", "Perceptual %", t, |s, _| {
+                        nl_update(s, |nl| nl.brightness_mode = nightlight::BrightnessMode::Nits)
+                    })),
+            );
+            let status = nightlight::status_lines().join("\n");
+            section(
+                "nightlight",
+                "Night light",
+                &t,
+                vec![
+                    toggle("nightlight-enabled", "Enable", nl.enabled, t, &k, |s, _| {
+                        nl_update(s, |nl| nl.enabled = !nl.enabled)
+                    }),
+                    mode_bits,
+                    step("day-k", "Day temp", format!("{} K", nl.day_temperature_k), "-", "+"),
+                    step("night-k", "Night temp", format!("{} K", nl.night_temperature_k), "-", "+"),
+                    step("day-pct", "Day bright", format!("{}%", nl.day_brightness), "-", "+"),
+                    step("night-pct", "Night bright", format!("{}%", nl.night_brightness), "-", "+"),
+                    step("transition", "Transition", format!("{} min", nl.transition_minutes), "-5", "+5"),
+                    step("offset", "Offset", format!("{} min", nl.transition_offset_minutes), "-15", "+15"),
+                    mode_row,
+                    step("day-time", "Day at", day_time, "-15", "+15"),
+                    step("night-time", "Night at", night_time, "-15", "+15"),
+                    toggle("nightlight-smoothing", "Smooth", nl.gamma_smoothing, t, &k, |s, _| {
+                        nl_update(s, |nl| nl.gamma_smoothing = !nl.gamma_smoothing)
+                    }),
+                    toggle("nightlight-fullscreen", "Pause fullscreen", nl.fullscreen_pause, t, &k, |s, _| {
+                        nl_update(s, |nl| nl.fullscreen_pause = !nl.fullscreen_pause)
+                    }),
+                    step("poll", "Poll", format!("{} ms", nl.gamma_poll_ms), "-500", "+500"),
+                    field(
+                        "whitelist",
+                        &t,
+                        text(if nl.whitelist.is_empty() {
+                            "none".to_string()
+                        } else {
+                            nl.whitelist.join(", ")
+                        })
+                        .key("nightlight-whitelist")
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                    ),
+                    text(status)
+                        .key("nightlight-status")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .role("status")
+                        .live_region(rune::LiveRegion::Polite)
+                        .wrap(),
+                ],
+            )
+        }
+    };
+
     let audio_section = section(
             "audio",
             "Audio",
@@ -3358,6 +3531,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             sleep_section,
             audio_section,
             appearance_section,
+            nightlight_section,
             app_section,
             about_section,
         ]),
@@ -3781,6 +3955,13 @@ const SCENES: &[(&str, fn(&mut State))] = &[
             .collect();
     }),
     ("settings", |s| s.section = 2),
+    ("night-light", |s| {
+        s.section = 2;
+        let mut nl = nightlight::NightLightSettings::default();
+        nl.enabled = true;
+        nl.whitelist = vec!["photoshop.exe".into(), "davinci resolve.exe".into()];
+        s.night_light = Some(nl);
+    }),
     // Feedback states: a revert countdown, a message toast, a risky-action dialog.
     ("confirm", |s| {
         s.section = 1;
@@ -3879,6 +4060,21 @@ fn run_doctor() {
         if rune::login_item_status().is_enabled() { "on" } else { "off" }
     );
     println!("pinned window: {}", st.pinned_window);
+    for line in nightlight::status_lines() {
+        println!("{line}");
+    }
+    let nl_status = nightlight::status_json();
+    if let Some(list) = nl_status["monitors"].as_array() {
+        for m in list {
+            println!(
+                "gamma: {} ({}): gamma={}{}",
+                m["id"].as_str().unwrap_or("?"),
+                m["name"].as_str().unwrap_or("?"),
+                m["gamma"].as_bool().unwrap_or(false),
+                if m["hdrSkipped"].as_bool().unwrap_or(false) { " HDR-skipped" } else { "" }
+            );
+        }
+    }
     println!("theme: {} accent={} ({:?})", st.theme, st.accent, tok::ACCENT_NAMES[st.accent % theme::ACCENTS]);
     println!("show UI on display change: {}", st.show_ui_on_monitor_change);
     if !st.keyboard_brightness_shortcut.is_empty() {
@@ -4135,6 +4331,21 @@ fn main() {
             Err(e) => {
                 eprintln!("sudare: {first} failed: {e}");
                 std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    // `sudare night-light [--json]`: read-only schedule/phase/gamma status.
+    if args.first().map(String::as_str) == Some("night-light") {
+        if args.iter().any(|a| a == "--json") {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&nightlight::status_json()).unwrap_or_default()
+            );
+        } else {
+            for line in nightlight::status_lines() {
+                println!("{line}");
             }
         }
         return;
@@ -4612,6 +4823,30 @@ fn main() {
                     }
                     None => eprintln!("sudare: bad mode {:?} (want WxH@Hz)", &other[6..]),
                 },
+                "night-light" | "night-light status" => {
+                    for line in nightlight::status_lines() {
+                        eprintln!("sudare: {line}");
+                    }
+                }
+                other if other == "night-light on" || other == "night-light off" => {
+                    let want = other == "night-light on";
+                    let mut cur = settings::load().0;
+                    let Some(mut nl) = cur.night_light.clone() else {
+                        eprintln!("sudare: night light is not configured (see the Settings tab)");
+                        continue;
+                    };
+                    nl.enabled = want;
+                    cur.night_light = Some(nl);
+                    match settings::save(&cur) {
+                        Ok(()) => {
+                            eprintln!(
+                                "sudare: night light {} (gamma worker picks it up within a second)",
+                                if want { "on" } else { "off" }
+                            );
+                        }
+                        Err(e) => eprintln!("sudare: saving settings: {e}"),
+                    }
+                }
                 other if other.starts_with("pin") => {
                     let want = match other.trim() {
                         "pin on" => Some(true),
@@ -4853,6 +5088,7 @@ mod tests {
             audio_sort: rune_kit::SortableState::default(),
             section: 0,
             detached: Vec::new(),
+            night_light: None,
             monitors: display_core::fixture_monitors(),
             selected: 0,
             mode_idx: 0,
