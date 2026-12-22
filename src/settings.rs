@@ -45,6 +45,9 @@ pub struct Inner {
     pub profiles: Option<BTreeMap<String, ProfileEntry>>,
     pub hotkeys: Option<BTreeMap<String, String>>,
     pub theme: Option<String>,
+    // Sudare-only: opt-in Windows app+system theme switching.
+    pub windows_theme: Option<bool>,
+    pub windows_theme_prev: Option<[u32; 2]>,
     // Sudare-only: index into the accent row (tok::ACCENT_NAMES).
     pub accent: Option<usize>,
     // Sudare-only: snap animations instead of moving them.
@@ -77,6 +80,10 @@ pub struct Settings {
     pub hotkeys: BTreeMap<String, String>,
     /// System / Light / Dark, persisted as the legacy theme string.
     pub theme: ThemePref,
+    /// Opt-in Windows app+system theme switching (LightSwitch parity).
+    pub windows_theme: bool,
+    /// Previous registry values to restore when the switch is turned off.
+    pub windows_theme_prev: Option<(u32, u32)>,
     /// Chosen accent swatch, an index into `tok::ACCENT_NAMES`.
     pub accent: usize,
     /// Snap animations instead of moving them (also follows the OS setting).
@@ -242,6 +249,8 @@ fn parse(text: &str) -> Option<Settings> {
             .as_deref()
             .and_then(|text| text.parse().ok())
             .unwrap_or_default(),
+        windows_theme: file.settings.windows_theme.unwrap_or(false),
+        windows_theme_prev: file.settings.windows_theme_prev.map(|v| (v[0], v[1])),
         accent: file.settings.accent.unwrap_or(0),
         reduce_motion: file.settings.reduce_motion.unwrap_or(false),
         audio_order: file.settings.audio_order.unwrap_or_default(),
@@ -289,6 +298,8 @@ fn save_to(path: &std::path::Path, settings: &Settings) -> std::io::Result<()> {
             hotkeys: (!settings.hotkeys.is_empty()).then(|| settings.hotkeys.clone()),
             // Always written: the legacy Tauri app understands the string.
             theme: Some(settings.theme.to_string()),
+            windows_theme: Some(settings.windows_theme),
+            windows_theme_prev: settings.windows_theme_prev.map(|(a, b)| [a, b]),
             accent: Some(settings.accent),
             reduce_motion: Some(settings.reduce_motion),
             audio_order: (!settings.audio_order.is_empty()).then(|| settings.audio_order.clone()),

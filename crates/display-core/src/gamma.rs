@@ -112,3 +112,126 @@ pub fn gamma_monitors(monitors: &[MonitorInfo]) -> Vec<String> {
         .map(|m| m.id.clone())
         .collect()
 }
+
+/// Windows app/system theme (LightSwitch-style). Returns the current
+/// `(AppsUseLightTheme, SystemUsesLightTheme)` DWORDs (default 1 when the
+/// key or value is missing). Non-Windows returns `None`.
+#[cfg(windows)]
+pub fn get_windows_theme() -> Option<(u32, u32)> {
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, KEY_READ, REG_DWORD, RegOpenKeyExW, RegQueryValueExW,
+    };
+    use windows::core::PCWSTR;
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut hkey = windows::Win32::System::Registry::HKEY::default();
+    let ok = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR::from_raw(subkey.as_ptr()),
+            None,
+            KEY_READ,
+            &mut hkey,
+        )
+    }
+    .is_ok();
+    if !ok {
+        return Some((1, 1));
+    }
+    let read = |name: &str| -> u32 {
+        let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut ty = windows::Win32::System::Registry::REG_VALUE_TYPE::default();
+        let mut data = [0u8; 4];
+        let mut len = data.len() as u32;
+        let r = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR::from_raw(name.as_ptr()),
+                None,
+                Some(&mut ty),
+                Some(data.as_mut_ptr()),
+                Some(&mut len),
+            )
+        };
+        if r.is_ok() && ty == REG_DWORD && len >= 4 {
+            u32::from_le_bytes(data)
+        } else {
+            1
+        }
+    };
+    let apps = read("AppsUseLightTheme");
+    let system = read("SystemUsesLightTheme");
+    unsafe { windows::Win32::System::Registry::RegCloseKey(hkey) }.ok();
+    Some((apps, system))
+}
+
+#[cfg(not(windows))]
+pub fn get_windows_theme() -> Option<(u32, u32)> {
+    None
+}
+
+/// Write both theme DWORDs and broadcast `WM_SETTINGCHANGE("ImmersiveColorSet")`.
+/// `light=true` => light (1), `false` => dark (0). Returns Ok on success.
+#[cfg(windows)]
+pub fn set_windows_theme(light: bool) -> Result<(), String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, RegOpenKeyExW, RegSetValueExW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_BROADCAST, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    };
+    use windows::core::PCWSTR;
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut hkey = windows::Win32::System::Registry::HKEY::default();
+    let res = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR::from_raw(subkey.as_ptr()),
+            None,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
+    if res.is_err() { return Err(format!("RegOpenKeyExW: {res:?}")); }
+    let val: u32 = if light { 1 } else { 0 };
+    let bytes = val.to_le_bytes();
+    for name in ["AppsUseLightTheme", "SystemUsesLightTheme"] {
+        let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let r = unsafe {
+            RegSetValueExW(
+                hkey,
+                PCWSTR::from_raw(name.as_ptr()),
+                None,
+                REG_DWORD,
+                Some(&bytes),
+            )
+        };
+        if r.is_err() { return Err(format!("RegSetValueExW: {r:?}")); }
+    }
+    unsafe { windows::Win32::System::Registry::RegCloseKey(hkey) }.ok();
+    // Broadcast so explorer/apps reload.
+    let msg: Vec<u16> = "ImmersiveColorSet\0".encode_utf16().collect();
+    unsafe {
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            windows::Win32::Foundation::WPARAM(0),
+            windows::Win32::Foundation::LPARAM(msg.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            5000,
+            None,
+        )
+    };
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn set_windows_theme(_light: bool) -> Result<(), String> {
+    Err("windows theme switching is Windows-only".into())
+}

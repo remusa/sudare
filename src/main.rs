@@ -108,6 +108,10 @@ struct State {
     night_light: Option<nightlight::NightLightSettings>,
     /// Last resolved darkness applied for a Schedule theme, for catch-up.
     theme_resolved_dark: Option<bool>,
+    /// Opt-in: write the resolved day/night to the Windows app+system theme.
+    windows_theme: bool,
+    /// Previous registry values captured when the switch was turned on.
+    windows_theme_prev: Option<(u32, u32)>,
     selected: usize,
     mode_idx: usize,
     /// DDC/CI brightness (percent) of the selected monitor; None = no control.
@@ -1039,6 +1043,8 @@ fn save_settings(s: &State) {
     cur.pinned_window = s.pinned;
     cur.hotkeys = s.hotkeys.clone();
     cur.theme = s.theme;
+    cur.windows_theme = s.windows_theme;
+    cur.windows_theme_prev = s.windows_theme_prev;
     cur.accent = s.accent;
     cur.reduce_motion = s.reduce_motion;
     cur.audio_order = s.audio_order.clone();
@@ -1329,6 +1335,10 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             tx.set_color_scheme(scheme);
             if let Some(window) = window_handle() {
                 window.set_color_scheme(scheme);
+            }
+            if s.windows_theme {
+                let light = !desired;
+                let _ = display_core::gamma::set_windows_theme(light);
             }
             redraw = true;
         }
@@ -1648,6 +1658,8 @@ fn init() -> State {
     } else {
         None
     };
+    let windows_theme = settings.windows_theme;
+    let windows_theme_prev = settings.windows_theme_prev;
     let brightness = monitors.first().and_then(|m| brightness_of(&m.id));
     let contrast = monitors.first().and_then(|m| contrast_of(&m.id));
     let first = monitors.first().map(|m| m.id.clone());
@@ -1697,6 +1709,8 @@ fn init() -> State {
         detached: known_monitors().into_iter().filter(|k| !k.active).collect(),
         night_light,
         theme_resolved_dark,
+        windows_theme,
+        windows_theme_prev,
         monitors,
         selected: 0,
         mode_idx,
@@ -5128,6 +5142,8 @@ mod tests {
             detached: Vec::new(),
             night_light: None,
             theme_resolved_dark: None,
+            windows_theme: false,
+            windows_theme_prev: None,
             monitors: display_core::fixture_monitors(),
             selected: 0,
             mode_idx: 0,
