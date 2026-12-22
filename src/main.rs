@@ -1326,6 +1326,12 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // whenever it flips (startup and after sleep). A fullscreen/whitelisted
     // app holds the flip until it exits.
     if s.theme == theme::ThemePref::Schedule {
+        // Pick up on-disk edits to the night-light block (settings UI saves
+        // through nl_update into `s`, but an external edit or a rebuilt file
+        // is only visible by re-reading).
+        let disk = settings::load().0;
+        s.night_light = disk.night_light;
+        s.windows_theme = disk.windows_theme;
         let desired = s
             .night_light
             .as_ref()
