@@ -662,6 +662,19 @@ impl DisplayBackend for WindowsBackend {
         restore_scale_step(&stable, backup)
     }
 
+    fn scale_choices(&self, monitor_id: &str) -> Result<Option<Vec<u32>>, String> {
+        let info = dpi_scale_info(monitor_id)?;
+        Ok(Some(scale_choices_from_reply(&info)))
+    }
+
+    fn set_scale_live(&self, monitor_id: &str, percent: u32) -> Result<(), String> {
+        set_scale_live_windows(monitor_id, percent)
+    }
+
+    fn set_rotation(&self, monitor_id: &str, rotation: crate::Rotation) -> Result<(), String> {
+        set_rotation_windows(monitor_id, rotation)
+    }
+
     fn audio_endpoints(&self) -> Vec<AudioEndpoint> {
         enumerate_audio_endpoints()
     }
@@ -918,6 +931,11 @@ struct TargetEntry {
     hdr_enabled: bool,
     adapter_id: LUID,
     target_id: u32,
+    /// `DISPLAYCONFIG_PATH_TARGET_INFO.rotation` (MSDN: 2=90, 3=180, 4=270;
+    /// 0/1 = identity). The GDI DEVMODE `dmDisplayOrientation` is the same
+    /// 0..3 scale (DMDO_DEFAULT/90/180/270), so the path value is mapped
+    /// straight across on read.
+    rotation: Option<crate::Rotation>,
 }
 
 /// Bit 0 of `DISPLAYCONFIG_PATH_INFO.flags` (MSDN DISPLAYCONFIG_PATH_ACTIVE).
@@ -1052,6 +1070,17 @@ fn target_entry(path: &DISPLAYCONFIG_PATH_INFO) -> Option<TargetEntry> {
         hdr_enabled = bits & 0x2 != 0; // advancedColorEnabled
     }
 
+    // DISPLAYCONFIG_ROTATION: 0 = identity (older), 1 = IDENTITY, 2 = ROTATE90,
+    // 3 = ROTATE180, 4 = ROTATE270. Anything else (0 or out of range) reads as
+    // unknown; the GDI DEVMODE read is the fallback for the reported value
+    // in `monitor_info`.
+    let rotation = match path.targetInfo.rotation.0 {
+        1 => Some(crate::Rotation::Landscape),
+        2 => Some(crate::Rotation::Portrait),
+        3 => Some(crate::Rotation::LandscapeFlipped),
+        4 => Some(crate::Rotation::PortraitFlipped),
+        _ => None,
+    };
     Some(TargetEntry {
         gdi_name: wide_str(&src.viewGdiDeviceName),
         monitor_device_path: wide_str(&tgt.monitorDevicePath),
@@ -1060,6 +1089,7 @@ fn target_entry(path: &DISPLAYCONFIG_PATH_INFO) -> Option<TargetEntry> {
         hdr_enabled,
         adapter_id,
         target_id,
+        rotation,
     })
 }
 
@@ -1101,7 +1131,11 @@ fn monitor_info(h: HMONITOR, targets: &[TargetEntry]) -> Option<MonitorInfo> {
         .unwrap_or_else(|| device_name.clone());
     let name = target.map(|t| t.friendly_name.clone()).unwrap_or_default();
     let hdr = target.and_then(|t| t.hdr_supported.then_some(t.hdr_enabled));
-    Some(MonitorInfo { id: device_name, stable_id, name, primary, current, scale_percent, hdr, rect, modes })
+    // Orientation from the DEVMODE the current mode was read with (the
+    // DisplayConfig path value is only a cross-check and can lag on a
+    // rotation that has not re-enumerated yet).
+    let rotation = current_rotation(&device_name).or_else(|| target.and_then(|t| t.rotation));
+    Some(MonitorInfo { id: device_name, stable_id, name, primary, current, scale_percent, rotation, hdr, rect, modes })
 }
 
 /// Per-monitor DPI awareness, so GetDpiForMonitor reports the monitor's real
@@ -1621,4 +1655,303 @@ fn restore_scale_step(stable_id: &str, backup: &std::path::Path) -> Result<Strin
         return Err(format!(r"cannot write {name}\DpiValue: {}", rc.0));
     }
     Ok(format!("{name}: DpiValue {cur} -> {step} restored from {}", path.display()))
+}
+
+
+// -- Orientation --------------------------------------------------------------
+
+/// Current `dmDisplayOrientation` from the monitor's live DEVMODE.
+fn current_rotation(device_name: &str) -> Option<crate::Rotation> {
+    let dev = device_arg(device_name);
+    let mut dm = DEVMODEW::default();
+    dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+    // SAFETY: dm is valid with dmSize set; fills with the current mode.
+    let ok = unsafe {
+        EnumDisplaySettingsExW(
+            windows::core::PCWSTR(dev.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut dm as *mut _,
+            Default::default(),
+        )
+        .as_bool()
+    };
+    if !ok {
+        return None;
+    }
+    // SAFETY: DEVMODEW_0_1 is the display-oriented union member (MSDN: the
+    // positional member is valid for display devmodes, not print).
+    let deg = unsafe { dm.Anonymous1.Anonymous2.dmDisplayOrientation.0 };
+    crate::Rotation::from_degrees(deg * 90)
+}
+
+/// Rotate one monitor through the DEVMODE orientation field only, keeping
+/// every other field of the current mode (the same field-mask discipline as
+/// `apply_mode`). `CDS_UPDATEREGISTRY` persists it; on a failed apply the
+/// previous DEVMODE is written back.
+fn set_rotation_windows(device_name: &str, rotation: crate::Rotation) -> Result<(), String> {
+    use windows::Win32::Graphics::Gdi::DM_DISPLAYORIENTATION;
+    let dev = device_arg(device_name);
+    let mut dm = DEVMODEW::default();
+    dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+    // SAFETY: dm valid with dmSize; fills with current settings.
+    let ok = unsafe {
+        EnumDisplaySettingsExW(
+            windows::core::PCWSTR(dev.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut dm as *mut _,
+            Default::default(),
+        )
+        .as_bool()
+    };
+    if !ok {
+        return Err(format!("could not read current mode of {device_name}"));
+    }
+    let previous = dm;
+    let want = match rotation {
+        crate::Rotation::Landscape => 0,
+        crate::Rotation::Portrait => 1,
+        crate::Rotation::LandscapeFlipped => 2,
+        crate::Rotation::PortraitFlipped => 3,
+    };
+    // SAFETY: union member for display devmodes (see current_rotation).
+    unsafe {
+        dm.Anonymous1.Anonymous2.dmDisplayOrientation =
+            windows::Win32::Graphics::Gdi::DEVMODE_DISPLAY_ORIENTATION(want);
+    }
+    dm.dmFields |= DM_DISPLAYORIENTATION;
+    // SAFETY: valid device name and DEVMODEW; synchronous apply.
+    let rc = unsafe {
+        ChangeDisplaySettingsExW(
+            windows::core::PCWSTR(dev.as_ptr()),
+            Some(&dm as *const _),
+            None,
+            CDS_UPDATEREGISTRY,
+            None,
+        )
+    };
+    if rc == DISP_CHANGE_SUCCESSFUL {
+        return Ok(());
+    }
+    // Failed apply: put the old mode back so a half-applied rotation cannot
+    // stick. Best-effort; the error below is the one to report.
+    // SAFETY: previous is a full DEVMODEW read from the same device.
+    let _ = unsafe {
+        ChangeDisplaySettingsExW(
+            windows::core::PCWSTR(dev.as_ptr()),
+            Some(&previous as *const _),
+            None,
+            CDS_UPDATEREGISTRY,
+            None,
+        )
+    };
+    Err(format!(
+        "ChangeDisplaySettingsExW({device_name}, rotation={}) failed with code {}",
+        rotation.degrees(),
+        rc.0
+    ))
+}
+
+// -- Live scale (WinDisplay parity) ------------------------------------------
+// GET_DPI_SCALE / SET_DPI_SCALE are the long-stable undocumented DisplayConfig
+// packets (-3 / -4): GET returns the step bounds RELATIVE to the display's
+// recommended scale, SET takes the relative step. Same wire format WinDisplay
+// uses; parsing is kept in a pure function so the math is testable without
+// Windows.
+
+/// `DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE` (undocumented, -3).
+const DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_TYPE =
+    windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_TYPE(-3);
+/// `DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE` (undocumented, -4).
+const DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_TYPE =
+    windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_TYPE(-4);
+
+#[repr(C)]
+struct DpiScaleGetPkt {
+    header: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    min_scale_rel: i32,
+    cur_scale_rel: i32,
+    max_scale_rel: i32,
+}
+
+#[repr(C)]
+struct DpiScaleSetPkt {
+    header: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    scale_rel: i32,
+}
+
+use crate::{scale_choices_for, DpiScaleReply};
+
+/// `GET_DPI_SCALE` against the live active source for `monitor_id`.
+fn dpi_scale_info(monitor_id: &str) -> Result<DpiScaleReply, String> {
+    use std::mem::size_of;
+    for _ in 0..5 {
+        let mut num_paths: u32 = 0;
+        let mut num_modes: u32 = 0;
+        // SAFETY: out-params valid; buffer sizes from the API.
+        let rc = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes)
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(format!("GetDisplayConfigBufferSizes failed with code {}", rc.0));
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes as usize];
+        // SAFETY: buffers sized from the call above.
+        let rc = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut num_paths,
+                paths.as_mut_ptr(),
+                &mut num_modes,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if rc == ERROR_INSUFFICIENT_BUFFER {
+            continue;
+        }
+        if rc != ERROR_SUCCESS {
+            return Err(format!("QueryDisplayConfig failed with code {}", rc.0));
+        }
+        paths.truncate(num_paths as usize);
+        let Some(p) = paths.iter().find(|p| source_name(p).as_deref() == Some(monitor_id)) else {
+            return Err(format!("{monitor_id} not found in DisplayConfig"));
+        };
+        let mut pkt = DpiScaleGetPkt {
+            header: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE,
+                size: size_of::<DpiScaleGetPkt>() as u32,
+                adapterId: p.sourceInfo.adapterId,
+                id: p.sourceInfo.id,
+            },
+            min_scale_rel: 0,
+            cur_scale_rel: 0,
+            max_scale_rel: 0,
+        };
+        // SAFETY: fully initialised request packet for a live source.
+        let rc = unsafe { DisplayConfigGetDeviceInfo(&mut pkt.header) };
+        if rc != 0 {
+            return Err(format!(
+                "DisplayConfigGetDeviceInfo(GET_DPI_SCALE) for {monitor_id} failed with code {rc}"
+            ));
+        }
+        return Ok(DpiScaleReply {
+            min_scale_rel: pkt.min_scale_rel,
+            cur_scale_rel: pkt.cur_scale_rel,
+            max_scale_rel: pkt.max_scale_rel,
+        });
+    }
+    Err("display configuration kept changing; try again".to_string())
+}
+
+fn scale_choices_from_reply(reply: &DpiScaleReply) -> Vec<u32> {
+    scale_choices_for(*reply)
+}
+
+/// Live scale change + persistence, WinDisplay's flow: map the percent to a
+/// ladder index, compute the relative step against the display's recommended
+/// scale, `SET_DPI_SCALE` (takes effect immediately), then write the same
+/// relative step to `DpiValue` so a reboot keeps it. The registry write
+/// reuses the existing `write_scale_step` backup discipline.
+fn set_scale_live_windows(monitor_id: &str, percent: u32) -> Result<(), String> {
+    use std::mem::size_of;
+    let Some(target_idx) = crate::scale_index(percent) else {
+        return Err(format!(
+            "{percent}% is not a standard step ({:?})",
+            crate::SCALE_STEPS
+        ));
+    };
+    let reply = dpi_scale_info(monitor_id)?;
+    let recommended_idx = (-reply.min_scale_rel) as i64;
+    let rel_i64 = target_idx as i64 - recommended_idx;
+    let len = crate::SCALE_STEPS.len() as i64;
+    let lo = (recommended_idx + reply.min_scale_rel as i64).max(0);
+    let hi = (recommended_idx + reply.max_scale_rel as i64).min(len - 1);
+    if rel_i64 < reply.min_scale_rel as i64 || rel_i64 > reply.max_scale_rel as i64 || lo > hi {
+        return Err(format!(
+            "{percent}% is outside this display's supported range ({}..={})",
+            crate::SCALE_STEPS[lo.max(0) as usize], crate::SCALE_STEPS[hi.max(0) as usize]
+        ));
+    }
+    let rel = rel_i64 as i32;
+
+    // Resolve the live source again for the SET packet (GET and SET are two
+    // calls; the source can only be stable for the same display).
+    let mut set_done = false;
+    for _ in 0..5 {
+        let mut num_paths: u32 = 0;
+        let mut num_modes: u32 = 0;
+        // SAFETY: out-params valid.
+        let rc = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes)
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(format!("GetDisplayConfigBufferSizes failed with code {}", rc.0));
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes as usize];
+        // SAFETY: buffers from the call above.
+        let rc = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut num_paths,
+                paths.as_mut_ptr(),
+                &mut num_modes,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if rc == ERROR_INSUFFICIENT_BUFFER {
+            continue;
+        }
+        if rc != ERROR_SUCCESS {
+            return Err(format!("QueryDisplayConfig failed with code {}", rc.0));
+        }
+        paths.truncate(num_paths as usize);
+        let Some(p) = paths.iter().find(|p| source_name(p).as_deref() == Some(monitor_id)) else {
+            return Err(format!("{monitor_id} not found in DisplayConfig"));
+        };
+        let pkt = DpiScaleSetPkt {
+            header: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE,
+                size: size_of::<DpiScaleSetPkt>() as u32,
+                adapterId: p.sourceInfo.adapterId,
+                id: p.sourceInfo.id,
+            },
+            scale_rel: rel,
+        };
+        // SAFETY: fully initialised SET packet for a live source.
+        let rc = unsafe {
+            DisplayConfigSetDeviceInfo(&pkt.header as *const _)
+        };
+        if rc != 0 {
+            return Err(format!(
+                "DisplayConfigSetDeviceInfo(SET_DPI_SCALE) for {monitor_id} failed with code {rc}"
+            ));
+        }
+        set_done = true;
+        break;
+    }
+    if !set_done {
+        return Err("display configuration kept changing; try again".to_string());
+    }
+
+    // Persist the relative step in PerMonitorSettings, same as the
+    // sign-in-only path. A registry problem does not undo the live change;
+    // report it as the error so the caller can log, like WinDisplay warns.
+    let stable = stable_id_of(monitor_id)?;
+    let backup = scale_backup_file();
+    let line = write_scale_step(&stable, rel, &backup)?;
+    let _ = line;
+    Ok(())
+}
+
+/// Where the live-scale path writes its `DpiValue` backup: next to the
+/// app's settings file, same place the app's sign-in-only path uses.
+fn scale_backup_file() -> std::path::PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .map(|d| d.join("dev.remusa.sudare").join("permonitor-backup.reg"))
+        .unwrap_or_else(|| std::path::PathBuf::from("permonitor-backup.reg"));
+    base
 }

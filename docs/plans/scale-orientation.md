@@ -1,6 +1,6 @@
 # Scale + rotation control (WinDisplay parity)
 
-Status: plan, 2026-12-22. Not implemented.
+Status: implemented 2026-12-22 (0.57.0) — phases 1-3 landed.
 Reference: `remusa/windisplay` fork in `~/Documents/Repositories/windisplay`
 (`src-tauri/src/winDisplays.rs`: `get_scales_for_device`,
 `set_monitor_scale_windows`, `set_monitor_orientation_windows`), and

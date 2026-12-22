@@ -170,6 +170,14 @@ struct State {
     pending_action: Option<PendingAction>,
     /// Open state of the mode select popup.
     mode_select: rune_kit::SelectState,
+    /// Open state of the per-monitor scale select popup.
+    scale_select: rune_kit::SelectState,
+    /// Scale percentage picked in the monitor settings dialog, staged until
+    /// Apply (like `mode_idx` for the mode select). `None` = the live value.
+    dlg_scale: Option<u32>,
+    /// Monitor id the dialog's staged scale belongs to, so opening the dialog
+    /// on a different monitor resets the pick to that monitor's live scale.
+    dlg_scale_monitor: Option<String>,
     /// Drag/reorder state of the display list.
     display_sort: rune_kit::SortableState,
     /// Arrangement draft: monitor id -> target desktop origin (x, y), only
@@ -388,7 +396,7 @@ fn monitor_lines() -> Vec<String> {
                 .map(|r| format!("{}x{}+{}+{}", r.width, r.height, r.x, r.y))
                 .unwrap_or_else(|| "-".into());
             format!(
-                "{} stable={} name={:?} primary={} current={:?} cur_in_modes={:?} scale={:?} hdr={:?} rect={} modes={}",
+                "{} stable={} name={:?} primary={} current={:?} cur_in_modes={:?} scale={:?} rotation={:?} hdr={:?} rect={} modes={}",
                 m.id,
                 m.stable_id,
                 m.name,
@@ -396,6 +404,7 @@ fn monitor_lines() -> Vec<String> {
                 m.current,
                 cur_in_modes,
                 m.scale_percent,
+                m.rotation.map(|r| r.degrees()),
                 m.hdr,
                 rect,
                 m.modes.len()
@@ -418,6 +427,9 @@ fn monitors_json() -> serde_json::Value {
                     "current": m.current.map(|c| c.to_string()),
                     "curInModes": m.current.map(|c| m.modes.contains(&c)),
                     "scale": m.scale_percent,
+                    "rotation": m.rotation.map(|r| r.label()),
+                    "rotationDegrees": m.rotation.map(|r| r.degrees()),
+                    "scaleChoices": scale_choices_of(&m.id).ok(),
                     "hdr": m.hdr,
                     "rect": m.rect.map(|r| serde_json::json!({
                         "x": r.x,
@@ -608,6 +620,218 @@ fn restore_scale_step_of(id: &str, backup: &std::path::Path) -> Result<String, S
         display_core::sample_fixture().restore_scale_step(id, backup)
     } else {
         display_core::backend().restore_scale_step(id, backup)
+    }
+}
+
+/// Scale choices for one monitor: the backend's ladder range, or the full
+/// [`display_core::SCALE_STEPS`] when the platform cannot tell.
+fn scale_choices_of(id: &str) -> Result<Vec<u32>, String> {
+    let got = if fixture_enabled() {
+        display_core::sample_fixture().scale_choices(id)
+    } else {
+        display_core::backend().scale_choices(id)
+    };
+    Ok(got?.unwrap_or_else(|| display_core::SCALE_STEPS.to_vec()))
+}
+
+/// Live scale change (no sign-in): WinDisplay's SET_DPI_SCALE path plus the
+/// DpiValue registry write.
+fn set_scale_live_of(id: &str, percent: u32) -> Result<(), String> {
+    if fixture_enabled() {
+        display_core::sample_fixture().set_scale_live(id, percent)
+    } else {
+        display_core::backend().set_scale_live(id, percent)
+    }
+}
+
+fn set_rotation_of(id: &str, rotation: display_core::Rotation) -> Result<(), String> {
+    if fixture_enabled() {
+        display_core::sample_fixture().set_rotation(id, rotation)
+    } else {
+        display_core::backend().set_rotation(id, rotation)
+    }
+}
+
+/// Resolve a monitor argument: a live GDI name (`\\.\DISPLAY1`), a stable id
+/// (or its unique prefix), the 1-based monitor number shown everywhere in the
+/// UI, or a unique substring of the friendly name. Never guesses.
+fn find_monitor(query: &str) -> Result<display_core::MonitorInfo, String> {
+    let ms = monitors();
+    let q = query.trim();
+    if q.is_empty() {
+        return Err("empty monitor query".to_string());
+    }
+    if let Some(m) = ms.iter().find(|m| m.id == q) {
+        return Ok(m.clone());
+    }
+    if let Some(m) = ms.iter().find(|m| m.stable_id == q) {
+        return Ok(m.clone());
+    }
+    if let Ok(n) = q.parse::<usize>() {
+        if n >= 1 && n <= ms.len() {
+            return Ok(ms[n - 1].clone());
+        }
+        return Err(format!("monitor {n} is out of range (1..={})", ms.len()));
+    }
+    let lower = q.to_ascii_lowercase();
+    let mut hits: Vec<&display_core::MonitorInfo> = ms
+        .iter()
+        .filter(|m| {
+            m.stable_id.to_ascii_lowercase().starts_with(&lower)
+                || m.name.to_ascii_lowercase().contains(&lower)
+        })
+        .collect();
+    hits.dedup_by_key(|m| m.stable_id.clone());
+    match hits.len() {
+        1 => Ok(hits[0].clone()),
+        0 => Err(format!("no monitor matches {q:?}")),
+        n => Err(format!(
+            "{q:?} is ambiguous ({n} matches: {})",
+            hits.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
+/// `sudare scale` CLI: [--monitor <q>] [--json | <pct> | --live <pct> | choices | restore].
+fn run_scale_cli(args: &[String]) -> Result<(), String> {
+    let mut query: Option<String> = None;
+    let mut rest: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--monitor" | "-m" => {
+                let v = args.get(i + 1).ok_or("--monitor needs a value")?;
+                query = Some(v.clone());
+                i += 2;
+            }
+            a => {
+                rest.push(a);
+                i += 1;
+            }
+        }
+    }
+    let target = match query.as_deref() {
+        Some(q) => Some(find_monitor(q)?),
+        None => None,
+    };
+    match rest.as_slice() {
+        [] => {
+            print_scale_for(target.as_ref());
+            Ok(())
+        }
+        ["--json"] => {
+            let v = match target.as_ref() {
+                Some(m) => scale_json_one(m),
+                None => scale_json(),
+            };
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            Ok(())
+        }
+        ["choices"] => {
+            let list: Vec<serde_json::Value> = match target.as_ref() {
+                Some(m) => vec![serde_json::json!({"id": m.id, "scale": m.scale_percent, "choices": scale_choices_of(&m.id)?})],
+                None => monitors()
+                    .iter()
+                    .map(|m| {
+                        serde_json::json!({"id": m.id, "scale": m.scale_percent, "choices": scale_choices_of(&m.id).unwrap_or_default()})
+                    })
+                    .collect(),
+            };
+            println!("{}", serde_json::to_string_pretty(&list).unwrap_or_default());
+            Ok(())
+        }
+        ["--live", pct] => {
+            let m = target.or_else(|| monitors().into_iter().find(|m| m.primary)).ok_or("no primary monitor")?;
+            let pct: u32 = pct.parse().map_err(|_| format!("bad scale {pct:?}"))?;
+            set_scale_live_of(&m.id, pct)?;
+            eprintln!("sudare: {} scale {}% applied live", m.id, pct);
+            Ok(())
+        }
+        [pct] => {
+            let m = target.or_else(|| monitors().into_iter().find(|m| m.primary)).ok_or("no primary monitor")?;
+            apply_scale_for(&m, pct)
+        }
+        other => Err(format!(
+            "usage: sudare scale [--monitor <id|index|name>] [--json|--live <pct>|<pct>|choices|restore] (got {other:?})"
+        )),
+    }
+}
+
+/// `sudare rotate` CLI: [--monitor <q>] [--json] or [<q>] <0|90|180|270|name>.
+fn run_rotate_cli(args: &[String]) -> Result<(), String> {
+    let mut query: Option<String> = None;
+    let mut rest: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--monitor" | "-m" => {
+                let v = args.get(i + 1).ok_or("--monitor needs a value")?;
+                query = Some(v.clone());
+                i += 2;
+            }
+            a => {
+                rest.push(a);
+                i += 1;
+            }
+        }
+    }
+    match rest.as_slice() {
+        [] | ["--json"] => {
+            let ms: Vec<display_core::MonitorInfo> = match query.as_deref() {
+                Some(q) => vec![find_monitor(q)?],
+                None => monitors(),
+            };
+            if rest == ["--json"] {
+                let v: Vec<serde_json::Value> = ms
+                    .iter()
+                    .map(|m| {
+                        serde_json::json!({
+                            "id": m.id,
+                            "name": m.name,
+                            "primary": m.primary,
+                            "rotation": m.rotation.map(|r| r.label()),
+                            "degrees": m.rotation.map(|r| r.degrees()),
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            } else {
+                for m in &ms {
+                    eprintln!(
+                        "sudare: {} rotation={}",
+                        m.id,
+                        m.rotation.map(|r| format!("{}({}deg)", r.label(), r.degrees())).unwrap_or_else(|| "-".into())
+                    );
+                }
+            }
+            Ok(())
+        }
+        [only] => {
+            // `sudare rotate 90` acts on the primary; `sudare rotate DISPLAY2 90` on that one.
+            match display_core::Rotation::parse(only) {
+                Some(rot) => {
+                    let m = query
+                        .as_deref()
+                        .map(find_monitor)
+                        .transpose()?
+                        .or_else(|| monitors().into_iter().find(|m| m.primary))
+                        .ok_or("no primary monitor")?;
+                    set_rotation_of(&m.id, rot)?;
+                    eprintln!("sudare: {} rotated to {} ({}deg)", m.id, rot.label(), rot.degrees());
+                    Ok(())
+                }
+                None => Err(format!("bad rotation {only:?} (want 0|90|180|270 or landscape|portrait|... )")),
+            }
+        }
+        [q, rot] => {
+            let m = find_monitor(q)?;
+            let rot = display_core::Rotation::parse(rot)
+                .ok_or_else(|| format!("bad rotation {rot:?} (want 0|90|180|270 or landscape|portrait|... )"))?;
+            set_rotation_of(&m.id, rot)?;
+            eprintln!("sudare: {} rotated to {} ({}deg)", m.id, rot.label(), rot.degrees());
+            Ok(())
+        }
+        other => Err(format!("usage: sudare rotate [--monitor <q>] [<q>] <rotation> (got {other:?})")),
     }
 }
 
@@ -1797,6 +2021,9 @@ fn init() -> State {
         toast: None,
         pending_action: None,
         mode_select: rune_kit::SelectState::default(),
+        scale_select: rune_kit::SelectState::default(),
+        dlg_scale: None,
+        dlg_scale_monitor: None,
         display_sort: rune_kit::SortableState::default(),
         draft_pos: std::collections::HashMap::new(),
         arrange_drag: None,
@@ -1954,6 +2181,61 @@ fn make_selected_primary(s: &mut State) {
             s.apply_msg = format!("{id} is now primary");
         }
         Err(e) => s.apply_msg = e,
+    }
+}
+
+/// Apply the scale picked in the monitor settings dialog (live, no sign-in).
+/// The select stages a percentage in `dlg_scale`; Apply writes it, then the
+/// refreshed monitors read back the new live value.
+fn apply_dialog_scale(s: &mut State) {
+    if locked_by_confirm(s) {
+        return;
+    }
+    let Some(m) = s.monitors.get(s.selected).cloned() else { return };
+    let Some(pct) = s.dlg_scale else {
+        s.apply_msg = "pick a scale first".to_string();
+        return;
+    };
+    match set_scale_live_of(&m.id, pct) {
+        Ok(()) => {
+            s.dlg_scale = Some(pct);
+            s.apply_msg = format!("scale {pct}% applied on {}", m.id);
+            if fixture_enabled() {
+                if let Some(mm) = s.monitors.get_mut(s.selected) {
+                    mm.scale_percent = Some(pct);
+                }
+            } else {
+                reload_monitors_keep_selection(s);
+            }
+        }
+        Err(e) => s.apply_msg = format!("scale: {e}"),
+    }
+}
+
+/// Apply one of the four orientations from the dialog's segmented control.
+fn apply_dialog_rotation(s: &mut State, index: usize) {
+    if locked_by_confirm(s) {
+        return;
+    }
+    let Some(m) = s.monitors.get(s.selected).cloned() else { return };
+    let Some(rot) = display_core::Rotation::from_degrees(index as u32 * 90) else {
+        return;
+    };
+    if m.rotation == Some(rot) {
+        return;
+    }
+    match set_rotation_of(&m.id, rot) {
+        Ok(()) => {
+            s.apply_msg = format!("{} rotated to {}", m.id, rot.label());
+            if fixture_enabled() {
+                if let Some(mm) = s.monitors.get_mut(s.selected) {
+                    mm.rotation = Some(rot);
+                }
+            } else {
+                reload_monitors_keep_selection(s);
+            }
+        }
+        Err(e) => s.apply_msg = format!("rotation: {e}"),
     }
 }
 
@@ -3881,11 +4163,37 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 _ => format!("Monitor {} - {name}", idx + 1),
             };
             let sid = m.as_ref().map(|m| m.stable_id.clone()).unwrap_or_default();
+            let monitor_id = m.as_ref().map(|m| m.id.clone()).unwrap_or_default();
             let mode_opts: Vec<String> = m
                 .as_ref()
                 .map(|m| m.modes.iter().map(|x| x.to_string()).collect())
                 .unwrap_or_default();
             let cur = selected_mode(s).map(|x| x.to_string());
+            // Staged pick only counts for the monitor it was made on; a
+            // dialog opened on another monitor shows that monitor's live scale.
+            let staged_scale = if s.dlg_scale_monitor.as_deref() == Some(monitor_id.as_str()) {
+                s.dlg_scale
+            } else {
+                None
+            };
+            let live_scale = m.as_ref().and_then(|m| m.scale_percent);
+            let scale_opts: Vec<String> = m
+                .as_ref()
+                .map(|m| {
+                    scale_choices_of(&m.id)
+                        .unwrap_or_else(|_| display_core::SCALE_STEPS.to_vec())
+                        .into_iter()
+                        .map(|p| format!("{p}%"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let scale_cur = staged_scale
+                .or(live_scale)
+                .map(|p| format!("{p}%"));
+            let rotation_idx = m
+                .as_ref()
+                .and_then(|m| m.rotation)
+                .map(|r| (r.degrees() / 90) as usize);
             let trigger = rune_kit::Select::new("dlg-mode-select", &mode_opts)
                 .current(cur.as_deref())
                 .placeholder("choose a mode")
@@ -3901,6 +4209,37 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     }
                 })
                 .build_trigger(&k);
+            let scale_trigger = rune_kit::Select::new("dlg-scale-select", &scale_opts)
+                .current(scale_cur.as_deref())
+                .placeholder("choose a scale")
+                .width(120.0)
+                .open_state(&s.scale_select, |s: &mut State| &mut s.scale_select)
+                .on_choose(|s: &mut State, label: &str, _tx: &mut Tx| {
+                    if let Ok(p) = label.trim_end_matches('%').parse::<u32>() {
+                        s.dlg_scale = Some(p);
+                        // Remember which monitor this pick belongs to.
+                        if let Some(mm) = s.monitors.get(s.selected) {
+                            s.dlg_scale_monitor = Some(mm.id.clone());
+                        }
+                    }
+                })
+                .build_trigger(&k);
+            let rotation_ctl = rune_kit::SegmentedControl::new(
+                &[
+                    display_core::Rotation::Landscape.label(),
+                    display_core::Rotation::Portrait.label(),
+                    display_core::Rotation::LandscapeFlipped.label(),
+                    display_core::Rotation::PortraitFlipped.label(),
+                ],
+                rotation_idx,
+            )
+            .key("dlg-rotation-seg")
+            .label("Orientation")
+            .fit()
+            .on_pick(|s: &mut State, index: usize, _tx: &mut Tx| {
+                apply_dialog_rotation(s, index);
+            })
+            .build(&k);
             let body = col()
                 .key("monitor-settings-body")
                 .gap(space::S2)
@@ -3938,6 +4277,28 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .child(button("dlg-apply-mode", "Apply", t, |s, _| {
                             apply_selected_mode(s)
                         })),
+                )
+                .child(
+                    row()
+                        .key("monitor-settings-scale")
+                        .gap(space::S2)
+                        .center_y()
+                        .child(scale_trigger)
+                        .child(button("dlg-apply-scale", "Apply scale", t, |s, _| {
+                            apply_dialog_scale(s)
+                        })),
+                )
+                .child(
+                    col()
+                        .key("monitor-settings-rotation")
+                        .gap(space::S1)
+                        .child(
+                            text("Orientation")
+                                .key("dlg-rotation-label")
+                                .font(type_::LABEL)
+                                .color(t.text_secondary),
+                        )
+                        .child(rotation_ctl),
                 )
                 .child(
                     row()
@@ -4002,6 +4363,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .and_then(|m| m.modes.iter().position(|x| x.to_string() == label))
                     {
                         s.mode_idx = i;
+                    }
+                })
+                .build_overlay(&k, &mut overlays);
+            rune_kit::Select::new("dlg-scale-select", &scale_opts)
+                .current(scale_cur.as_deref())
+                .placeholder("choose a scale")
+                .width(120.0)
+                .open_state(&s.scale_select, |s: &mut State| &mut s.scale_select)
+                .on_choose(|s: &mut State, label: &str, _tx: &mut Tx| {
+                    if let Ok(p) = label.trim_end_matches('%').parse::<u32>() {
+                        s.dlg_scale = Some(p);
                     }
                 })
                 .build_overlay(&k, &mut overlays);
@@ -4266,6 +4638,17 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.section = 0;
         s.pending_action = Some(PendingAction::MonitorSettings { index: 0 });
     }),
+    // Scale + orientation rows in the per-monitor dialog, staged on a rotated
+    // 175% pick so both new controls show a non-default state.
+    ("monitor-settings-scale", |s| {
+        s.section = 0;
+        if let Some(m) = s.monitors.get_mut(0) {
+            m.rotation = Some(display_core::Rotation::Portrait);
+        }
+        s.dlg_scale = Some(175);
+        s.dlg_scale_monitor = s.monitors.get(0).map(|m| m.id.clone());
+        s.pending_action = Some(PendingAction::MonitorSettings { index: 0 });
+    }),
 ];
 
 fn scene_main(s: &mut State) {
@@ -4387,8 +4770,12 @@ fn run_doctor() {
             .rect
             .map(|r| format!("{}x{}+{}+{}", r.width, r.height, r.x, r.y))
             .unwrap_or_else(|| "-".into());
+        let rotation = m
+            .rotation
+            .map(|r| format!("{}({}deg)", r.label(), r.degrees()))
+            .unwrap_or_else(|| "-".into());
         println!(
-            "  {} stable={} name={:?} primary={} current={} cur_in_modes={:?} scale={} hdr={} rect={} modes={} caps={:?}",
+            "  {} stable={} name={:?} primary={} current={} cur_in_modes={:?} scale={} rotation={} hdr={} rect={} modes={} caps={:?}",
             m.id,
             m.stable_id,
             m.name,
@@ -4396,6 +4783,7 @@ fn run_doctor() {
             current,
             cur_in_modes,
             scale,
+            rotation,
             hdr,
             rect,
             m.modes.len(),
@@ -4620,20 +5008,24 @@ fn main() {
         return;
     }
 
-    // `sudare scale` reads, `sudare scale <pct>` writes (same guards as stdin).
+    // `sudare scale [--monitor <id|index>] [--json|<pct>|--live <pct>|restore]`:
+    // read the per-monitor scale store, or write it (sign-in step path by
+    // default, live DisplayConfig path with --live). `sudare scale choices`
+    // lists the percentages the display accepts.
     if args.first().map(String::as_str) == Some("scale") {
-        match args.get(1) {
-            None => print_scale(),
-            Some(flag) if flag == "--json" => println!(
-                "{}",
-                serde_json::to_string_pretty(&scale_json()).unwrap_or_default()
-            ),
-            Some(pct) => {
-                if let Err(e) = apply_scale(pct) {
-                    eprintln!("sudare: {e}");
-                    std::process::exit(1);
-                }
-            }
+        if let Err(e) = run_scale_cli(&args[1..]) {
+            eprintln!("sudare: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // `sudare rotate [<id|index>] <0|90|180|270|landscape|portrait|...|--json>`:
+    // read or change one monitor's orientation.
+    if args.first().map(String::as_str) == Some("rotate") {
+        if let Err(e) = run_rotate_cli(&args[1..]) {
+            eprintln!("sudare: {e}");
+            std::process::exit(1);
         }
         return;
     }
@@ -5115,9 +5507,48 @@ fn main() {
                     Ok(msg) => eprintln!("sudare: {msg}"),
                     Err(e) => eprintln!("sudare: {e}"),
                 },
-                "scale" => print_scale(),
+                "scale" => print_scale_for(None),
                 other if other.starts_with("scale ") => {
-                    if let Err(e) = apply_scale(other[6..].trim()) {
+                    // `scale <pct>` (primary), `scale <monitor> <pct>`,
+                    // `scale live <pct>` (apply now, no sign-in).
+                    let rest = other[6..].trim();
+                    let mut parts = rest.split_whitespace();
+                    let cmd = match (parts.next(), parts.next(), parts.next()) {
+                        (Some(a), None, None) => apply_scale_stdin(a).map(|_| ()),
+                        (Some("live"), Some(pct), None) => monitors()
+                            .into_iter()
+                            .find(|m| m.primary)
+                            .ok_or_else(|| "no primary monitor".to_string())
+                            .and_then(|m| {
+                                let p: u32 = pct
+                                    .parse()
+                                    .map_err(|_| format!("bad scale {pct:?}"))?;
+                                set_scale_live_of(&m.id, p).map(|_| {
+                                    eprintln!("sudare: {} scale {}% applied live", m.id, p);
+                                })
+                            }),
+                        (Some(mon), Some(pct), None) => {
+                            find_monitor(mon).and_then(|m| apply_scale_for(&m, pct).map(|_| ()))
+                        }
+                        (Some("live"), Some(mon), Some(pct)) => {
+                            find_monitor(mon).and_then(|m| {
+                                let p: u32 = pct
+                                    .parse()
+                                    .map_err(|_| format!("bad scale {pct:?}"))?;
+                                set_scale_live_of(&m.id, p).map(|_| {
+                                    eprintln!("sudare: {} scale {}% applied live", m.id, p);
+                                })
+                            })
+                        }
+                        _ => Err("usage: scale [<pct> | live <pct> | <monitor> <pct>]".to_string()),
+                    };
+                    if let Err(e) = cmd {
+                        eprintln!("sudare: {e}");
+                    }
+                }
+                other if other.starts_with("rotate ") => {
+                    let rest = other[7..].trim();
+                    if let Err(e) = run_rotate_cli(&rest.split_whitespace().map(String::from).collect::<Vec<_>>()) {
                         eprintln!("sudare: {e}");
                     }
                 }
@@ -5359,7 +5790,7 @@ fn main() {
                     commands.show();
                 }
                 other => eprintln!(
-                    "sudare: unknown command {other:?} (status | monitors | positions [<id> <x> <y> ...] | brightness [pct] | contrast [pct] | volume [pct] | vcp <code> [raw now] | caps | scale [pct|--step n|restore] | audio [endpoint] | apply WxH@Hz | hdr on|off | hotkey <name> <chord> | hotkeys | profile <name> | profile save <name> | profile ignore-missing <name> on|off | profile audio <name> <endpoint|none> | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit)"
+                    "sudare: unknown command {other:?} (status | monitors | positions [<id> <x> <y> ...] | brightness [pct] | contrast [pct] | volume [pct] | vcp <code> [raw now] | caps | scale [pct|--step n|restore|live <pct>|<mon> <pct>] | rotate [<mon>] <0|90|180|270|name> | audio [endpoint] | apply WxH@Hz | hdr on|off | hotkey <name> <chord> | hotkeys | profile <name> | profile save <name> | profile ignore-missing <name> on|off | profile audio <name> <endpoint|none> | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit)"
                 ),
             }
         }
@@ -5388,9 +5819,14 @@ fn scale_step_for(target: u32, current: u32, stored: i32) -> Result<i32, String>
     Ok(t as i32 - rec)
 }
 
-/// One line per monitor: live scale, the stored step and its registry key.
-fn print_scale() {
-    for m in monitors() {
+/// One line per monitor (or one when `only` is given): live scale, the
+/// stored step and its registry key.
+fn print_scale_for(only: Option<&display_core::MonitorInfo>) {
+    let list: Vec<display_core::MonitorInfo> = match only {
+        Some(m) => vec![m.clone()],
+        None => monitors(),
+    };
+    for m in list {
         let eff = m.scale_percent.map(|p| format!("{p}%")).unwrap_or_else(|| "-".into());
         match scale_setting_of(&m.id) {
             Ok(Some((key, step))) => {
@@ -5402,37 +5838,46 @@ fn print_scale() {
     }
 }
 
+fn scale_json_one(m: &display_core::MonitorInfo) -> serde_json::Value {
+    let setting = scale_setting_of(&m.id);
+    let mut out = serde_json::json!({
+        "id": m.id,
+        "scale": m.scale_percent,
+        "choices": scale_choices_of(&m.id).ok(),
+        "rotation": m.rotation.map(|r| r.label()),
+    });
+    match setting {
+        Ok(Some((key, step))) => {
+            out["step"] = step.into();
+            out["key"] = key.into();
+        }
+        Ok(None) => {}
+        Err(e) => out["error"] = e.into(),
+    }
+    out
+}
+
 /// The scale readout as JSON: per monitor the effective scale, plus the
 /// stored step and registry key (or why they could not be read).
 fn scale_json() -> serde_json::Value {
-    serde_json::Value::Array(
-        monitors()
-            .into_iter()
-            .map(|m| {
-                let setting = scale_setting_of(&m.id);
-                let mut out = serde_json::json!({"id": m.id, "scale": m.scale_percent});
-                match setting {
-                    Ok(Some((key, step))) => {
-                        out["step"] = step.into();
-                        out["key"] = key.into();
-                    }
-                    Ok(None) => {}
-                    Err(e) => out["error"] = e.into(),
-                }
-                out
-            })
-            .collect(),
-    )
+    serde_json::Value::Array(monitors().iter().map(scale_json_one).collect())
 }
 
-/// Set the primary monitor's scale to a standard step. Guarded: only standard
-/// percentages, a readable stored step, a self-consistent current state, and
-/// the old value backed up before the write. Applies at the next sign-in.
-fn apply_scale(arg: &str) -> Result<(), String> {
+/// `scale <pct>`/`scale restore` on the primary, from the stdin command
+/// surface (same guards as the CLI, prints the same lines).
+fn apply_scale_stdin(arg: &str) -> Result<String, String> {
     let m = monitors()
         .into_iter()
         .find(|m| m.primary)
         .ok_or("no primary monitor")?;
+    apply_scale_for(&m, arg).map(|_| String::new())
+}
+
+/// Set one monitor's scale to a standard step. Guarded: only standard
+/// percentages, a readable stored step, a self-consistent current state, and
+/// the old value backed up before the write. Applies at the next sign-in
+/// (the `--live` path applies immediately instead).
+fn apply_scale_for(m: &display_core::MonitorInfo, arg: &str) -> Result<(), String> {
     let cur = m.scale_percent.ok_or("the OS reports no current scale")?;
     let (key, old) = scale_setting_of(&m.id)?
         .ok_or("no stored scale step; refusing to write blind")?;
@@ -5551,6 +5996,9 @@ mod tests {
             toast: None,
             pending_action: None,
             mode_select: rune_kit::SelectState::default(),
+        scale_select: rune_kit::SelectState::default(),
+        dlg_scale: None,
+        dlg_scale_monitor: None,
             display_sort: rune_kit::SortableState::default(),
             draft_pos: std::collections::HashMap::new(),
             arrange_drag: None,

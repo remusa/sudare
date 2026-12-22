@@ -24,11 +24,12 @@ light.
 - [x] DDC/CI brightness and contrast for external monitors
 - [x] System sleep / display-off timeout control (AC)
 - [x] Scale apply (per-monitor step read/write; Windows applies it at sign-in)
+- [x] Live scale change (DisplayConfig SET_DPI_SCALE, no sign-in) and rotation (0/90/180/270) from the monitor dialog and CLI
 - [x] More DDC/CI controls: volume write, input source, color temperature, power state reads (capability-gated)
 - [x] Audio output per profile (endpoint id, applied after the displays, verified with rollback)
 - [x] Confirmation timer with automatic rollback after a profile change
 - [x] "Ignore missing displays" option for profiles
-- [ ] Rotation, identify overlay, startup notification
+- [ ] Identify overlay, startup notification
 - [ ] Linux backend (DRM/RandR/wlroots)
 - [ ] macOS backend
 - [x] Packaging: Scoop (Windows)
@@ -47,6 +48,8 @@ cargo run -- --snap-all target/ui  # every scene, light and dark, fixture backen
 cargo run -- doctor            # version, settings, monitors, DDC caps, audio, hotkeys
 cargo run -- monitors --json  # machine-readable monitor list
 cargo run -- scale --json     # scale readout as JSON
+cargo run -- scale --live 175 --monitor 1   # apply scale live, no sign-in
+cargo run -- rotate 2 90      # rotate monitor 2 to portrait
 cargo run -- audio --json     # audio endpoints as JSON
 cargo run -- profile list --json
 cargo run -- positions             # desktop rectangle per monitor (x= y= w= h=)

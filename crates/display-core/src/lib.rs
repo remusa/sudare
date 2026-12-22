@@ -47,6 +47,80 @@ impl std::str::FromStr for Mode {
     }
 }
 
+/// Display orientation. Angles are clockwise from landscape; the flipped
+/// variants are Windows' `DMDO_*` 180/270 equivalents with a mirror, which
+/// DEVMODE does not express as a separate field — Windows reports four
+/// orientation values and portrait panels show up as `Portrait` (90) /
+/// `LandscapeFlipped` (270), so the enum maps one-to-one to `DMDO_*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Rotation {
+    /// 0 degrees, normal.
+    Landscape,
+    /// 90 degrees clockwise.
+    Portrait,
+    /// 180 degrees — landscape upside down.
+    LandscapeFlipped,
+    /// 270 degrees clockwise — portrait the other way.
+    PortraitFlipped,
+}
+
+impl Rotation {
+    pub fn degrees(self) -> u32 {
+        match self {
+            Rotation::Landscape => 0,
+            Rotation::Portrait => 90,
+            Rotation::LandscapeFlipped => 180,
+            Rotation::PortraitFlipped => 270,
+        }
+    }
+
+    /// Parses 0/90/180/270 or the names (case-insensitive).
+    pub fn parse(text: &str) -> Option<Rotation> {
+        let t = text.trim().to_ascii_lowercase();
+        // "180" or "180 deg" / "180°".
+        let num = t.trim_end_matches("degrees").trim_end_matches("degree").trim_end_matches("deg").trim_end_matches('°').trim();
+        if let Ok(deg) = num.parse::<u32>() {
+            return Rotation::from_degrees(deg);
+        }
+        match t.as_str() {
+            "0" | "landscape" => Some(Rotation::Landscape),
+            "90" | "portrait" => Some(Rotation::Portrait),
+            "landscapeflipped" | "landscape-flipped" | "landscape flipped" | "landscape (flipped)" => {
+                Some(Rotation::LandscapeFlipped)
+            }
+            "portraitflipped" | "portrait-flipped" | "portrait flipped" | "portrait (flipped)" => {
+                Some(Rotation::PortraitFlipped)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Rotation::Landscape => "Landscape",
+            Rotation::Portrait => "Portrait",
+            Rotation::LandscapeFlipped => "Landscape (flipped)",
+            Rotation::PortraitFlipped => "Portrait (flipped)",
+        }
+    }
+
+    pub fn from_degrees(deg: u32) -> Option<Rotation> {
+        match deg % 360 {
+            0 => Some(Rotation::Landscape),
+            90 => Some(Rotation::Portrait),
+            180 => Some(Rotation::LandscapeFlipped),
+            270 => Some(Rotation::PortraitFlipped),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Rotation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.label())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MonitorInfo {
     /// Stable-ish monitor identity. Windows: GDI device name (`\\.\DISPLAY1`)
@@ -64,6 +138,9 @@ pub struct MonitorInfo {
     pub current: Option<Mode>,
     /// Live effective scale in percent (150 = 150%), from the OS.
     pub scale_percent: Option<u32>,
+    /// Live display orientation. `None` when the platform does not report
+    /// one (stub backend).
+    pub rotation: Option<Rotation>,
     /// HDR: `None` = not supported/unknown, `Some(enabled)` = supported.
     pub hdr: Option<bool>,
     /// Desktop rectangle in physical pixels: `(x, y, width, height)`, same
@@ -109,6 +186,29 @@ pub fn scale_from_relative(recommended_percent: u32, step: i32) -> Option<u32> {
     let idx = r + step;
     let idx = usize::try_from(idx).ok()?;
     SCALE_STEPS.get(idx).copied()
+}
+
+/// The display's scale bounds relative to its recommended scale, straight from
+/// Windows' `DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE` reply (WinDisplay's
+/// `min_scale_rel`, `cur_scale_rel`, `max_scale_rel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DpiScaleReply {
+    pub min_scale_rel: i32,
+    pub cur_scale_rel: i32,
+    pub max_scale_rel: i32,
+}
+
+/// The ladder clipped to a display's supported range, from a raw GET reply.
+/// Pure: `recommended_idx = -min_scale_rel`, supported indices
+/// `[recommended + min_scale_rel, recommended + max_scale_rel]` clamped to
+/// the ladder (WinDisplay's relative semantics).
+pub fn scale_choices_for(reply: DpiScaleReply) -> Vec<u32> {
+    let len = SCALE_STEPS.len() as i32;
+    let recommended = (-reply.min_scale_rel).clamp(0, len - 1);
+    let lo = (recommended + reply.min_scale_rel).clamp(0, len - 1);
+    let hi = (recommended + reply.max_scale_rel).clamp(0, len - 1);
+    let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+    SCALE_STEPS[lo as usize..=hi as usize].to_vec()
 }
 
 /// Backup file for one monitor key: the base name plus a sanitized key, so a
@@ -234,6 +334,29 @@ pub trait DisplayBackend: Send + Sync {
     fn restore_scale_step(&self, monitor_id: &str, backup: &std::path::Path) -> Result<String, String> {
         let _ = (monitor_id, backup);
         Err("scale settings are not supported on this platform yet".to_string())
+    }
+
+    /// The scale percentages this display accepts, from the platform's
+    /// recommended-step query (WinDisplay's `GET_DPI_SCALE`). `Ok(None)` when
+    /// the platform cannot tell and the caller may fall back to
+    /// [`SCALE_STEPS`]. Default: unknown.
+    fn scale_choices(&self, monitor_id: &str) -> Result<Option<Vec<u32>>, String> {
+        let _ = monitor_id;
+        Ok(None)
+    }
+
+    /// Apply a scale percentage to one monitor live (no sign-in), and persist
+    /// it so a reboot keeps it. `monitor_id` is the live id (`\.\DISPLAY1`).
+    /// Default: unsupported.
+    fn set_scale_live(&self, monitor_id: &str, percent: u32) -> Result<(), String> {
+        let _ = (monitor_id, percent);
+        Err("live scale changes are not supported on this platform yet".to_string())
+    }
+
+    /// Rotate one monitor (`monitor_id` is the live id). Default: unsupported.
+    fn set_rotation(&self, monitor_id: &str, rotation: Rotation) -> Result<(), String> {
+        let _ = (monitor_id, rotation);
+        Err("rotation is not supported on this platform yet".to_string())
     }
 
     /// Playback endpoints the OS knows about (available or not). Default:
@@ -873,18 +996,43 @@ pub fn summarize(monitors: &[MonitorInfo]) -> String {
 pub struct FixtureBackend {
     pub all: Vec<MonitorInfo>,
     disabled: std::sync::Mutex<Vec<String>>,
+    /// Live rotation per monitor id, set by `set_rotation` so a readback in
+    /// the same process shows it.
+    rotation: std::sync::Mutex<Vec<(String, Rotation)>>,
+    /// Live scale percent per monitor id, set by `set_scale_live`.
+    live_scale: std::sync::Mutex<Vec<(String, Option<u32>)>>,
 }
 
 impl FixtureBackend {
     pub fn new(all: Vec<MonitorInfo>) -> Self {
-        FixtureBackend { all, disabled: std::sync::Mutex::new(Vec::new()) }
+        FixtureBackend {
+            all,
+            disabled: std::sync::Mutex::new(Vec::new()),
+            rotation: std::sync::Mutex::new(Vec::new()),
+            live_scale: std::sync::Mutex::new(Vec::new()),
+        }
     }
 }
 
 impl DisplayBackend for FixtureBackend {
     fn monitors(&self) -> Vec<MonitorInfo> {
         let off = self.disabled.lock().map(|g| g.clone()).unwrap_or_default();
-        self.all.iter().filter(|m| !off.contains(&m.stable_id)).cloned().collect()
+        let rot = self.rotation.lock().map(|g| g.clone()).unwrap_or_default();
+        let scale = self.live_scale.lock().map(|g| g.clone()).unwrap_or_default();
+        self.all
+            .iter()
+            .filter(|m| !off.contains(&m.stable_id))
+            .map(|m| {
+                let mut m = m.clone();
+                if let Some((_, r)) = rot.iter().find(|(id, _)| id == &m.id) {
+                    m.rotation = Some(*r);
+                }
+                if let Some((_, pct)) = scale.iter().find(|(id, _)| id == &m.id) {
+                    m.scale_percent = *pct;
+                }
+                m
+            })
+            .collect()
     }
 
     fn known_monitors(&self) -> Vec<KnownMonitor> {
@@ -995,6 +1143,58 @@ impl DisplayBackend for FixtureBackend {
         ))
     }
 
+    /// Fixture: every monitor accepts the full ladder around its recommended
+    /// scale (150% primary, 100% secondary) - the shape a real 4K panel and a
+    /// 1080p panel report.
+    fn scale_choices(&self, monitor_id: &str) -> Result<Option<Vec<u32>>, String> {
+        let Some(m) = self.all.iter().find(|m| m.id == monitor_id) else {
+            return Err(format!("{monitor_id} not found"));
+        };
+        let rec = m.scale_percent.unwrap_or(100);
+        let Some(rec_idx) = scale_index(rec) else {
+            return Err(format!("{monitor_id}: recommended scale {rec}% is not a standard step"));
+        };
+        let lo = rec_idx.saturating_sub(2);
+        let hi = (rec_idx + 4).min(SCALE_STEPS.len() - 1);
+        Ok(Some(SCALE_STEPS[lo..=hi].to_vec()))
+    }
+
+    /// Fixture: updates the monitor's reported scale so a follow-up read
+    /// reflects the write within one process, like the real live change.
+    fn set_scale_live(&self, monitor_id: &str, percent: u32) -> Result<(), String> {
+        let Some(m) = self.all.iter().find(|m| m.id == monitor_id).cloned() else {
+            return Err(format!("{monitor_id} not found"));
+        };
+        if scale_index(percent).is_none() {
+            return Err(format!("{percent}% is not a standard step ({:?})", SCALE_STEPS));
+        }
+        let rec = m.scale_percent.unwrap_or(100);
+        let Some(rec_idx) = scale_index(rec) else {
+            return Err(format!("{monitor_id}: recommended scale {rec}% is not a standard step"));
+        };
+        let t = scale_index(percent).unwrap() as i32;
+        let rel = t - rec_idx as i32;
+        if rel < -2 || rel > 4 {
+            return Err(format!("{percent}% is outside this display's supported range"));
+        }
+        let mut live = self.live_scale.lock().map_err(|e| e.to_string())?;
+        live.retain(|(id, _)| id != monitor_id);
+        live.push((monitor_id.to_string(), Some(percent)));
+        let _ = FIXTURE_SCALE_STEP.swap(rel, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Fixture: record the orientation in the fixture monitor list.
+    fn set_rotation(&self, monitor_id: &str, rotation: Rotation) -> Result<(), String> {
+        if !self.all.iter().any(|m| m.id == monitor_id) {
+            return Err(format!("{monitor_id} not found"));
+        }
+        let mut rot = self.rotation.lock().map_err(|e| e.to_string())?;
+        rot.retain(|(id, _)| id != monitor_id);
+        rot.push((monitor_id.to_string(), rotation));
+        Ok(())
+    }
+
     /// Canned brightness so the UI flow works headless; the value sticks
     /// across calls within a test so set/get roundtrips.
     fn brightness(&self, _monitor_id: &str) -> Result<Option<u32>, String> {
@@ -1083,6 +1283,7 @@ pub fn sample_fixture() -> FixtureBackend {
         primary,
         current: Some(cur),
         scale_percent: Some(if primary { 150 } else { 100 }),
+        rotation: Some(Rotation::Landscape),
         hdr: if primary { Some(true) } else { None },
         rect: Some(rect),
         modes: dedupe_sort_modes(modes),
@@ -1344,6 +1545,7 @@ mod tests {
             primary,
             current: cur,
             scale_percent: None,
+            rotation: None,
             hdr: None,
             rect: None,
             modes: vec![],
@@ -1844,6 +2046,67 @@ mod tests {
         // No audio in the profile: nothing audio-shaped is reported.
         let plain = capture_profile(&ms, "plain", Vec::new());
         assert!(apply_profile(&fixture, &ms, &plain).is_empty());
+    }
+
+
+    #[test]
+    fn rotation_degrees_and_parse_roundtrip() {
+        for r in [
+            Rotation::Landscape,
+            Rotation::Portrait,
+            Rotation::LandscapeFlipped,
+            Rotation::PortraitFlipped,
+        ] {
+            assert_eq!(Rotation::from_degrees(r.degrees()), Some(r));
+            assert_eq!(Rotation::parse(&r.degrees().to_string()), Some(r));
+            assert_eq!(Rotation::parse(r.label()), Some(r));
+            assert_eq!(Rotation::parse(&r.label().to_lowercase()), Some(r));
+        }
+        assert_eq!(Rotation::parse("sideways"), None);
+        assert_eq!(Rotation::from_degrees(45), None);
+        // 360 wraps to landscape; 450 wraps to portrait.
+        assert_eq!(Rotation::from_degrees(360), Some(Rotation::Landscape));
+        assert_eq!(Rotation::from_degrees(450), Some(Rotation::Portrait));
+    }
+
+    #[test]
+    fn fixture_live_scale_and_rotation_roundtrip() {
+        let fx = sample_fixture();
+        let id = fx.monitors()[0].id.clone();
+        // Primary recommends 150%, so the fixture range is 100..=225.
+        let choices = fx.scale_choices(&id).unwrap().unwrap();
+        assert!(choices.contains(&150));
+        assert!(!choices.contains(&350), "250+ is outside rec+4 steps");
+        assert!(fx.set_scale_live(&id, 175).is_ok());
+        assert_eq!(fx.monitors()[0].scale_percent, Some(175));
+        assert!(
+            fx.set_scale_live(&id, 350).is_err(),
+            "above the display's supported range must be refused"
+        );
+        assert!(fx.set_scale_live(&id, 133).is_err(), "off-ladder must be refused");
+        assert!(fx.set_scale_live(&id, 150).is_ok());
+        // Rotation roundtrip.
+        assert_eq!(fx.monitors()[0].rotation, Some(Rotation::Landscape));
+        fx.set_rotation(&id, Rotation::Portrait).unwrap();
+        assert_eq!(fx.monitors()[0].rotation, Some(Rotation::Portrait));
+        assert!(fx.set_rotation(r"\\.\DISPLAY9", Rotation::Portrait).is_err());
+    }
+
+
+    #[test]
+    fn dpi_scale_reply_clips_the_ladder_around_the_recommended_step() {
+        // 150% recommended: 2 steps down to 100%, 4 up to 225%.
+        let reply = DpiScaleReply { min_scale_rel: -2, cur_scale_rel: 0, max_scale_rel: 4 };
+        assert_eq!(scale_choices_for(reply), vec![100, 125, 150, 175, 200, 225, 250]);
+        // 100% recommended (index 0): no room down, room up to 350%.
+        let reply = DpiScaleReply { min_scale_rel: 0, cur_scale_rel: 0, max_scale_rel: 8 };
+        assert_eq!(scale_choices_for(reply), SCALE_STEPS.to_vec());
+        // Out-of-range relative bounds clamp instead of indexing past the ladder.
+        let reply = DpiScaleReply { min_scale_rel: -20, cur_scale_rel: 0, max_scale_rel: 50 };
+        assert_eq!(scale_choices_for(reply), SCALE_STEPS.to_vec());
+        // Current scale can sit off the recommended step without changing the range.
+        let reply = DpiScaleReply { min_scale_rel: -1, cur_scale_rel: 1, max_scale_rel: 2 };
+        assert_eq!(scale_choices_for(reply), vec![100, 125, 150, 175]);
     }
 
 }
