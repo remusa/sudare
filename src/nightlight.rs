@@ -90,8 +90,10 @@ impl Default for NightLightSettings {
 #[serde(rename_all = "camelCase")]
 pub enum Schedule {
     /// Fixed local clock times, `HH:MM`.
+    #[serde(alias = "Manual", rename_all = "camelCase")]
     Manual { day_time: String, night_time: String },
     /// Sunrise/sunset from latitude/longitude (offline solar approximation).
+    #[serde(alias = "Location")]
     Location { lat: f64, lon: f64 },
 }
 
