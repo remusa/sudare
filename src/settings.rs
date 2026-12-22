@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use crate::nightlight::NightLightSettings;
 use crate::theme::ThemePref;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -54,6 +55,8 @@ pub struct Inner {
     pub display_order: Option<Vec<String>>,
     // Sudare-only: where the window was last left (size and position).
     pub window: Option<WindowGeometry>,
+    // Sudare-only: night light block; absent/null = feature off.
+    pub night_light: Option<NightLightSettings>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -85,6 +88,8 @@ pub struct Settings {
     pub display_order: Vec<String>,
     /// The window's last size and position, reopened on the next run.
     pub window: Option<WindowGeometry>,
+    /// Night light settings; `None` = feature off (old settings files).
+    pub night_light: Option<NightLightSettings>,
 }
 
 /// Where the window was left: physical desktop pixels, mirroring rune's
@@ -242,6 +247,7 @@ fn parse(text: &str) -> Option<Settings> {
         audio_order: file.settings.audio_order.unwrap_or_default(),
         display_order: file.settings.display_order.unwrap_or_default(),
         window: file.settings.window,
+        night_light: file.settings.night_light,
     })
 }
 
@@ -289,6 +295,7 @@ fn save_to(path: &std::path::Path, settings: &Settings) -> std::io::Result<()> {
             display_order: (!settings.display_order.is_empty())
                 .then(|| settings.display_order.clone()),
             window: settings.window,
+            night_light: settings.night_light.clone(),
             ..Default::default()
         },
     };
@@ -333,6 +340,32 @@ mod tests {
         // A value the old app or a hand edit could leave behind is ignored.
         std::fs::write(&path, r#"{"settings":{"theme":"solarized"}}"#).unwrap();
         assert_eq!(load_from(Some(&path), None).0.theme, ThemePref::System);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn night_light_roundtrips_and_old_files_stay_off() {
+        let dir = std::env::temp_dir().join(format!("sudare-test-{}-nl", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        // Old settings file without the key: off.
+        let (old, _) = load_from(Some(&path), None);
+        assert!(old.night_light.is_none());
+        std::fs::write(&path, LEGACY_JSON).unwrap();
+        assert!(load_from(Some(&path), None).0.night_light.is_none());
+
+        // Enabled block survives camelCase on disk and back.
+        let mut nl = crate::nightlight::NightLightSettings::default();
+        nl.enabled = true;
+        nl.night_temperature_k = 3000;
+        nl.whitelist.push("photoshop.exe".into());
+        let st = Settings { night_light: Some(nl.clone()), ..Default::default() };
+        save_to(&path, &st).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"nightLight\""), "{raw}");
+        assert!(raw.contains("\"nightTemperatureK\": 3000"), "{raw}");
+        assert_eq!(load_from(Some(&path), None).0.night_light, Some(nl));
         std::fs::remove_dir_all(&dir).ok();
     }
 

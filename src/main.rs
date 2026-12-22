@@ -21,6 +21,7 @@
 
 mod icon;
 mod log;
+mod nightlight;
 mod power;
 mod settings;
 mod theme;
