@@ -3441,6 +3441,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .key("mode-row")
                     .gap(space::S2)
                     .center_y()
+                    .flex_wrap()
                     .child({
                         let options: Vec<String> = modes.iter().map(|m| m.to_string()).collect();
                         let current = selected_mode(s).map(|m| m.to_string());
@@ -3474,6 +3475,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     }))
                     .child(button("make-primary", "Make primary", t, |s, _| {
                         make_selected_primary(s)
+                    }))
+                    // Detach the selected display (software disconnect) and
+                    // bring it back from the detached list below the monitors.
+                    .child(button("detach", "Detach", t, |s, _| {
+                        if locked_by_confirm(s) {
+                            return;
+                        }
+                        let Some(m) = s.monitors.get(s.selected) else { return };
+                        let sid = m.stable_id.clone();
+                        set_monitor_enabled(s, &sid, false);
                     })),
             ]
             .into_iter()
