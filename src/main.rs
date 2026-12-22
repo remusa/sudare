@@ -3464,7 +3464,42 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             "appearance",
             "Appearance",
             &t,
-            vec![theme_row, accent_row, motion_row],
+            vec![
+                theme_row,
+                accent_row,
+                motion_row,
+            ]
+            .into_iter()
+            .chain(if cfg!(target_os = "windows") {
+                vec![toggle(
+                    "windows-theme",
+                    "Windows theme (opt-in)",
+                    s.windows_theme,
+                    t,
+                    &k,
+                    |s, _| {
+                        if !s.windows_theme {
+                            s.windows_theme_prev = display_core::gamma::get_windows_theme();
+                            s.windows_theme = true;
+                            if s.theme == theme::ThemePref::Schedule {
+                                if let Some(dark) = s.theme_resolved_dark {
+                                    let _ = display_core::gamma::set_windows_theme(!dark);
+                                }
+                            }
+                        } else {
+                            if let Some(prev) = s.windows_theme_prev {
+                                let _ = display_core::gamma::restore_windows_theme(prev);
+                            }
+                            s.windows_theme = false;
+                            s.windows_theme_prev = None;
+                        }
+                        save_settings(s);
+                    },
+                )]
+            } else {
+                vec![]
+            })
+            .collect(),
         );
     let app_section = section(
             "app",
@@ -4144,7 +4179,10 @@ fn run_doctor() {
             );
         }
     }
-    println!("theme: {} accent={} ({:?})", st.theme, st.accent, tok::ACCENT_NAMES[st.accent % theme::ACCENTS]);
+    println!("theme: {} accent={} ({:?}) windowsTheme={}", st.theme, st.accent, tok::ACCENT_NAMES[st.accent % theme::ACCENTS], st.windows_theme);
+    if st.theme == theme::ThemePref::Schedule {
+        println!("theme phase: {} (dark={})", nightlight::status_json().get("phase").and_then(|v| v.as_str()).unwrap_or("-"), nightlight::theme_is_dark(st.night_light.as_ref().unwrap_or(&nightlight::NightLightSettings::default())));
+    }
     println!("show UI on display change: {}", st.show_ui_on_monitor_change);
     if !st.keyboard_brightness_shortcut.is_empty() {
         println!("keyboard brightness shortcut: {}", st.keyboard_brightness_shortcut);
@@ -4449,6 +4487,62 @@ fn main() {
             for line in monitor_lines() {
                 println!("{line}");
             }
+        }
+        return;
+    }
+
+    // `sudare theme [--json]` and `sudare theme <system|light|dark|schedule|windows-theme on|off>`:
+    // inspect or change the theme preference (phase 5 of lightswitch.md).
+    if args.first().map(String::as_str) == Some("theme") {
+        if args.iter().any(|a| a == "--json") {
+            let st = settings::load().0;
+            let resolved_dark = if st.theme == theme::ThemePref::Schedule {
+                st.night_light.as_ref().map(nightlight::theme_is_dark).unwrap_or(false)
+            } else {
+                st.theme.dark(false)
+            };
+            let phase = nightlight::status_json().get("phase").cloned().unwrap_or(serde_json::Value::Null);
+            let windows = display_core::gamma::get_windows_theme();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "pref": st.theme.to_string(),
+                    "resolvedDark": resolved_dark,
+                    "phase": phase,
+                    "windowsTheme": st.windows_theme,
+                    "windowsThemeValues": windows,
+                }))
+                .unwrap_or_default()
+            );
+            return;
+        }
+        let mut cur = settings::load().0;
+        match args.get(1).map(String::as_str) {
+            Some("system") => cur.theme = theme::ThemePref::System,
+            Some("light") => cur.theme = theme::ThemePref::Light,
+            Some("dark") => cur.theme = theme::ThemePref::Dark,
+            Some("schedule") => cur.theme = theme::ThemePref::Schedule,
+            Some("windows-theme") => match args.get(2).map(String::as_str) {
+                Some("on") => {
+                    cur.windows_theme_prev = display_core::gamma::get_windows_theme();
+                    cur.windows_theme = true;
+                }
+                Some("off") => {
+                    if let Some(prev) = cur.windows_theme_prev {
+                        let _ = display_core::gamma::restore_windows_theme(prev);
+                    }
+                    cur.windows_theme = false;
+                    cur.windows_theme_prev = None;
+                }
+                _ => eprintln!("sudare: usage: sudare theme windows-theme on|off"),
+            },
+            None => {
+                println!("theme: {} (resolved dark: {})", cur.theme, cur.theme.dark(false));
+            }
+            Some(other) => eprintln!("sudare: unknown theme command {other:?}"),
+        }
+        if let Err(e) = settings::save(&cur) {
+            eprintln!("sudare: saving settings: {e}");
         }
         return;
     }
