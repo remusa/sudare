@@ -167,3 +167,20 @@ Hardware: apollo interactive session (`schtasks /it` recipe), run a windowed
 app, `sudare borderless toggle`, confirm `GWL_STYLE` bits and outer rect via a
 PowerShell `GetWindowLong`/`GetWindowRect` probe; toggle back and confirm
 restore.
+
+Measured on apollo 2026-12-22 (0.59.0, Notepad, one interactive task running
+`sudare borderless on notepad.exe` then `off`, probing `GWL_STYLE`/
+`GWL_EXSTYLE`/`GetWindowRect` between steps):
+
+```
+before:   style=0x14cf0000 ex=0x00000110 rect=(491,283,1311,719)
+stripped: style=0x140b0000 ex=0x00000010 rect=(491,283,1311,719)
+restored: style=0x14cf0000 ex=0x00000110 rect=(491,283,1311,719)
+```
+
+Caption + thick frame and the dialog/window edge ex-styles were cleared, the
+rect was untouched with `fillDisplay` off, and the frame came back bit-exact
+(the second process has no saved `Before`, so this also covers the `reframe`
+fallback). The poll-loop rule path shares `strip`/matching but its glue has not
+been exercised on hardware yet, and the hotkey registration needs the feature
+enabled at startup.
