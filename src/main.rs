@@ -3473,19 +3473,29 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             enable: !m.hdr.unwrap_or(false),
                         });
                     }))
-                    .child(button("make-primary", "Make primary", t, |s, _| {
-                        make_selected_primary(s)
-                    }))
+                    .child(
+                        button("make-primary", "Make primary", t, |s, _| {
+                            make_selected_primary(s)
+                        })
+                        // Already primary: nothing to switch to.
+                        .disabled(
+                            locked || s.monitors.get(s.selected).map(|m| m.primary).unwrap_or(true),
+                        ),
+                    )
                     // Detach the selected display (software disconnect) and
                     // bring it back from the detached list below the monitors.
-                    .child(button("detach", "Detach", t, |s, _| {
-                        if locked_by_confirm(s) {
-                            return;
-                        }
-                        let Some(m) = s.monitors.get(s.selected) else { return };
-                        let sid = m.stable_id.clone();
-                        set_monitor_enabled(s, &sid, false);
-                    })),
+                    // The last attached display cannot be detached.
+                    .child(
+                        button("detach", "Detach", t, |s, _| {
+                            if locked_by_confirm(s) {
+                                return;
+                            }
+                            let Some(m) = s.monitors.get(s.selected) else { return };
+                            let sid = m.stable_id.clone();
+                            set_monitor_enabled(s, &sid, false);
+                        })
+                        .disabled(locked || s.monitors.len() < 2),
+                    ),
             ]
             .into_iter()
             .chain([text(s.apply_msg.clone())
