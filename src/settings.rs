@@ -233,6 +233,9 @@ pub fn legacy_settings_path() -> Option<PathBuf> {
 }
 
 fn parse(text: &str) -> Option<Settings> {
+    // Tolerate a UTF-8 BOM: PowerShell's `Set-Content -Encoding UTF8` writes
+    // one, and serde_json rejects it (which would reset every setting).
+    let text = text.trim_start_matches('\u{feff}');
     // Normal: {"settings": {...}}. Flat: the Inner fields at the top level
     // (a hand-edit or an older writer) - accept both so a stray edit never
     // silently resets every setting.
