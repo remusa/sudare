@@ -9,6 +9,19 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// When the theme flips inside a transition ramp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ThemeSwitchAt {
+    /// Flip at the very start of the ramp.
+    Start,
+    /// Flip halfway through the ramp (default).
+    #[default]
+    Midpoint,
+    /// Flip at the end of the ramp.
+    End,
+}
+
 /// The night-light block of settings.json (`nightLight`, absent/null = off).
 /// Field names serialise camelCase (`dayTemperatureK`, `gammaPollMs`, ...).
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -33,6 +46,9 @@ pub struct NightLightSettings {
     /// Shift both solar events by this many minutes (west/east of the
     /// computed sunrise/sunset).
     pub transition_offset_minutes: i32,
+    /// When the theme flips inside a transition ramp (phase 2 of
+    /// docs/plans/lightswitch.md). Only meaningful when ThemePref::Schedule.
+    pub theme_switch_at: ThemeSwitchAt,
     /// Manual clock times or lat/lon solar events.
     pub schedule: Schedule,
     /// Interpolate intermediate ramps inside a tick instead of stepping.
@@ -58,6 +74,7 @@ impl Default for NightLightSettings {
             brightness_mode: BrightnessMode::Gamma,
             transition_minutes: 30,
             transition_offset_minutes: 0,
+            theme_switch_at: ThemeSwitchAt::Midpoint,
             schedule: Schedule::default(),
             gamma_smoothing: true,
             gamma_poll_ms: 2000,
@@ -819,14 +836,19 @@ pub fn theme_is_dark(nl: &NightLightSettings) -> bool {
     let Some(events) = nl.resolve_events(now.year, now.day_of_year, now.utc_offset_minutes) else {
         return false;
     };
+    let threshold = match nl.theme_switch_at {
+        ThemeSwitchAt::Start => 0.0,
+        ThemeSwitchAt::Midpoint => 0.5,
+        ThemeSwitchAt::End => 1.0,
+    };
     match nl.phase(now.minutes, events).kind {
         PhaseKind::Day => false,
         PhaseKind::Night => true,
         PhaseKind::Ramp { progress, to_day } => {
             if to_day {
-                progress < 0.5
+                progress < threshold
             } else {
-                progress >= 0.5
+                progress >= threshold
             }
         }
     }

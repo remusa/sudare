@@ -106,6 +106,8 @@ struct State {
     detached: Vec<display_core::KnownMonitor>,
     /// Night light block from settings (None = feature untouched/off).
     night_light: Option<nightlight::NightLightSettings>,
+    /// Last resolved darkness applied for a Schedule theme, for catch-up.
+    theme_resolved_dark: Option<bool>,
     selected: usize,
     mode_idx: usize,
     /// DDC/CI brightness (percent) of the selected monitor; None = no control.
@@ -1308,6 +1310,31 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             Some(_) => {}
         }
     }
+    // Theme schedule catch-up: when the preference is Schedule, recompute the
+    // resolved darkness on the shared tick and push it to the window/chrome
+    // whenever it flips (startup and after sleep).
+    if s.theme == theme::ThemePref::Schedule {
+        let desired = s
+            .night_light
+            .as_ref()
+            .map(nightlight::theme_is_dark)
+            .unwrap_or(false);
+        if s.theme_resolved_dark != Some(desired) {
+            s.theme_resolved_dark = Some(desired);
+            let scheme = if desired {
+                rune::ColorScheme::Dark
+            } else {
+                rune::ColorScheme::Light
+            };
+            tx.set_color_scheme(scheme);
+            if let Some(window) = window_handle() {
+                window.set_color_scheme(scheme);
+            }
+            redraw = true;
+        }
+        tx.wake_after(std::time::Duration::from_secs(30));
+    }
+
     let Some((deadline, name, before, shown)) = s
         .confirm
         .as_ref()
@@ -1616,6 +1643,11 @@ fn init() -> State {
         .unwrap_or(0);
     let sleep = sleep_settings().ok();
     let night_light = settings.night_light.clone();
+    let theme_resolved_dark = if settings.theme == theme::ThemePref::Schedule {
+        night_light.as_ref().map(nightlight::theme_is_dark)
+    } else {
+        None
+    };
     let brightness = monitors.first().and_then(|m| brightness_of(&m.id));
     let contrast = monitors.first().and_then(|m| contrast_of(&m.id));
     let first = monitors.first().map(|m| m.id.clone());
@@ -1664,6 +1696,7 @@ fn init() -> State {
         section: 0,
         detached: known_monitors().into_iter().filter(|k| !k.active).collect(),
         night_light,
+        theme_resolved_dark,
         monitors,
         selected: 0,
         mode_idx,
@@ -4431,7 +4464,7 @@ fn main() {
     .family_features("Inter", "'tnum' 1")
     // Native chrome starts on the saved preference; the in-app control keeps it
     // in sync afterwards.
-    .color_scheme(saved.theme.color_scheme())
+    .color_scheme(saved.theme.color_scheme_resolved(false, saved.night_light.as_ref()))
     .keep_running()
     .on_placement(on_placement)
     .on_window(move |w| {
@@ -5094,6 +5127,7 @@ mod tests {
             section: 0,
             detached: Vec::new(),
             night_light: None,
+            theme_resolved_dark: None,
             monitors: display_core::fixture_monitors(),
             selected: 0,
             mode_idx: 0,
