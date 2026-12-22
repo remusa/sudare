@@ -1332,6 +1332,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         let disk = settings::load().0;
         s.night_light = disk.night_light;
         s.windows_theme = disk.windows_theme;
+        log_debug!("theme poll: theme={:?} win={} resolved={:?}", s.theme, s.windows_theme, s.theme_resolved_dark);
         let desired = s
             .night_light
             .as_ref()
@@ -1388,7 +1389,10 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                     window.set_color_scheme(scheme);
                 }
                 if s.windows_theme {
-                    let _ = display_core::gamma::set_windows_theme(!to_apply);
+                    match display_core::gamma::set_windows_theme(!to_apply) {
+                        Ok(()) => log_info!("theme flip: dark={to_apply} wrote windows theme"),
+                        Err(e) => log_warn!("theme flip: dark={to_apply} set_windows_theme failed: {e}"),
+                    }
                 }
                 redraw = true;
             }
