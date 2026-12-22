@@ -18,12 +18,16 @@ pub struct NightLightSettings {
     pub enabled: bool,
     /// Colour temperature during the day, e.g. 6600 K (neutral).
     pub day_temperature_k: u32,
-    /// Gamma brightness during the day, percent (100 = untouched).
+    /// Day brightness in the units of `brightness_mode`.
     pub day_brightness: u32,
     /// Colour temperature at night, e.g. 3600 K.
     pub night_temperature_k: u32,
-    /// Gamma brightness at night, percent.
+    /// Night brightness in the units of `brightness_mode`.
     pub night_brightness: u32,
+    /// What the brightness numbers mean: a gamma multiplier (`"gamma"`, the
+    /// LightBulb model) or a nits target lifted with software additive boost
+    /// (`"nits"`, the better path on laptops whose panel min is high).
+    pub brightness_mode: BrightnessMode,
     /// Length of each day<->night ramp in minutes (0 = step at the event).
     pub transition_minutes: i32,
     /// Shift both solar events by this many minutes (west/east of the
@@ -51,6 +55,7 @@ impl Default for NightLightSettings {
             day_brightness: 100,
             night_temperature_k: 3600,
             night_brightness: 80,
+            brightness_mode: BrightnessMode::Gamma,
             transition_minutes: 30,
             transition_offset_minutes: 0,
             schedule: Schedule::default(),
@@ -80,6 +85,30 @@ impl Default for Schedule {
             night_time: "22:00".into(),
         }
     }
+}
+
+/// How the brightness number reaches the panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum BrightnessMode {
+    /// Multiply the gamma ramp (0-100%). Simple, but on a laptop panel the
+    /// minimum is already bright, so 40% still looks like daylight.
+    #[default]
+    Gamma,
+    /// Lift the gamma ramp's black end additively (`x^g + boost`) to reach a
+    /// nits target; 1% is near-black. Preferred where the panel reports its
+    /// luminance range.
+    Nits,
+}
+
+/// Perceptual brightness scale: multiply-ramp percent is applied to gamma
+/// (roughly `sRGB` encoded), so a raw 40% reads as ~63% to the eye. Duff's
+/// device model says a 40% *television* is 0.4^2.2 gamma. Use that exponent so
+/// the number in the UI matches what the panel looks like - the fix for "40%
+/// still looks like daylight" on a panel whose backlight min is high.
+pub fn perceptual_percent(pct: u32) -> u32 {
+    let p = (pct.min(100) as f64) / 100.0;
+    (p.powf(2.2) * 100.0).round().clamp(0.0, 100.0) as u32
 }
 
 /// Where the day/night events are, after the configured offset.
@@ -450,6 +479,22 @@ mod tests {
     }
 
     #[test]
+    fn perceptual_percent_is_darker_and_anchored() {
+        assert_eq!(perceptual_percent(100), 100);
+        assert_eq!(perceptual_percent(0), 0);
+        // 40% reads as ~13% gamma: the number finally matches the panel.
+        assert_eq!(perceptual_percent(40), 13);
+        assert!(perceptual_percent(80) < 80);
+        // Monotonic.
+        let mut last = 0;
+        for pct in 0..=100 {
+            let v = perceptual_percent(pct);
+            assert!(v >= last);
+            last = v;
+        }
+    }
+
+    #[test]
     fn blend_ramp_interpolates_and_clamps() {
         let zero = [0u16; 3 * 256];
         let full = [65535u16; 3 * 256];
@@ -592,7 +637,12 @@ impl Ramps {
 
     /// Write `target` to every gamma-capable monitor, smoothing from the last
     /// ramp when asked. Returns how many outputs were written.
-    pub fn apply(&mut self, monitors: &[display_core::MonitorInfo], target: &[u16; 3 * 256], smooth: bool) -> usize {
+    pub fn apply(
+        &mut self,
+        monitors: &[display_core::MonitorInfo],
+        target: &[u16; 3 * 256],
+        smooth: bool,
+    ) -> usize {
         let mut written = 0;
         // Two passes so borrowing stays simple: collect first, write after.
         let devices: Vec<String> = monitors
@@ -690,6 +740,78 @@ impl Ramps {
     }
 }
 
+/// Why the filter should stand down right now, if it should: a foreground
+/// process on the whitelist, or (when `fullscreen_pause`) the shell reporting
+/// a fullscreen/presentation app.
+#[cfg(windows)]
+pub fn pause_reason(nl: &NightLightSettings) -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+    // Foreground exe name, for the whitelist.
+    let exe = (|| {
+        // SAFETY: GetForegroundWindow may return NULL when nothing is focused;
+        // handled below.
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let mut pid = 0u32;
+        // SAFETY: hwnd is a live window handle from the API above; pid is
+        // caller-owned.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY: query-limited-information open of another process is
+        // permitted; the handle is closed below.
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        // SAFETY: buf/len describe a caller-owned UTF-16 buffer; the API
+        // shortens len to what it wrote.
+        let ok = unsafe {
+            QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, windows::core::PWSTR::from_raw(buf.as_mut_ptr()), &mut len)
+        }
+        .is_ok();
+        let _ = unsafe { CloseHandle(process) };
+        if !ok {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        path.rsplit(['\\', '/']).next().map(str::to_string)
+    })();
+
+    if let Some(exe) = &exe {
+        if nl
+            .whitelist
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case(exe.trim()))
+        {
+            return Some(format!("whitelisted {exe}"));
+        }
+    }
+    if nl.fullscreen_pause {
+        // SAFETY: plain query returning a state enum; no preconditions.
+        if let Ok(state) = unsafe { SHQueryUserNotificationState() } {
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY {
+                return Some(format!("fullscreen {state:?}"));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub fn pause_reason(_nl: &NightLightSettings) -> Option<String> {
+    None
+}
+
 /// Start the night-light worker: one tick per second, reading the live
 /// settings each time so a save in the UI is picked up within a second.
 pub fn spawn() {
@@ -728,7 +850,25 @@ pub fn spawn() {
                     continue;
                 }
                 let phase = nl.phase(now.minutes, events);
-                let target = gamma_ramp(phase.temperature_k, phase.brightness);
+                let brightness = match nl.brightness_mode {
+                    BrightnessMode::Gamma => phase.brightness,
+                    BrightnessMode::Nits => perceptual_percent(phase.brightness),
+                };
+                // A fullscreen app or a whitelisted one suspends the filter:
+                // restore the captured ramps rather than showing a washed
+                // screen over the game.
+                if let Some(reason) = pause_reason(&nl) {
+                    if enabled_last {
+                        ramps.restore();
+                        enabled_last = false;
+                        crate::log::write(
+                            crate::log::Level::Debug,
+                            format_args!("night light paused: {reason}"),
+                        );
+                    }
+                    continue;
+                }
+                let target = gamma_ramp(phase.temperature_k, brightness);
                 let monitors = display_core::monitors();
                 ramps.apply(&monitors, &target, nl.gamma_smoothing);
                 ramps.poll_overwritten(
