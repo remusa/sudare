@@ -4231,6 +4231,12 @@ fn main() {
         app = app.windowless();
     }
 
+    // Night light: one worker owns the gamma ramps (phase 2 of
+    // docs/plans/lightbulb.md). Skipped in fixture mode (no hardware).
+    if !fixture_enabled() {
+        nightlight::spawn();
+    }
+
     // Display-change watcher → shared handler. Reveal = show() only.
     // Skipped in fixture mode (there is no hardware to change).
     let watcher_handle = app.handle();

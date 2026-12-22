@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 pub mod arrangement;
+pub mod gamma;
 
 #[cfg(windows)]
 mod windows;

@@ -450,6 +450,27 @@ mod tests {
     }
 
     #[test]
+    fn blend_ramp_interpolates_and_clamps() {
+        let zero = [0u16; 3 * 256];
+        let full = [65535u16; 3 * 256];
+        assert_eq!(blend_ramp(&zero, &full, 0.0), zero);
+        assert_eq!(blend_ramp(&zero, &full, 1.0), full);
+        let half = blend_ramp(&zero, &full, 0.5);
+        assert!(half.iter().all(|v| (*v as f64 - 32767.5).abs() <= 1.0));
+        // Clamps instead of wrapping.
+        assert_eq!(blend_ramp(&zero, &full, -5.0), zero);
+    }
+
+    #[test]
+    fn day_of_year_and_civil_days() {
+        assert_eq!(day_of_year(2026, 1, 1), 1);
+        assert_eq!(day_of_year(2026, 2, 28), 59);
+        assert_eq!(day_of_year(2026, 12, 31), 365);
+        assert_eq!(day_of_year(2024, 2, 29), 60); // leap year
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+    }
+
+    #[test]
     fn gamma_ramp_is_monotonic_per_channel() {
         let r = gamma_ramp(5000, 100);
         for c in 0..3 {
@@ -458,4 +479,266 @@ mod tests {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Engine: the part with side effects (clock, monitors, gamma writes).
+//
+// The pure maths above is what the tests exercise; this section only wires it
+// to the platform and is intentionally thin. A single worker thread owns the
+// ramps: the UI thread never writes gamma.
+// ---------------------------------------------------------------------------
+
+/// Where the clock says we are: local minutes since midnight, day-of-year and
+/// the current UTC offset, all from the OS.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Now {
+    pub minutes: f64,
+    pub day_of_year: i32,
+    pub year: i32,
+    pub utc_offset_minutes: i32,
+}
+
+/// Read the local clock. `None` off Windows (night light is Windows-only for
+/// now; the pure maths stays testable everywhere).
+#[cfg(windows)]
+pub fn local_now() -> Option<Now> {
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    // SAFETY: GetLocalTime fills a caller-owned SYSTEMTIME; no preconditions.
+    let st = unsafe { GetLocalTime() };
+    let now_utc = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    let local_minutes_of_day = st.wHour as f64 * 60.0 + st.wMinute as f64
+        + st.wSecond as f64 / 60.0;
+    let days = days_from_civil(st.wYear as i64, st.wMonth as u32, st.wDay as u32);
+    // Local wall-clock minutes since the epoch, minus true UTC minutes: the
+    // current offset, daylight saving included (no timezone database needed).
+    let local_since_epoch = days * 1440 + st.wHour as i64 * 60 + st.wMinute as i64;
+    let utc_since_epoch = (now_utc.as_secs() / 60) as i64;
+    let offset = (local_since_epoch - utc_since_epoch) as i32;
+    Some(Now {
+        minutes: local_minutes_of_day,
+        day_of_year: day_of_year(st.wYear as i32, st.wMonth as u32, st.wDay as u32),
+        year: st.wYear as i32,
+        utc_offset_minutes: offset,
+    })
+}
+
+#[cfg(not(windows))]
+pub fn local_now() -> Option<Now> {
+    None
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month as i64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn day_of_year(year: i32, month: u32, day: u32) -> i32 {
+    let jan1 = days_from_civil(year as i64, 1, 1);
+    (days_from_civil(year as i64, month, day) - jan1) as i32 + 1
+}
+
+/// Blend two ramps: `t = 0` keeps `from`, `1` reaches `to`.
+pub fn blend_ramp(from: &[u16; 3 * 256], to: &[u16; 3 * 256], t: f64) -> [u16; 3 * 256] {
+    let t = t.clamp(0.0, 1.0);
+    let mut out = [0u16; 3 * 256];
+    for i in 0..3 * 256 {
+        let a = from[i] as f64;
+        let b = to[i] as f64;
+        out[i] = (a + (b - a) * t).round() as u16;
+    }
+    out
+}
+
+/// Per-monitor ramp bookkeeping: what we captured before the first write and
+/// what we last wrote, so disable/exit can put the original back.
+#[derive(Debug, Default)]
+pub struct Ramps {
+    originals: std::collections::BTreeMap<String, [u16; 3 * 256]>,
+    written: std::collections::BTreeMap<String, [u16; 3 * 256]>,
+    unsupported: std::collections::BTreeSet<String>,
+    last_poll: f64,
+}
+
+impl Ramps {
+    /// Capture the original ramp for `device` once. `None` = unsupported.
+    fn original(&mut self, device: &str) -> Option<[u16; 3 * 256]> {
+        if let Some(orig) = self.originals.get(device) {
+            return Some(*orig);
+        }
+        if self.unsupported.contains(device) {
+            return None;
+        }
+        match display_core::gamma::get_gamma(device) {
+            Some(ramp) => {
+                self.originals.insert(device.to_string(), ramp);
+                Some(ramp)
+            }
+            None => {
+                self.unsupported.insert(device.to_string());
+                crate::log::write(crate::log::Level::Info, format_args!("night light: {device} has no gamma ramp (HDR or driver)"));
+                None
+            }
+        }
+    }
+
+    /// Write `target` to every gamma-capable monitor, smoothing from the last
+    /// ramp when asked. Returns how many outputs were written.
+    pub fn apply(&mut self, monitors: &[display_core::MonitorInfo], target: &[u16; 3 * 256], smooth: bool) -> usize {
+        let mut written = 0;
+        // Two passes so borrowing stays simple: collect first, write after.
+        let devices: Vec<String> = monitors
+            .iter()
+            .filter(|m| m.hdr != Some(true))
+            .map(|m| m.id.clone())
+            .collect();
+        let mut pending: Vec<(String, [u16; 3 * 256])> = Vec::new();
+        for device in devices {
+            if self.original(&device).is_none() {
+                continue;
+            }
+            let ramp = match (smooth, self.written.get(&device)) {
+                (true, Some(last)) => blend_ramp(last, target, 0.5),
+                _ => *target,
+            };
+            pending.push((device, ramp));
+        }
+        for (device, ramp) in pending {
+            if display_core::gamma::set_gamma(&device, &ramp) {
+                self.written.insert(device, ramp);
+                written += 1;
+            } else if !self.unsupported.contains(&device) {
+                self.unsupported.insert(device.clone());
+                crate::log::write(crate::log::Level::Info, format_args!("night light: {device} rejected the gamma write"));
+            }
+        }
+        written
+    }
+
+    /// Put every captured original ramp back (disable, quit, pause).
+    pub fn restore(&mut self) -> usize {
+        let mut restored = 0;
+        for (device, ramp) in std::mem::take(&mut self.written) {
+            if let Some(orig) = self.originals.get(&device) {
+                if display_core::gamma::set_gamma(&device, orig) {
+                    restored += 1;
+                }
+            }
+            let _ = ramp;
+        }
+        restored
+    }
+
+    /// Read each ramp back and re-apply ours when something else overwrote it.
+    /// `now` is a monotonic clock in seconds, rate limited by `poll_ms`.
+    pub fn poll_overwritten(
+        &mut self,
+        monitors: &[display_core::MonitorInfo],
+        target: &[u16; 3 * 256],
+        now: f64,
+        poll_ms: u32,
+    ) {
+        if poll_ms == 0 {
+            return;
+        }
+        let interval = poll_ms as f64 / 1000.0;
+        if self.last_poll != 0.0 && now - self.last_poll < interval {
+            return;
+        }
+        self.last_poll = now;
+        let devices: Vec<(String, [u16; 3 * 256])> = self
+            .written
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        for (device, ours) in devices {
+            if self
+                .unsupported
+                .contains(&device)
+                || !monitors.iter().any(|m| m.id == device && m.hdr != Some(true))
+            {
+                continue;
+            }
+            if let Some(current) = display_core::gamma::get_gamma(&device) {
+                let differs = current
+                    .iter()
+                    .zip(ours.iter())
+                    .any(|(c, w)| (*c as i32 - *w as i32).abs() > 512);
+                if differs {
+                    let _ = display_core::gamma::set_gamma(&device, target);
+                    self.written.insert(device, *target);
+                }
+            }
+        }
+    }
+
+    /// Devices that answered gamma control so far.
+    pub fn supported(&self) -> Vec<&str> {
+        self.originals.keys().map(String::as_str).collect()
+    }
+
+    pub fn unsupported(&self) -> Vec<&str> {
+        self.unsupported.iter().map(String::as_str).collect()
+    }
+}
+
+/// Start the night-light worker: one tick per second, reading the live
+/// settings each time so a save in the UI is picked up within a second.
+pub fn spawn() {
+    std::thread::Builder::new()
+        .name("nightlight".into())
+        .spawn(|| {
+            let mut ramps = Ramps::default();
+            let start = std::time::Instant::now();
+            let mut enabled_last = false;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let now = local_now();
+                let st = crate::settings::load().0;
+                let Some(nl) = st.night_light else {
+                    if enabled_last {
+                        ramps.restore();
+                        enabled_last = false;
+                    }
+                    continue;
+                };
+                let Some(now) = now else { continue };
+                let Some(events) =
+                    nl.resolve_events(now.year, now.day_of_year, now.utc_offset_minutes)
+                else {
+                    if enabled_last {
+                        ramps.restore();
+                        enabled_last = false;
+                    }
+                    continue;
+                };
+                if !nl.enabled {
+                    if enabled_last {
+                        ramps.restore();
+                        enabled_last = false;
+                    }
+                    continue;
+                }
+                let phase = nl.phase(now.minutes, events);
+                let target = gamma_ramp(phase.temperature_k, phase.brightness);
+                let monitors = display_core::monitors();
+                ramps.apply(&monitors, &target, nl.gamma_smoothing);
+                ramps.poll_overwritten(
+                    &monitors,
+                    &target,
+                    start.elapsed().as_secs_f64(),
+                    nl.gamma_poll_ms,
+                );
+                enabled_last = true;
+            }
+        })
+        .ok();
 }
