@@ -60,6 +60,8 @@ pub struct Inner {
     pub window: Option<WindowGeometry>,
     // Sudare-only: night light block; absent/null = feature off.
     pub night_light: Option<NightLightSettings>,
+    // Sudare-only: borderless windows (rules, toggle chord); absent = off.
+    pub borderless: Option<BorderlessSettings>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -97,6 +99,68 @@ pub struct Settings {
     pub window: Option<WindowGeometry>,
     /// Night light settings; `None` = feature off (old settings files).
     pub night_light: Option<NightLightSettings>,
+    /// Borderless windows; `None` = feature off (old settings files).
+    pub borderless: Option<BorderlessSettings>,
+}
+
+/// One "always borderless" rule as persisted. `display-core` has no serde of
+/// its own, so the shape is duplicated here and converted at the edges.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BorderRuleEntry {
+    pub path: String,
+    pub title: String,
+    /// `name` | `path` | `title` (see `display_core::window_style::MatchKind`).
+    pub kind: String,
+    /// Fill the display instead of keeping the window's size.
+    pub resize: bool,
+    /// Monitor to fill, by stable id or name; `None` = the window's own.
+    pub display: Option<String>,
+}
+
+impl BorderRuleEntry {
+    pub fn from_rule(rule: &display_core::window_style::BorderRule) -> Self {
+        BorderRuleEntry {
+            path: rule.path.clone(),
+            title: rule.title.clone(),
+            kind: rule.kind.label().to_string(),
+            resize: rule.resize,
+            display: rule.display.clone(),
+        }
+    }
+
+    /// Back to the runtime rule; an unknown kind reads as `name` (the
+    /// ihateborders default) instead of dropping the rule.
+    pub fn to_rule(&self) -> display_core::window_style::BorderRule {
+        use display_core::window_style::MatchKind;
+        display_core::window_style::BorderRule {
+            path: self.path.clone(),
+            title: self.title.clone(),
+            kind: MatchKind::parse(&self.kind).unwrap_or(MatchKind::Name),
+            resize: self.resize,
+            display: self.display.clone(),
+        }
+    }
+}
+
+/// Borderless windows: master switch, toggle chord and the auto-apply rules.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BorderlessSettings {
+    /// Off = rules are not auto-applied and the toggle chord does nothing.
+    pub enabled: bool,
+    /// Chord text for the reserved `borderless` hotkey; `None` = the default.
+    pub shortcut: Option<String>,
+    pub rules: Vec<BorderRuleEntry>,
+    /// Fill the display for the toggle (rules carry their own `resize`).
+    pub fill_display: bool,
+}
+
+impl BorderlessSettings {
+    /// Runtime rules, in priority order.
+    pub fn rules(&self) -> Vec<display_core::window_style::BorderRule> {
+        self.rules.iter().map(BorderRuleEntry::to_rule).collect()
+    }
 }
 
 /// Where the window was left: physical desktop pixels, mirroring rune's
@@ -268,6 +332,7 @@ fn parse(text: &str) -> Option<Settings> {
         display_order: file.settings.display_order.unwrap_or_default(),
         window: file.settings.window,
         night_light: file.settings.night_light,
+        borderless: file.settings.borderless,
     })
 }
 
@@ -318,6 +383,7 @@ fn save_to(path: &std::path::Path, settings: &Settings) -> std::io::Result<()> {
                 .then(|| settings.display_order.clone()),
             window: settings.window,
             night_light: settings.night_light.clone(),
+            borderless: settings.borderless.clone(),
             ..Default::default()
         },
     };
@@ -388,6 +454,41 @@ mod tests {
         assert!(raw.contains("\"nightLight\""), "{raw}");
         assert!(raw.contains("\"nightTemperatureK\": 3000"), "{raw}");
         assert_eq!(load_from(Some(&path), None).0.night_light, Some(nl));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn borderless_roundtrips_and_old_files_stay_off() {
+        let dir = std::env::temp_dir().join(format!("sudare-test-{}-bl", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, LEGACY_JSON).unwrap();
+        // Old settings file without the key: off.
+        assert!(load_from(Some(&path), None).0.borderless.is_none());
+
+        let bl = BorderlessSettings {
+            enabled: true,
+            shortcut: Some("ctrl+shift+alt+f15".into()),
+            rules: vec![BorderRuleEntry {
+                path: "hades.exe".into(),
+                title: String::new(),
+                kind: "name".into(),
+                resize: true,
+                display: Some(r"\\.\DISPLAY1".into()),
+            }],
+            fill_display: true,
+        };
+        let st = Settings { borderless: Some(bl.clone()), ..Default::default() };
+        save_to(&path, &st).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"borderless\""), "{raw}");
+        assert!(raw.contains("\"fillDisplay\": true"), "{raw}");
+        let back = load_from(Some(&path), None).0.borderless.unwrap();
+        assert_eq!(back, bl);
+        // The persisted entry converts to a runtime rule and back.
+        let rule = back.rules().remove(0);
+        assert_eq!(rule.kind, display_core::window_style::MatchKind::Name);
+        assert_eq!(BorderRuleEntry::from_rule(&rule), bl.rules[0]);
         std::fs::remove_dir_all(&dir).ok();
     }
 
