@@ -108,6 +108,8 @@ struct State {
     night_light: Option<nightlight::NightLightSettings>,
     /// Last resolved darkness applied for a Schedule theme, for catch-up.
     theme_resolved_dark: Option<bool>,
+    /// Held flip while a fullscreen/whitelisted app is foreground.
+    pending_theme_dark: Option<bool>,
     /// Opt-in: write the resolved day/night to the Windows app+system theme.
     windows_theme: bool,
     /// Previous registry values captured when the switch was turned on.
@@ -1318,29 +1320,41 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     }
     // Theme schedule catch-up: when the preference is Schedule, recompute the
     // resolved darkness on the shared tick and push it to the window/chrome
-    // whenever it flips (startup and after sleep).
+    // whenever it flips (startup and after sleep). A fullscreen/whitelisted
+    // app holds the flip until it exits.
     if s.theme == theme::ThemePref::Schedule {
         let desired = s
             .night_light
             .as_ref()
             .map(nightlight::theme_is_dark)
             .unwrap_or(false);
-        if s.theme_resolved_dark != Some(desired) {
-            s.theme_resolved_dark = Some(desired);
-            let scheme = if desired {
-                rune::ColorScheme::Dark
-            } else {
-                rune::ColorScheme::Light
-            };
-            tx.set_color_scheme(scheme);
-            if let Some(window) = window_handle() {
-                window.set_color_scheme(scheme);
+        let paused = s
+            .night_light
+            .as_ref()
+            .and_then(|nl| nightlight::pause_reason(nl))
+            .is_some();
+        if paused {
+            if s.theme_resolved_dark != Some(desired) {
+                s.pending_theme_dark = Some(desired);
             }
-            if s.windows_theme {
-                let light = !desired;
-                let _ = display_core::gamma::set_windows_theme(light);
+        } else {
+            let to_apply = s.pending_theme_dark.take().unwrap_or(desired);
+            if s.theme_resolved_dark != Some(to_apply) {
+                s.theme_resolved_dark = Some(to_apply);
+                let scheme = if to_apply {
+                    rune::ColorScheme::Dark
+                } else {
+                    rune::ColorScheme::Light
+                };
+                tx.set_color_scheme(scheme);
+                if let Some(window) = window_handle() {
+                    window.set_color_scheme(scheme);
+                }
+                if s.windows_theme {
+                    let _ = display_core::gamma::set_windows_theme(!to_apply);
+                }
+                redraw = true;
             }
-            redraw = true;
         }
         tx.wake_after(std::time::Duration::from_secs(30));
     }
@@ -1658,6 +1672,7 @@ fn init() -> State {
     } else {
         None
     };
+    let pending_theme_dark = None;
     let windows_theme = settings.windows_theme;
     let windows_theme_prev = settings.windows_theme_prev;
     let brightness = monitors.first().and_then(|m| brightness_of(&m.id));
@@ -1709,6 +1724,7 @@ fn init() -> State {
         detached: known_monitors().into_iter().filter(|k| !k.active).collect(),
         night_light,
         theme_resolved_dark,
+        pending_theme_dark,
         windows_theme,
         windows_theme_prev,
         monitors,
@@ -2330,7 +2346,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.reduced_motion(s.reduce_motion);
     let dark = match s.theme {
         theme::ThemePref::Schedule => {
-            s.night_light.as_ref().map(nightlight::theme_is_dark).unwrap_or(cx.system_dark())
+            s.theme_resolved_dark
+                .unwrap_or_else(|| s.night_light.as_ref().map(nightlight::theme_is_dark).unwrap_or(cx.system_dark()))
         }
         other => other.dark(cx.system_dark()),
     };
@@ -5142,6 +5159,7 @@ mod tests {
             detached: Vec::new(),
             night_light: None,
             theme_resolved_dark: None,
+            pending_theme_dark: None,
             windows_theme: false,
             windows_theme_prev: None,
             monitors: display_core::fixture_monitors(),
