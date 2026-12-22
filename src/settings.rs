@@ -233,7 +233,16 @@ pub fn legacy_settings_path() -> Option<PathBuf> {
 }
 
 fn parse(text: &str) -> Option<Settings> {
-    let file: SettingsFile = serde_json::from_str(text).ok()?;
+    // The file is written flat (the Inner fields at the top level); older
+    // writers wrapped them in {"settings": {...}}. Accept both so a hand-edited
+    // or legacy file never silently resets every setting.
+    let file: SettingsFile = if text.contains("\"settings\"") {
+        serde_json::from_str::<SettingsFile>(text).ok()?
+    } else {
+        // Flat shape: the Inner fields sit at the top level.
+        let inner: Inner = serde_json::from_str(text).ok()?;
+        SettingsFile { settings: inner }
+    };
     Some(Settings {
         show_ui_on_monitor_change: file.settings.show_ui_on_monitor_change.unwrap_or(false),
         keyboard_brightness_shortcut: file
