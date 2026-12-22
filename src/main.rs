@@ -2430,6 +2430,17 @@ fn button(
         .child(text(label).font(type_::LABEL).color(t.text))
 }
 
+/// A staged pick (scale, in the dialog and on the Displays screen) counts
+/// only for the monitor it was made on: a control showing another monitor
+/// shows that monitor's live value instead.
+fn staged_for(staged: Option<u32>, staged_monitor: Option<&str>, monitor_id: &str) -> Option<u32> {
+    if staged_monitor == Some(monitor_id) {
+        staged
+    } else {
+        None
+    }
+}
+
 /// A [`button`] that reads as disabled: `.disabled(true)` alone only marks
 /// it for assistive technology (and drops presses/focus) - it does not dim
 /// the paint. Kit's own action buttons multiply the layer by 0.5 when
@@ -3537,11 +3548,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
             None => (Vec::new(), None, String::new()),
         };
-        let staged = if s.main_scale_monitor.as_deref() == Some(scale_monitor_id.as_str()) {
-            s.main_scale
-        } else {
-            None
-        };
+        let staged = staged_for(s.main_scale, s.main_scale_monitor.as_deref(), &scale_monitor_id);
         let current = staged.or(live_scale).map(|p| format!("{p}%"));
         let live_txt = live_scale
             .map(|p| format!("{p}% now"))
@@ -4359,11 +4366,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             let cur = selected_mode(s).map(|x| x.to_string());
             // Staged pick only counts for the monitor it was made on; a
             // dialog opened on another monitor shows that monitor's live scale.
-            let staged_scale = if s.dlg_scale_monitor.as_deref() == Some(monitor_id.as_str()) {
-                s.dlg_scale
-            } else {
-                None
-            };
+            let staged_scale = staged_for(s.dlg_scale, s.dlg_scale_monitor.as_deref(), &monitor_id);
             let live_scale = m.as_ref().and_then(|m| m.scale_percent);
             let scale_opts: Vec<String> = m
                 .as_ref()
@@ -6121,6 +6124,7 @@ fn apply_scale_for(m: &display_core::MonitorInfo, arg: &str) -> Result<(), Strin
 mod tests {
     use super::{
         confirm_step, discard_arrangement, draft_error, effective_rect, hotkey_bindings, parse_mode,
+        staged_for,
         parse_positions, preview_boxes, reorder, scale_step_for, sort_audio_by_preference, tray_menu,
         tray_tooltip, State, PREVIEW_PAD,
     };
@@ -6227,6 +6231,17 @@ mod tests {
         sort_audio_by_preference(&mut list, &[]);
         let ids: Vec<&str> = list.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["a", "c", "b"]);
+    }
+
+    #[test]
+    fn staged_pick_only_counts_for_its_own_monitor() {
+        // The bug: a pick made in the dropdown was shown for another monitor
+        // (or dropped entirely) because the staged value was read without
+        // checking which monitor it belonged to.
+        assert_eq!(staged_for(Some(175), Some("DISPLAY1"), "DISPLAY1"), Some(175));
+        assert_eq!(staged_for(Some(175), Some("DISPLAY1"), "DISPLAY2"), None);
+        assert_eq!(staged_for(Some(175), None, "DISPLAY1"), None);
+        assert_eq!(staged_for(None, Some("DISPLAY1"), "DISPLAY1"), None);
     }
 
     #[test]
