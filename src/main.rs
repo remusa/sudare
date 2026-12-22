@@ -197,6 +197,10 @@ struct State {
     arrange_msg: String,
     /// Diagnostics block expanded (hidden by default).
     details_open: bool,
+    /// Borderless settings mirrored from disk (`None` = feature off).
+    borderless: Option<settings::BorderlessSettings>,
+    /// Strip attempts per HWND, so a window that re-frames itself cannot spin.
+    border_retry: std::collections::HashMap<isize, u8>,
 }
 
 /// Something that can hurt (blank the screen, quit with a revert pending)
@@ -1087,6 +1091,15 @@ static DDC_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 /// a monitor gets stuck reporting a stale value.
 static DDC_LOCK: Mutex<()> = Mutex::new(());
 
+/// Saved frame per `HWND` for borderless windows, shared between the poll
+/// loop (rules) and the hotkey thread (chords run off the UI thread).
+static BORDER_STYLES: std::sync::OnceLock<Mutex<display_core::window_style::Styles>> =
+    std::sync::OnceLock::new();
+
+fn border_styles() -> &'static Mutex<display_core::window_style::Styles> {
+    BORDER_STYLES.get_or_init(|| Mutex::new(display_core::window_style::Styles::new()))
+}
+
 /// A background read of the selected monitor's DDC controls, drained by
 /// `poll`: (generation, monitor id, values).
 static CONTROLS_RESULT: Mutex<Option<(u64, String, Controls)>> = Mutex::new(None);
@@ -1312,6 +1325,15 @@ fn hotkey_bindings(st: &settings::Settings) -> Vec<(String, display_core::Chord)
                 .and_then(|text| display_core::parse_chord(text))
                 .unwrap_or(def);
             (name, chord)
+        })
+        // The borderless chord is reserved, not a profile: only register it
+        // while the feature is enabled, so an off switch really is off.
+        .filter(|(name, _)| {
+            name != "borderless"
+                || st.borderless
+                    .as_ref()
+                    .map(|b| b.enabled)
+                    .unwrap_or(false)
         })
         .collect()
 }
@@ -1564,6 +1586,15 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             s.controls_loading = false;
         }
         ddc_redraw = true;
+    }
+    // Borderless rules: while enabled, re-read the block from disk and keep a
+    // 1 s tick (the poll loop is otherwise idle between events). Enabling from
+    // the Settings UI sets `s.borderless` directly, so it starts without a
+    // restart; a hand edit of a disabled feature waits for the next event.
+    if s.borderless.as_ref().map(|b| b.enabled).unwrap_or(false) {
+        s.borderless = settings::load().0.borderless;
+        borderless_apply_rules(s);
+        tx.wake_after(std::time::Duration::from_secs(1));
     }
     // Toast expiry first: it runs whether or not a profile apply is pending.
     let mut redraw = ddc_redraw;
@@ -2087,6 +2118,8 @@ fn init() -> State {
         arrange_drag: None,
         arrange_msg: String::new(),
         details_open: false,
+        borderless: settings.borderless.clone(),
+        border_retry: std::collections::HashMap::new(),
         audio_endpoints,
         audio_default,
         confirm: None,
@@ -2265,6 +2298,230 @@ fn apply_main_scale(s: &mut State) {
             }
         }
         Err(e) => s.apply_msg = format!("scale: {e}"),
+    }
+}
+
+/// Rectangle of the monitor a borderless fill should target: `wanted` may be
+/// a stable id, the GDI device name or the friendly name. `None` when the
+/// monitor (or its rectangle) is not known - the caller then keeps the size.
+fn border_target_rect(
+    monitors: &[display_core::MonitorInfo],
+    wanted: &str,
+) -> Option<(i32, i32, i32, i32)> {
+    let m = monitors.iter().find(|m| {
+        m.stable_id.eq_ignore_ascii_case(wanted)
+            || m.id.eq_ignore_ascii_case(wanted)
+            || m.name.eq_ignore_ascii_case(wanted)
+    })?;
+    let r = m.rect?;
+    Some((r.x, r.y, r.width as i32, r.height as i32))
+}
+
+/// Toggle the active window's frame. The hotkey thread, the CLI and the tray
+/// all call this; Win32 style calls are process-external, so the only shared
+/// state is the saved-frame map.
+fn borderless_toggle(settings: &settings::Settings) -> String {
+    let Some(b) = settings.borderless.as_ref() else {
+        return "borderless is off".to_string();
+    };
+    let Some(w) = display_core::window_style::active_window() else {
+        return "no active window".to_string();
+    };
+    let name = w
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| w.title.clone());
+    let rules = b.rules();
+    if display_core::window_style::active_rule_index(&rules, &w).is_some() {
+        return format!("{name} is handled by a rule");
+    }
+    let mut styles = border_styles().lock().unwrap_or_else(|e| e.into_inner());
+    let msg = if w.borderless {
+        match styles.remove(&w.hwnd) {
+            Some(before) => display_core::window_style::restore(w.hwnd, before)
+                .map(|()| format!("framed {name}"))
+                .unwrap_or_else(|e| format!("restore {name}: {e}")),
+            // Someone else made it borderless: we do not know its old styles,
+            // so put a plain caption frame back.
+            None => display_core::window_style::reframe(w.hwnd)
+                .map(|()| format!("framed {name}"))
+                .unwrap_or_else(|e| format!("restore {name}: {e}")),
+        }
+    } else {
+        let target = if b.fill_display {
+            border_target_rect(&monitors(), &w.display)
+        } else {
+            None
+        };
+        match display_core::window_style::strip(w.hwnd, target) {
+            Ok(before) => {
+                styles.insert(w.hwnd, before);
+                format!("borderless {name}")
+            }
+            Err(e) => format!("borderless {name}: {e}"),
+        }
+    };
+    log_info!("borderless: {msg}");
+    msg
+}
+
+/// Apply the borderless rules from `poll`: strip windows that match and are
+/// not borderless yet, capped per window so an app that re-frames itself
+/// cannot spin the loop.
+fn borderless_apply_rules(s: &mut State) {
+    let Some(b) = s.borderless.as_ref() else { return };
+    if !b.enabled {
+        return;
+    }
+    let rules = b.rules();
+    if rules.is_empty() {
+        return;
+    }
+    let windows = display_core::window_style::enumerate_windows();
+    let live: std::collections::HashSet<isize> = windows.iter().map(|w| w.hwnd).collect();
+    for w in windows {
+        if w.borderless || display_core::window_style::is_minimized(w.hwnd) {
+            continue;
+        }
+        let Some(idx) = display_core::window_style::active_rule_index(&rules, &w) else {
+            continue;
+        };
+        let attempts = s.border_retry.entry(w.hwnd).or_insert(0);
+        if *attempts >= 3 {
+            continue;
+        }
+        *attempts += 1;
+        let rule = &rules[idx];
+        let target = if rule.resize {
+            border_target_rect(&s.monitors, rule.display.as_deref().unwrap_or(&w.display))
+        } else {
+            None
+        };
+        match display_core::window_style::strip(w.hwnd, target) {
+            Ok(before) => {
+                log_info!("borderless rule: {:?}", w.title);
+                border_styles()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(w.hwnd, before);
+            }
+            Err(e) => {
+                log_warn!("borderless rule {:?}: {e}", w.title);
+                s.apply_msg = format!("borderless {}: {e}", w.title);
+            }
+        }
+    }
+    // Forget windows that closed; a reused HWND must not inherit a frame.
+    let mut styles = border_styles().lock().unwrap_or_else(|e| e.into_inner());
+    styles.retain(|hwnd, _| live.contains(hwnd));
+    s.border_retry.retain(|hwnd, _| live.contains(hwnd));
+}
+
+/// Borderless windows by exe name, full path or window title: strip (`on`)
+/// or restore (`off`). Shared by the CLI and the stdin command.
+fn borderless_by_query(query: &str, want: bool, fill_display: bool) -> Result<String, String> {
+    let windows = display_core::window_style::enumerate_windows();
+    let w = windows
+        .into_iter()
+        .find(|w| {
+            w.title.eq_ignore_ascii_case(query)
+                || w.path.to_string_lossy().eq_ignore_ascii_case(query)
+                || w.path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().eq_ignore_ascii_case(query))
+                    .unwrap_or(false)
+        })
+        .ok_or_else(|| format!("no window matching {query:?}"))?;
+    let mut styles = border_styles().lock().unwrap_or_else(|e| e.into_inner());
+    let msg = if want && !w.borderless {
+        let target = if fill_display {
+            border_target_rect(&monitors(), &w.display)
+        } else {
+            None
+        };
+        let before = display_core::window_style::strip(w.hwnd, target)?;
+        styles.insert(w.hwnd, before);
+        format!("borderless {}", w.title)
+    } else if !want && w.borderless {
+        match styles.remove(&w.hwnd) {
+            Some(before) => display_core::window_style::restore(w.hwnd, before)?,
+            // Another process (or an earlier run) stripped it: we have no
+            // saved frame, so put a plain caption frame back.
+            None => display_core::window_style::reframe(w.hwnd)?,
+        }
+        format!("framed {}", w.title)
+    } else {
+        format!("{} already {}", w.title, if want { "borderless" } else { "framed" })
+    };
+    log_info!("borderless: {msg}");
+    Ok(msg)
+}
+
+/// `sudare borderless [toggle|status|--json|on <exe>|off <exe>]`.
+fn run_borderless_cli(args: &[String]) -> Result<(), String> {
+    let st = settings::load().0;
+    let bl = st.borderless.clone().unwrap_or_default();
+    match args.first().map(String::as_str) {
+        Some("toggle") | None => {
+            println!("{}", borderless_toggle(&st));
+            Ok(())
+        }
+        Some("status") | Some("--json") => {
+            let windows: Vec<_> = display_core::window_style::enumerate_windows()
+                .into_iter()
+                .filter(|w| w.borderless)
+                .collect();
+            if args.first().map(String::as_str) == Some("--json") {
+                let chord = hotkey_bindings(&st)
+                    .into_iter()
+                    .find(|(n, _)| n == "borderless")
+                    .map(|(_, c)| c.to_string());
+                let v = serde_json::json!({
+                    "enabled": bl.enabled,
+                    "shortcut": chord,
+                    "fillDisplay": bl.fill_display,
+                    "rules": bl.rules.iter().map(|r| serde_json::json!({
+                        "path": r.path, "title": r.title, "kind": r.kind,
+                        "resize": r.resize, "display": r.display,
+                    })).collect::<Vec<_>>(),
+                    "windows": windows.iter().map(|w| serde_json::json!({
+                        "hwnd": w.hwnd, "title": w.title,
+                        "path": w.path.to_string_lossy(), "display": w.display,
+                    })).collect::<Vec<_>>(),
+                });
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            } else {
+                println!("borderless: {}", if bl.enabled { "on" } else { "off" });
+                println!("fill display: {}", bl.fill_display);
+                println!("rules ({}):", bl.rules.len());
+                for r in &bl.rules {
+                    println!(
+                        "  [{}] {}{}",
+                        r.kind,
+                        r.path,
+                        if r.title.is_empty() { String::new() } else { format!(" title={:?}", r.title) }
+                    );
+                }
+                println!("borderless windows ({}):", windows.len());
+                for w in &windows {
+                    println!("  0x{:x} {} ({})", w.hwnd, w.title, w.display);
+                }
+            }
+            Ok(())
+        }
+        Some(kind @ ("on" | "off")) => {
+            let want = kind == "on";
+            let q = args
+                .get(1)
+                .ok_or("borderless on|off needs an exe name, path or window title")?;
+            println!("{}", borderless_by_query(q, want, bl.fill_display)?);
+            Ok(())
+        }
+        Some(other) => Err(format!(
+            "borderless: want toggle|status|--json|on <exe>|off <exe>, got {other:?}"
+        )),
     }
 }
 
@@ -4905,6 +5162,30 @@ fn run_doctor() {
         if rune::login_item_status().is_enabled() { "on" } else { "off" }
     );
     println!("pinned window: {}", st.pinned_window);
+    match &st.borderless {
+        Some(b) => {
+            println!(
+                "borderless: on (fillDisplay={}) rules={}",
+                b.fill_display,
+                b.rules.len()
+            );
+            for r in &b.rules {
+                println!(
+                    "  rule [{}] {} {}",
+                    r.kind,
+                    r.path,
+                    if r.title.is_empty() { String::new() } else { format!("title={:?}", r.title) }
+                );
+            }
+        }
+        None => println!("borderless: off"),
+    }
+    for w in display_core::window_style::enumerate_windows()
+        .into_iter()
+        .filter(|w| w.borderless)
+    {
+        println!("  borderless window: 0x{:x} {:?} ({})", w.hwnd, w.title, w.display);
+    }
     for line in nightlight::status_lines() {
         println!("{line}");
     }
@@ -5220,6 +5501,16 @@ fn main() {
     // read or change one monitor's orientation.
     if args.first().map(String::as_str) == Some("rotate") {
         if let Err(e) = run_rotate_cli(&args[1..]) {
+            eprintln!("sudare: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // `sudare borderless [toggle|status|--json|on <exe>|off <exe>]`: strip or
+    // restore the active (or named) window's frame.
+    if args.first().map(String::as_str) == Some("borderless") {
+        if let Err(e) = run_borderless_cli(&args[1..]) {
             eprintln!("sudare: {e}");
             std::process::exit(1);
         }
@@ -5590,7 +5881,13 @@ fn main() {
     if cfg!(windows) && !headless && !fixture_enabled() {
         let reveal = app.handle();
         let on_hotkey: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |name: &str| {
-            report_profile(apply_named_profile(name), name);
+            if name == "borderless" {
+                let msg = borderless_toggle(&settings::load().0);
+                let update = reveal.clone();
+                update.update(move |s, _| s.apply_msg = msg.clone());
+            } else {
+                report_profile(apply_named_profile(name), name);
+            }
             // Reveal without activating: the same invariant as the watcher.
             reveal.show();
         });
@@ -5703,6 +6000,42 @@ fn main() {
                     Ok(msg) => eprintln!("sudare: {msg}"),
                     Err(e) => eprintln!("sudare: {e}"),
                 },
+                "borderless" => {
+                    let msg = borderless_toggle(&settings::load().0);
+                    eprintln!("sudare: {msg}");
+                }
+                other if other.starts_with("borderless ") => {
+                    // `borderless list`, `borderless on|off <exe|title>`.
+                    let rest = other["borderless ".len()..].trim();
+                    let st = settings::load().0;
+                    let fill = st
+                        .borderless
+                        .as_ref()
+                        .map(|b| b.fill_display)
+                        .unwrap_or(false);
+                    let (cmd, q) = rest.split_once(' ').unwrap_or((rest, ""));
+                    match cmd {
+                        "list" => {
+                            for w in display_core::window_style::enumerate_windows() {
+                                eprintln!(
+                                    "sudare: 0x{:x} {} [{}] {}{}",
+                                    w.hwnd,
+                                    w.display,
+                                    w.path.display(),
+                                    w.title,
+                                    if w.borderless { " (borderless)" } else { "" }
+                                );
+                            }
+                        }
+                        "on" | "off" if !q.trim().is_empty() => {
+                            match borderless_by_query(q.trim(), cmd == "on", fill) {
+                                Ok(msg) => eprintln!("sudare: {msg}"),
+                                Err(e) => eprintln!("sudare: {e}"),
+                            }
+                        }
+                        _ => eprintln!("sudare: borderless [list|on <exe>|off <exe>]"),
+                    }
+                }
                 "scale" => print_scale_for(None),
                 other if other.starts_with("scale ") => {
                     // `scale <pct>` (primary), `scale <monitor> <pct>`,
@@ -6204,6 +6537,8 @@ mod tests {
             arrange_drag: None,
             arrange_msg: String::new(),
             details_open: false,
+            borderless: None,
+            border_retry: std::collections::HashMap::new(),
             audio_endpoints: Vec::new(),
             audio_default: None,
             confirm: None,

@@ -934,6 +934,8 @@ pub fn default_hotkeys() -> Vec<(String, Chord)> {
         ("gaming".to_string(), c(ChordKey::PageUp)),
         ("office".to_string(), c(ChordKey::PageDown)),
         ("primary".to_string(), c(ChordKey::Home)),
+        // Reserved for the borderless toggle (the app routes it, not a profile).
+        ("borderless".to_string(), c(ChordKey::F15)),
     ]
 }
 

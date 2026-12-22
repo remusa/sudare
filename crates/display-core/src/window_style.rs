@@ -371,6 +371,28 @@ mod win {
         .map_err(|e| format!("restore refused: {e}"))
     }
 
+    /// Bring a frame back on a window we never stripped (someone else made
+    /// it borderless): add the caption/thick-frame bits rather than guessing
+    /// the original styles, which are not ours to know.
+    pub fn reframe(hwnd: isize) -> Result<(), String> {
+        let hwnd = HWND(hwnd as *mut _);
+        let rect = rect_of(hwnd).ok_or("window is gone")?;
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style | FRAME_STYLE as isize);
+            SetWindowPos(
+                hwnd,
+                None,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        }
+        .map_err(|e| format!("reframe refused: {e}"))
+    }
+
     /// Record the current frame of an already-borderless window we did not
     /// strip, so toggling off can still bring a frame back.
     pub fn record_style(hwnd: isize) -> Option<Before> {
@@ -405,7 +427,7 @@ mod win {
 #[cfg(windows)]
 pub use win::{
     active_window, default_text, enumerate_windows, is_borderless, is_minimized, record_style,
-    restore, strip,
+    reframe, restore, strip,
 };
 
 /// No window styles to manage off Windows: the workspace still compiles and
@@ -427,6 +449,11 @@ pub fn strip(_hwnd: isize, _target: Option<(i32, i32, i32, i32)>) -> Result<Befo
 
 #[cfg(not(windows))]
 pub fn restore(_hwnd: isize, _before: Before) -> Result<(), String> {
+    Err("windows only".into())
+}
+
+#[cfg(not(windows))]
+pub fn reframe(_hwnd: isize) -> Result<(), String> {
     Err("windows only".into())
 }
 
