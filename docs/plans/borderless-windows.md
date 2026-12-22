@@ -1,6 +1,8 @@
 # Borderless window toggle (ihateborders parity)
 
-Status: plan, 2026-12-22. Not implemented.
+Status: phases 1-3 implemented 2026-12-22 (0.58.0-0.59.0): `window_style` in
+display-core, persisted settings, reserved hotkey, poll-loop rules, CLI/stdin/doctor,
+Settings block and tray entries. Not hardware-verified yet on apollo.
 Reference: `Z1xus/ihateborders` v2.0.1 (`src/system.rs`, `src/state.rs`,
 `src/config.rs`), read via GitHub API; README: active window toggle, global
 shortcut, "Always borderless" rules matched by exe name / full path / title,

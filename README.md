@@ -25,6 +25,7 @@ light.
 - [x] System sleep / display-off timeout control (AC)
 - [x] Scale apply (per-monitor step read/write; Windows applies it at sign-in)
 - [x] Live scale change (DisplayConfig SET_DPI_SCALE, no sign-in) and rotation (0/90/180/270) from the monitor dialog and CLI
+- [x] Borderless windows: hotkey toggle, per-app rules applied automatically, Settings block and `sudare borderless` CLI
 - [x] More DDC/CI controls: volume write, input source, color temperature, power state reads (capability-gated)
 - [x] Audio output per profile (endpoint id, applied after the displays, verified with rollback)
 - [x] Confirmation timer with automatic rollback after a profile change
