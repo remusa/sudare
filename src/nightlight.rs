@@ -356,6 +356,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn theme_dark_flips_at_ramp_midpoint_by_default() {
+        let mut nl = NightLightSettings::default();
+        let events = (420.0, 1320.0); // day 07:00, night 22:00, ramp 30 min
+        assert!(!theme_dark_at(&nl, 720.0, events), "noon is light");
+        assert!(theme_dark_at(&nl, 60.0, events), "01:00 is dark");
+        // Ramp to day spans 06:45..07:15; midpoint 07:00.
+        assert!(theme_dark_at(&nl, 404.0, events), "06:44 still dark");
+        assert!(!theme_dark_at(&nl, 436.0, events), "07:16 light");
+        nl.theme_switch_at = ThemeSwitchAt::Start;
+        assert!(!theme_dark_at(&nl, 405.0, events), "start of rise flips immediately");
+        assert!(theme_dark_at(&nl, 404.0, events));
+        nl.theme_switch_at = ThemeSwitchAt::End;
+        assert!(theme_dark_at(&nl, 434.0, events), "end of rise still dark");
+        assert!(!theme_dark_at(&nl, 436.0, events));
+    }
+
+    #[test]
+    fn next_theme_edge_finds_the_flip_ahead() {
+        let nl = NightLightSettings::default();
+        let events = (420.0, 1320.0);
+        // Before the day flip (07:00) the next edge is 07:00.
+        let before = next_theme_edge(&nl, 400.0, events).unwrap();
+        assert_eq!(before, 420.0, "midpoint of the ramp is 07:00");
+        // After the day flip, the next edge is the night ramp start (21:45).
+        // `now` at 08:20 (500) -> next is the night flip (22:00 at 1320).
+        assert_eq!(next_theme_edge(&nl, 500.0, events), Some(1320.0));
+        // `Start` moves both flips to the beginning of each ramp.
+        let mut early = nl.clone();
+        early.theme_switch_at = ThemeSwitchAt::Start;
+        assert_eq!(next_theme_edge(&early, 400.0, events), Some(405.0));
+        // Past the last edge, it wraps to tomorrow's morning one.
+        assert_eq!(next_theme_edge(&nl, 1400.0, events), Some(420.0));
+        // Never returns the current minute as the next edge.
+        assert_ne!(next_theme_edge(&nl, 420.0, events), Some(420.0));
+    }
+
+    #[test]
     fn defaults_match_the_plan() {
         let s = NightLightSettings::default();
         assert!(!s.enabled);
@@ -829,19 +866,16 @@ pub fn pause_reason(_nl: &NightLightSettings) -> Option<String> {
     None
 }
 
-/// Whether the schedule currently resolves to the night phase (dark). Used by
-/// `ThemePref::Schedule`. `None`/unresolvable falls back to `false` (light).
-pub fn theme_is_dark(nl: &NightLightSettings) -> bool {
-    let Some(now) = local_now() else { return false };
-    let Some(events) = nl.resolve_events(now.year, now.day_of_year, now.utc_offset_minutes) else {
-        return false;
-    };
+/// Whether the schedule resolves to dark at `now` (minutes since midnight),
+/// given the resolved `(day_event, night_event)` pair. `theme_switch_at`
+/// decides where in a transition ramp the flip lands.
+pub fn theme_dark_at(nl: &NightLightSettings, now: f64, events: (f64, f64)) -> bool {
     let threshold = match nl.theme_switch_at {
         ThemeSwitchAt::Start => 0.0,
         ThemeSwitchAt::Midpoint => 0.5,
         ThemeSwitchAt::End => 1.0,
     };
-    match nl.phase(now.minutes, events).kind {
+    match nl.phase(now, events).kind {
         PhaseKind::Day => false,
         PhaseKind::Night => true,
         PhaseKind::Ramp { progress, to_day } => {
@@ -852,6 +886,50 @@ pub fn theme_is_dark(nl: &NightLightSettings) -> bool {
             }
         }
     }
+}
+
+/// Next clock time (minutes since local midnight, wrapped to 0..1440) at
+/// which the dark boolean `theme_dark_at` changes, searching forward from
+/// `now` over the already-resolved events. Walks each phase boundary in turn
+/// so the flip inside a ramp (theme_switch_at) is found exactly. `None` when
+/// the schedule never flips (or is unparsable).
+pub fn next_theme_edge(nl: &NightLightSettings, now: f64, (day_event, night_event): (f64, f64)) -> Option<f64> {
+    let t = nl.transition_minutes.max(0) as f64;
+    let threshold = match nl.theme_switch_at {
+        ThemeSwitchAt::Start => 0.0,
+        ThemeSwitchAt::Midpoint => 0.5,
+        ThemeSwitchAt::End => 1.0,
+    };
+    // The instant a ramp's flip lands: the ramp spans event-half..event+half
+    // and the flip sits at `threshold` of the way across it.
+    let flip_at = |event: f64| -> f64 {
+        if t == 0.0 {
+            event
+        } else {
+            (event - t / 2.0) + threshold * t
+        }
+    };
+    let mut candidates = [flip_at(day_event), flip_at(night_event)]
+        .map(|m| m.rem_euclid(1440.0));
+    candidates.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let now = now.rem_euclid(1440.0);
+    // First candidate strictly after `now`; a daily schedule always has one
+    // within a day, so wrap past midnight when both are already behind us.
+    candidates
+        .iter()
+        .map(|c| (*c - now).rem_euclid(1440.0))
+        .filter(|d| *d > 1e-6)
+        .min_by(|a, b| a.partial_cmp(b).unwrap())
+        .map(|d| (now + d).rem_euclid(1440.0))
+}
+
+/// Whether the schedule resolves to dark right now (the shared clock read).
+pub fn theme_is_dark(nl: &NightLightSettings) -> bool {
+    let Some(now) = local_now() else { return false };
+    let Some(events) = nl.resolve_events(now.year, now.day_of_year, now.utc_offset_minutes) else {
+        return false;
+    };
+    theme_dark_at(nl, now.minutes, events)
 }
 
 /// Read-only status for `sudare night-light [--json]` and `doctor`: what the

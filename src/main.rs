@@ -110,6 +110,9 @@ struct State {
     theme_resolved_dark: Option<bool>,
     /// Held flip while a fullscreen/whitelisted app is foreground.
     pending_theme_dark: Option<bool>,
+    /// Manual override set by the tray "Switch now": applied until the next
+    /// scheduled flip (cleared when the schedule's own resolution changes).
+    theme_override: Option<bool>,
     /// Opt-in: write the resolved day/night to the Windows app+system theme.
     windows_theme: bool,
     /// Previous registry values captured when the switch was turned on.
@@ -1333,6 +1336,34 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             .as_ref()
             .and_then(|nl| nightlight::pause_reason(nl))
             .is_some();
+        // A manual override holds until the schedule's own resolved flip
+        // disagrees with it (i.e. at the next edge), so expiry is exact.
+        // While paused the override is not consulted: the flip waits.
+        let desired = if paused {
+            desired
+        } else {
+            match s.theme_override {
+                Some(d) if d != desired => {
+                    s.theme_override = None;
+                    desired
+                }
+                Some(d) => d,
+                None => desired,
+            }
+        };
+        // Wake at the next edge so the flip is not up to a tick late. Falls
+        // back to a 30 s tick while paused or if the schedule does not parse.
+        let mut wait = 30.0f64;
+        if s.pending_theme_dark.is_none() {
+            if let (Some(nl), Some(n)) = (s.night_light.as_ref(), nightlight::local_now()) {
+                if let Some(events) = nl.resolve_events(n.year, n.day_of_year, n.utc_offset_minutes) {
+                    if let Some(edge) = nightlight::next_theme_edge(nl, n.minutes, events) {
+                        let delta = (edge - n.minutes).rem_euclid(1440.0) * 60.0;
+                        wait = wait.min(delta.max(0.05) + 0.5);
+                    }
+                }
+            }
+        }
         if paused {
             if s.theme_resolved_dark != Some(desired) {
                 s.pending_theme_dark = Some(desired);
@@ -1356,7 +1387,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                 redraw = true;
             }
         }
-        tx.wake_after(std::time::Duration::from_secs(30));
+        tx.wake_after(std::time::Duration::from_secs_f64(wait));
     }
 
     let Some((deadline, name, before, shown)) = s
@@ -1725,6 +1756,7 @@ fn init() -> State {
         night_light,
         theme_resolved_dark,
         pending_theme_dark,
+        theme_override: None,
         windows_theme,
         windows_theme_prev,
         monitors,
@@ -3460,6 +3492,82 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .wrap(),
             ],
         );
+    // Theme schedule controls: shown when the preference is Schedule so the
+    // shared night-light schedule is editable from the Appearance tab. Same
+    // fields as the Night light section, compact and read through the same
+    // updater (one settings block drives both).
+    let theme_schedule_rows: Vec<El> = if s.theme == theme::ThemePref::Schedule && s.night_light.is_some() {
+        let nl = s.night_light.clone().unwrap();
+        let (day_time, night_time) = match &nl.schedule {
+            nightlight::Schedule::Manual { day_time, night_time } => {
+                (day_time.clone(), night_time.clone())
+            }
+            nightlight::Schedule::Location { .. } => ("location".into(), "location".into()),
+        };
+        vec![
+            text("Theme schedule: day = light, night = dark (shared with Night light).")
+                .key("theme-schedule-note")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+            field(
+                "theme-switch-at",
+                &t,
+                row()
+                    .gap(space::S2)
+                    .child(button("theme-switch-start", "Start", t, |s, _| {
+                        nl_update(s, |nl| nl.theme_switch_at = nightlight::ThemeSwitchAt::Start)
+                    }))
+                    .child(button("theme-switch-midpoint", "Midpoint", t, |s, _| {
+                        nl_update(s, |nl| nl.theme_switch_at = nightlight::ThemeSwitchAt::Midpoint)
+                    }))
+                    .child(button("theme-switch-end", "End", t, |s, _| {
+                        nl_update(s, |nl| nl.theme_switch_at = nightlight::ThemeSwitchAt::End)
+                    })),
+            ),
+            field(
+                "theme-schedule-day",
+                &t,
+                row()
+                    .gap(space::S2)
+                    .center_y()
+                    .child(button("theme-day-time-dec", "-", t, |s, _| {
+                        nl_update(s, |nl| nl_step(nl, "day-time", -1))
+                    }))
+                    .child(
+                        text(format!("Day {day_time}"))
+                            .key("theme-day-time")
+                            .font(type_::BODY)
+                            .color(t.text),
+                    )
+                    .child(button("theme-day-time-inc", "+", t, |s, _| {
+                        nl_update(s, |nl| nl_step(nl, "day-time", 1))
+                    })),
+            ),
+            field(
+                "theme-schedule-night",
+                &t,
+                row()
+                    .gap(space::S2)
+                    .center_y()
+                    .child(button("theme-night-time-dec", "-", t, |s, _| {
+                        nl_update(s, |nl| nl_step(nl, "night-time", -1))
+                    }))
+                    .child(
+                        text(format!("Night {night_time}"))
+                            .key("theme-night-time")
+                            .font(type_::BODY)
+                            .color(t.text),
+                    )
+                    .child(button("theme-night-time-inc", "+", t, |s, _| {
+                        nl_update(s, |nl| nl_step(nl, "night-time", 1))
+                    })),
+            ),
+        ]
+    } else {
+        vec![]
+    };
+
     let appearance_section = section(
             "appearance",
             "Appearance",
@@ -3470,6 +3578,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 motion_row,
             ]
             .into_iter()
+            .chain(theme_schedule_rows)
             .chain(if cfg!(target_os = "windows") {
                 vec![toggle(
                     "windows-theme",
@@ -3989,12 +4098,19 @@ fn tray_icon() -> TrayIcon {
 
 /// The tray menu for the current state. `pending` is the profile name of a
 /// revert waiting to be kept, which adds its own Keep/Revert entries.
+/// The tray menu for the current state. `pending` is the profile name of a
+/// revert waiting to be kept, which adds its own Keep/Revert entries.
+/// `theme` is (pref label, resolved darkness, whether Schedule is active);
+/// `night_light_on` is the master night-light switch. The theme submenu gets
+/// the schedule readout and a "Switch now" action when Schedule is active.
 fn tray_menu(
     profiles_names: &[String],
     show_on_change: bool,
     login_on: bool,
     pinned: bool,
     pending: Option<&str>,
+    theme: (&str, bool, bool),
+    night_light_on: bool,
 ) -> Vec<TrayItem> {
     let mut profiles: Vec<TrayItem> = profiles_names
         .iter()
@@ -4012,7 +4128,36 @@ fn tray_menu(
         menu.push(TrayItem::action("keep", format!("Keep {name}")));
         menu.push(TrayItem::action("revert", format!("Revert {name}")));
     }
+    let (theme_label, theme_dark, theme_schedule) = theme;
+    let mut items: Vec<TrayItem> = vec![
+        TrayItem::check("theme:system", "System", theme_label == "System"),
+        TrayItem::check("theme:light", "Light", theme_label == "Light"),
+        TrayItem::check("theme:dark", "Dark", theme_label == "Dark"),
+        TrayItem::check("theme:schedule", "Schedule", theme_label == "Schedule"),
+    ];
+    if theme_schedule {
+        items.push(TrayItem::Separator);
+        items.push(TrayItem::action(
+            "theme:switch-now",
+            format!(
+                "Switch now ({})",
+                if theme_dark { "dark -> light" } else { "light -> dark" }
+            ),
+        ));
+        items.push(TrayItem::action(
+            "theme:readout",
+            format!("Phase: {}", if theme_dark { "night" } else { "day" }),
+        ));
+    }
+    items.push(TrayItem::Separator);
+    items.push(TrayItem::check(
+        "night-light",
+        "Night light",
+        night_light_on,
+    ));
     menu.extend([
+        TrayItem::Separator,
+        TrayItem::submenu("Theme", items),
         TrayItem::Separator,
         TrayItem::check("displaychange", "Show UI on display change", show_on_change),
         TrayItem::check("pin", "Pin window on top", pinned),
@@ -4064,6 +4209,13 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         let mut nl = nightlight::NightLightSettings::default();
         nl.enabled = true;
         nl.whitelist = vec!["photoshop.exe".into(), "davinci resolve.exe".into()];
+        s.night_light = Some(nl);
+    }),
+    ("theme-schedule", |s| {
+        s.section = 2;
+        s.theme = theme::ThemePref::Schedule;
+        let mut nl = nightlight::NightLightSettings::default();
+        nl.enabled = true;
         s.night_light = Some(nl);
     }),
     // Feedback states: a revert countdown, a message toast, a risky-action dialog.
@@ -4640,6 +4792,15 @@ fn main() {
         };
         let init_pinned = settings::load().0.pinned_window;
         let init_profiles: Vec<String> = settings::load().0.profiles.keys().cloned().collect();
+        let init_theme = {
+            let st = settings::load().0;
+            let dark = if st.theme == theme::ThemePref::Schedule {
+                nightlight::theme_is_dark(st.night_light.as_ref().unwrap_or(&nightlight::NightLightSettings::default()))
+            } else {
+                st.theme.dark(false)
+            };
+            (st.theme.to_string(), dark, st.theme == theme::ThemePref::Schedule, st.night_light.as_ref().map(|nl| nl.enabled).unwrap_or(false))
+        };
         // The profile of a pending revert, mirrored for the tray. Only tray
         // events update it; a keep done in the window leaves it stale until
         // the next event, and the stale Keep/Revert entries are then no-ops.
@@ -4665,6 +4826,8 @@ fn main() {
                             login,
                             st.pinned_window,
                             pending.as_deref(),
+                            (&st.theme.to_string(), nightlight::theme_is_dark(st.night_light.as_ref().unwrap_or(&nightlight::NightLightSettings::default())), st.theme == theme::ThemePref::Schedule),
+                            st.night_light.as_ref().map(|nl| nl.enabled).unwrap_or(false),
                         ));
                         tray.set_tooltip(tray_tooltip(pending.as_deref()));
                     }
@@ -4673,7 +4836,15 @@ fn main() {
         };
         let spec = TraySpec::new(APP_ID, "Sudare", tray_icon())
             .tooltip(tray_tooltip(None))
-            .menu(tray_menu(&init_profiles, init_show, init_login, init_pinned, None));
+            .menu(tray_menu(
+                &init_profiles,
+                init_show,
+                init_login,
+                init_pinned,
+                None,
+                (&init_theme.0, init_theme.1, init_theme.2),
+                init_theme.3,
+            ));
         match Tray::new(spec, move |event| match event {
             TrayEvent::Activate { token } => {
                 if let Some(token) = token {
@@ -4684,6 +4855,61 @@ fn main() {
             }
             TrayEvent::Menu(id) => match id.as_str() {
                 "open" => tray_app.open(),
+                // Theme submenu: persist the choice, remember it in the
+                // window state, and let poll push the new colour scheme.
+                id if id.starts_with("theme:") => {
+                    let key = id["theme:".len()..].to_string();
+                    match key.as_str() {
+                        "system" | "light" | "dark" | "schedule" => {
+                            let pref: theme::ThemePref = key.parse().unwrap_or_default();
+                            let mut cur = settings::load().0;
+                            cur.theme = pref;
+                            let _ = settings::save(&cur);
+                            tray_app.update(move |s, _| {
+                                s.theme = pref;
+                                // A switch resets any override and lets poll
+                                // catch up on the next tick.
+                                s.theme_override = None;
+                                s.theme_resolved_dark = None;
+                            });
+                            refresh();
+                        }
+                        "switch-now" => {
+                            // Flip the current resolved appearance and hold it
+                            // until the schedule itself flips.
+                            tray_app.update(|s, _| {
+                                let current = s.theme_resolved_dark.unwrap_or(false);
+                                s.theme_override = Some(!current);
+                                s.theme_resolved_dark = Some(!current);
+                            });
+                            refresh();
+                        }
+                        "readout" => {}
+                        _ => {}
+                    }
+                }
+                "night-light" => {
+                    let mut cur = settings::load().0;
+                    if let Some(nl) = cur.night_light.as_mut() {
+                        nl.enabled = !nl.enabled;
+                    } else {
+                        let mut nl = nightlight::NightLightSettings::default();
+                        nl.enabled = true;
+                        cur.night_light = Some(nl);
+                    }
+                    let enabled = cur.night_light.as_ref().map(|nl| nl.enabled).unwrap_or(false);
+                    let _ = settings::save(&cur);
+                    tray_app.update(move |s, _| {
+                        if let Some(nl) = s.night_light.as_mut() {
+                            nl.enabled = enabled;
+                        } else {
+                            let mut nl = nightlight::NightLightSettings::default();
+                            nl.enabled = enabled;
+                            s.night_light = Some(nl);
+                        }
+                    });
+                    refresh();
+                }
                 // Applying from the tray goes through the window's own path so
                 // the revert timer is armed in state: update, then show it.
                 name if name.starts_with("profile:") => {
@@ -4986,6 +5212,36 @@ fn main() {
                     }
                     None => eprintln!("sudare: bad mode {:?} (want WxH@Hz)", &other[6..]),
                 },
+                other if other == "theme" || other == "theme status" => {
+                    let st = settings::load().0;
+                    let dark = if st.theme == theme::ThemePref::Schedule {
+                        st.night_light
+                            .as_ref()
+                            .map(nightlight::theme_is_dark)
+                            .unwrap_or(false)
+                    } else {
+                        st.theme.dark(false)
+                    };
+                    eprintln!("sudare: theme={} dark={dark} schedule={}", st.theme, st.theme == theme::ThemePref::Schedule);
+                }
+                other if other.starts_with("theme ") => {
+                    let arg = other["theme ".len()..].trim();
+                    if let Ok(pref) = arg.parse::<theme::ThemePref>() {
+                        let mut cur = settings::load().0;
+                        cur.theme = pref;
+                        match settings::save(&cur) {
+                            Ok(()) => eprintln!("sudare: theme={pref}"),
+                            Err(e) => eprintln!("sudare: saving settings: {e}"),
+                        }
+                        commands.update(move |s, _| {
+                            s.theme = pref;
+                            s.theme_override = None;
+                            s.theme_resolved_dark = None;
+                        });
+                    } else {
+                        eprintln!("sudare: unknown theme {arg:?} (system|light|dark|schedule)");
+                    }
+                }
                 "night-light" | "night-light status" => {
                     for line in nightlight::status_lines() {
                         eprintln!("sudare: {line}");
@@ -5254,6 +5510,7 @@ mod tests {
             night_light: None,
             theme_resolved_dark: None,
             pending_theme_dark: None,
+            theme_override: None,
             windows_theme: false,
             windows_theme_prev: None,
             monitors: display_core::fixture_monitors(),
@@ -5335,16 +5592,16 @@ mod tests {
             }
             out
         }
-        let idle = ids(tray_menu(&names, false, false, false, None));
+        let idle = ids(tray_menu(&names, false, false, false, None, ("System", false, false), false));
         assert!(idle.contains(&"profile:gaming".to_string()));
         assert!(!idle.contains(&"keep".to_string()));
 
-        let pending = ids(tray_menu(&names, false, false, false, Some("gaming")));
+        let pending = ids(tray_menu(&names, false, false, false, Some("gaming"), ("Schedule", false, true), true));
         assert!(pending.contains(&"keep".to_string()));
         assert!(pending.contains(&"revert".to_string()));
 
         // No profiles: the submenu still exists, with a placeholder entry.
-        let empty = ids(tray_menu(&[], false, false, false, None));
+        let empty = ids(tray_menu(&[], false, false, false, None, ("System", false, false), false));
         assert!(empty.contains(&"profile:none".to_string()));
         assert_eq!(tray_tooltip(Some("gaming")), "Sudare - gaming applied, waiting to be kept");
         assert_eq!(tray_tooltip(None), "Sudare - click to open");
