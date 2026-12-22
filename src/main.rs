@@ -201,6 +201,12 @@ struct State {
     borderless: Option<settings::BorderlessSettings>,
     /// Strip attempts per HWND, so a window that re-frames itself cannot spin.
     border_retry: std::collections::HashMap<isize, u8>,
+    /// Top-level windows from the last refresh, for the rule picker.
+    border_windows: Vec<display_core::window_style::WindowRef>,
+    /// Open state of the add-rule window picker.
+    border_window_select: rune_kit::SelectState,
+    /// Feedback line for the Borderless settings block.
+    border_msg: String,
 }
 
 /// Something that can hurt (blank the screen, quit with a revert pending)
@@ -1587,13 +1593,21 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         }
         ddc_redraw = true;
     }
-    // Borderless rules: while enabled, re-read the block from disk and keep a
-    // 1 s tick (the poll loop is otherwise idle between events). Enabling from
-    // the Settings UI sets `s.borderless` directly, so it starts without a
-    // restart; a hand edit of a disabled feature waits for the next event.
-    if s.borderless.as_ref().map(|b| b.enabled).unwrap_or(false) {
-        s.borderless = settings::load().0.borderless;
-        borderless_apply_rules(s);
+    // Borderless: the rules apply while enabled, and the Settings block's
+    // picker needs a fresh window list, so both keep a 1 s tick (the poll loop
+    // is otherwise idle between events). The block is re-read from disk here,
+    // so the Settings UI and hand edits both take effect without a restart.
+    if s.borderless.as_ref().map(|b| b.enabled).unwrap_or(false) || s.section == 2 {
+        // Fixture scenes set the block themselves: do not overwrite them.
+        if !fixture_enabled() {
+            s.borderless = settings::load().0.borderless;
+        }
+        if s.borderless.as_ref().map(|b| b.enabled).unwrap_or(false) {
+            borderless_apply_rules(s);
+        }
+        if !fixture_enabled() {
+            s.border_windows = display_core::window_style::enumerate_windows();
+        }
         tx.wake_after(std::time::Duration::from_secs(1));
     }
     // Toast expiry first: it runs whether or not a profile apply is pending.
@@ -2120,6 +2134,9 @@ fn init() -> State {
         details_open: false,
         borderless: settings.borderless.clone(),
         border_retry: std::collections::HashMap::new(),
+        border_windows: display_core::window_style::enumerate_windows(),
+        border_window_select: rune_kit::SelectState::default(),
+        border_msg: String::new(),
         audio_endpoints,
         audio_default,
         confirm: None,
@@ -2299,6 +2316,22 @@ fn apply_main_scale(s: &mut State) {
         }
         Err(e) => s.apply_msg = format!("scale: {e}"),
     }
+}
+
+/// Read-modify-write the borderless block: disk first, then the UI mirror.
+/// Every control in the Settings block goes through this, so a failed save is
+/// visible instead of silently reverting on the next poll.
+fn borderless_update(s: &mut State, f: impl FnOnce(&mut settings::BorderlessSettings)) {
+    let mut st = settings::load().0;
+    let mut b = st.borderless.clone().unwrap_or_default();
+    f(&mut b);
+    st.borderless = Some(b.clone());
+    if let Err(e) = settings::save(&st) {
+        log_error!("saving borderless settings: {e}");
+        s.border_msg = format!("saving settings: {e}");
+        return;
+    }
+    s.borderless = Some(b);
 }
 
 /// Rectangle of the monitor a borderless fill should target: `wanted` may be
@@ -4180,6 +4213,134 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .live_region(rune::LiveRegion::Polite)
                         .wrap(),
                 );
+    let borderless_section = {
+        let bl = s.borderless.clone().unwrap_or_default();
+        let rule_rows: Vec<El> = bl
+            .rules
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let fill = r.resize;
+                let label = if r.path.trim().is_empty() {
+                    r.title.clone()
+                } else {
+                    r.path.clone()
+                };
+                let fill_key = format!("border-rule-{i}-fill");
+                let remove_key = format!("border-rule-{i}-remove");
+                row()
+                    .key(format!("border-rule-{i}"))
+                    .gap(space::S2)
+                    .center_y()
+                    .child(
+                        text(format!("[{}] {label}", r.kind))
+                            .key(format!("border-rule-{i}-name"))
+                            .font(type_::BODY)
+                            .color(t.text)
+                            .wrap()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(toggle(
+                        &fill_key,
+                        "Fill",
+                        fill,
+                        t,
+                        &k,
+                        move |s, _| {
+                            borderless_update(s, |b| {
+                                if let Some(r) = b.rules.get_mut(i) {
+                                    r.resize = !r.resize;
+                                }
+                            });
+                        },
+                    ))
+                    .child(button(remove_key, "Remove", t, move |s, _| {
+                        borderless_update(s, |b| {
+                            if i < b.rules.len() {
+                                b.rules.remove(i);
+                            }
+                        });
+                    }))
+            })
+            .collect();
+        // Adding a rule: pick a window from the live list. The label carries
+        // its 1-based index, because a Select only hands back the chosen text.
+        let picker_options: Vec<String> = s
+            .border_windows
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let exe = w
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                format!(
+                    "{}. {} - {}",
+                    i + 1,
+                    if exe.is_empty() { "?" } else { exe.as_str() },
+                    w.title
+                )
+            })
+            .collect();
+        section(
+            "borderless",
+            "Borderless",
+            &t,
+            vec![
+                toggle("borderless-enabled", "Enabled", bl.enabled, t, &k, |s, _| {
+                    borderless_update(s, |b| b.enabled = !b.enabled);
+                    // Chords register at startup only (same rule as Hotkeys).
+                    s.border_msg = "restart Sudare to register the borderless hotkey".into();
+                }),
+                toggle("borderless-fill", "Fill display on toggle", bl.fill_display, t, &k, |s, _| {
+                    borderless_update(s, |b| b.fill_display = !b.fill_display);
+                }),
+                field(
+                    "borderless-add",
+                    &t,
+                    rune_kit::Select::new("borderless-add-select", &picker_options)
+                        .placeholder("add a rule from a window...")
+                        .width(280.0)
+                        .open_state(&s.border_window_select, |s: &mut State| {
+                            &mut s.border_window_select
+                        })
+                        .on_choose(|s: &mut State, label: &str, _tx: &mut Tx| {
+                            let Some(idx) = label
+                                .split('.')
+                                .next()
+                                .and_then(|n| n.trim().parse::<usize>().ok())
+                                .and_then(|n| n.checked_sub(1))
+                            else {
+                                return;
+                            };
+                            let Some(w) = s.border_windows.get(idx) else { return };
+                            let rule =
+                                display_core::window_style::BorderRule::for_window(w);
+                            let name = label.to_string();
+                            borderless_update(s, |b| {
+                                b.rules.push(settings::BorderRuleEntry::from_rule(&rule))
+                            });
+                            if s.border_msg.is_empty() {
+                                s.border_msg = format!("rule added for {name}");
+                            }
+                        })
+                        .build(&k, &mut overlays),
+                ),
+            ]
+            .into_iter()
+            .chain(rule_rows)
+            .chain([text(s.border_msg.clone())
+                .key("borderless-msg")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .role("status")
+                .live_region(rune::LiveRegion::Polite)
+                .wrap()])
+            .collect(),
+        )
+    };
     let sleep_section = section(
             "sleep",
             "Sleep (AC)",
@@ -4485,6 +4646,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         // Settings: every preference, grouped by its own section heading.
         _ => shown.extend([
             hotkeys_section,
+            borderless_section,
             sleep_section,
             audio_section,
             appearance_section,
@@ -4946,6 +5108,7 @@ fn tray_menu(
     pending: Option<&str>,
     theme: (&str, bool, bool),
     night_light_on: bool,
+    borderless_on: bool,
 ) -> Vec<TrayItem> {
     let mut profiles: Vec<TrayItem> = profiles_names
         .iter()
@@ -4994,6 +5157,8 @@ fn tray_menu(
         TrayItem::Separator,
         TrayItem::submenu("Theme", items),
         TrayItem::Separator,
+        TrayItem::check("borderless", "Borderless rules", borderless_on),
+        TrayItem::action("borderless:toggle", "Toggle borderless"),
         TrayItem::check("displaychange", "Show UI on display change", show_on_change),
         TrayItem::check("pin", "Pin window on top", pinned),
         TrayItem::check("autostart", "Start at login", login_on),
@@ -5045,6 +5210,38 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         nl.enabled = true;
         nl.whitelist = vec!["photoshop.exe".into(), "davinci resolve.exe".into()];
         s.night_light = Some(nl);
+    }),
+    ("borderless", |s| {
+        s.section = 2;
+        s.borderless = Some(settings::BorderlessSettings {
+            enabled: true,
+            shortcut: None,
+            rules: vec![
+                settings::BorderRuleEntry {
+                    path: "hades.exe".into(),
+                    title: String::new(),
+                    kind: "name".into(),
+                    resize: true,
+                    display: None,
+                },
+                settings::BorderRuleEntry {
+                    path: r"C:\Games\Celeste\Celeste.exe".into(),
+                    title: "Celeste".into(),
+                    kind: "title".into(),
+                    resize: false,
+                    display: Some(r"\.\DISPLAY1".into()),
+                },
+            ],
+            fill_display: true,
+        });
+        s.border_msg = "rule added for hades.exe".into();
+        s.border_windows = vec![display_core::window_style::WindowRef {
+            hwnd: 1,
+            title: "Hades".into(),
+            path: "C:\\Games\\Hades\\Hades.exe".into(),
+            display: r"\.\DISPLAY1".into(),
+            borderless: false,
+        }];
     }),
     ("theme-schedule", |s| {
         s.section = 2;
@@ -5680,6 +5877,7 @@ fn main() {
             (st.show_ui_on_monitor_change, rune::login_item_status().is_enabled())
         };
         let init_pinned = settings::load().0.pinned_window;
+        let init_borderless = settings::load().0.borderless.as_ref().map(|b| b.enabled).unwrap_or(false);
         let init_profiles: Vec<String> = settings::load().0.profiles.keys().cloned().collect();
         let init_theme = {
             let st = settings::load().0;
@@ -5717,6 +5915,7 @@ fn main() {
                             pending.as_deref(),
                             (&st.theme.to_string(), nightlight::theme_is_dark(st.night_light.as_ref().unwrap_or(&nightlight::NightLightSettings::default())), st.theme == theme::ThemePref::Schedule),
                             st.night_light.as_ref().map(|nl| nl.enabled).unwrap_or(false),
+                            st.borderless.as_ref().map(|b| b.enabled).unwrap_or(false),
                         ));
                         tray.set_tooltip(tray_tooltip(pending.as_deref()));
                     }
@@ -5733,6 +5932,7 @@ fn main() {
                 None,
                 (&init_theme.0, init_theme.1, init_theme.2),
                 init_theme.3,
+                init_borderless,
             ));
         match Tray::new(spec, move |event| match event {
             TrayEvent::Activate { token } => {
@@ -5797,6 +5997,21 @@ fn main() {
                             s.night_light = Some(nl);
                         }
                     });
+                    refresh();
+                }
+                "borderless" => {
+                    let mut cur = settings::load().0;
+                    let mut b = cur.borderless.clone().unwrap_or_default();
+                    b.enabled = !b.enabled;
+                    cur.borderless = Some(b);
+                    let _ = settings::save(&cur);
+                    tray_app.update(|s, _| s.borderless = settings::load().0.borderless);
+                    refresh();
+                }
+                "borderless:toggle" => {
+                    let msg = borderless_toggle(&settings::load().0);
+                    tray_app.update(move |s, _| s.apply_msg = msg.clone());
+                    tray_app.show();
                     refresh();
                 }
                 // Applying from the tray goes through the window's own path so
@@ -6539,6 +6754,9 @@ mod tests {
             details_open: false,
             borderless: None,
             border_retry: std::collections::HashMap::new(),
+            border_windows: Vec::new(),
+            border_window_select: rune_kit::SelectState::default(),
+            border_msg: String::new(),
             audio_endpoints: Vec::new(),
             audio_default: None,
             confirm: None,
@@ -6596,16 +6814,16 @@ mod tests {
             }
             out
         }
-        let idle = ids(tray_menu(&names, false, false, false, None, ("System", false, false), false));
+        let idle = ids(tray_menu(&names, false, false, false, None, ("System", false, false), false, false));
         assert!(idle.contains(&"profile:gaming".to_string()));
         assert!(!idle.contains(&"keep".to_string()));
 
-        let pending = ids(tray_menu(&names, false, false, false, Some("gaming"), ("Schedule", false, true), true));
+        let pending = ids(tray_menu(&names, false, false, false, Some("gaming"), ("Schedule", false, true), true, true));
         assert!(pending.contains(&"keep".to_string()));
         assert!(pending.contains(&"revert".to_string()));
 
         // No profiles: the submenu still exists, with a placeholder entry.
-        let empty = ids(tray_menu(&[], false, false, false, None, ("System", false, false), false));
+        let empty = ids(tray_menu(&[], false, false, false, None, ("System", false, false), false, false));
         assert!(empty.contains(&"profile:none".to_string()));
         assert_eq!(tray_tooltip(Some("gaming")), "Sudare - gaming applied, waiting to be kept");
         assert_eq!(tray_tooltip(None), "Sudare - click to open");
