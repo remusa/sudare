@@ -209,12 +209,22 @@ enum PendingAction {
 /// A profile apply waiting for the user to keep it.
 struct Confirm {
     name: String,
-    /// State captured just before applying: the revert target.
-    before: display_core::Profile,
+    /// What a revert does: restoring a captured profile, or undoing a
+    /// rotation that can leave the cursor stranded on a turned panel.
+    kind: ConfirmKind,
     /// Rune clock seconds (Tx::clock) when the revert happens.
     deadline: f64,
     /// Whole seconds left, refreshed by `poll` for the countdown.
     left: u32,
+}
+
+/// The inverse operation behind a pending confirmation.
+#[derive(Clone)]
+enum ConfirmKind {
+    /// Profile apply: the whole captured profile is the revert target.
+    Profile(display_core::Profile),
+    /// Rotation: put the monitor back to the orientation it had.
+    Rotation { monitor_id: String, previous: display_core::Rotation },
 }
 
 /// Transient feedback for one action: it fades after `life` seconds, errors
@@ -1407,7 +1417,7 @@ fn apply_profile_ui(s: &mut State, tx: &mut Tx, idx: usize) {
     reload_monitors_keep_selection(s);
     s.confirm = Some(Confirm {
         name: p.name,
-        before,
+        kind: ConfirmKind::Profile(before),
         deadline: tx.clock() + CONFIRM_SECS as f64,
         left: CONFIRM_SECS,
     });
@@ -1428,9 +1438,28 @@ fn keep_profile(s: &mut State, tx: &mut Tx) {
 fn revert_profile(s: &mut State, tx: &mut Tx) {
     let Some(c) = s.confirm.take() else { return };
     tx.set_document_edited(false);
-    let out = apply_profile_to(&s.monitors, &c.before);
-    reload_monitors_keep_selection(s);
-    notify(s, tx, format!("profile {} reverted: {}", c.name, profile_summary(&out)), false);
+    match c.kind {
+        ConfirmKind::Profile(before) => {
+            let out = apply_profile_to(&s.monitors, &before);
+            reload_monitors_keep_selection(s);
+            notify(s, tx, format!("profile {} reverted: {}", c.name, profile_summary(&out)), false);
+        }
+        ConfirmKind::Rotation { monitor_id, previous } => {
+            match set_rotation_of(&monitor_id, previous) {
+                Ok(()) => {
+                    if fixture_enabled() {
+                        if let Some(m) = s.monitors.iter_mut().find(|m| m.id == monitor_id) {
+                            m.rotation = Some(previous);
+                        }
+                    } else {
+                        reload_monitors_keep_selection(s);
+                    }
+                    notify(s, tx, format!("rotation of {monitor_id} reverted to {}", previous.label()), false);
+                }
+                Err(e) => notify(s, tx, format!("reverting rotation of {monitor_id} failed: {e}"), true),
+            }
+        }
+    }
 }
 
 /// Reverts an unkept profile apply when its deadline passes. Wakes once a
@@ -1624,10 +1653,10 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         tx.wake_after(std::time::Duration::from_secs_f64(wait));
     }
 
-    let Some((deadline, name, before, shown)) = s
+    let Some((deadline, name, kind, shown)) = s
         .confirm
         .as_ref()
-        .map(|c| (c.deadline, c.name.clone(), c.before.clone(), c.left))
+        .map(|c| (c.deadline, c.name.clone(), c.kind.clone(), c.left))
     else {
         return redraw;
     };
@@ -1635,8 +1664,27 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if revert {
         s.confirm = None;
         tx.set_document_edited(false);
-        let out = apply_profile_to(&monitors(), &before);
-        notify(s, tx, format!("profile {name} not kept, reverted: {}", profile_summary(&out)), false);
+        match kind {
+            ConfirmKind::Profile(before) => {
+                let out = apply_profile_to(&monitors(), &before);
+                notify(s, tx, format!("profile {name} not kept, reverted: {}", profile_summary(&out)), false);
+            }
+            ConfirmKind::Rotation { monitor_id, previous } => {
+                match set_rotation_of(&monitor_id, previous) {
+                    Ok(()) => {
+                        if fixture_enabled() {
+                            if let Some(m) = s.monitors.iter_mut().find(|m| m.id == monitor_id) {
+                                m.rotation = Some(previous);
+                            }
+                        } else {
+                            reload_monitors_keep_selection(s);
+                        }
+                        notify(s, tx, format!("rotation of {monitor_id} not kept, reverted to {}", previous.label()), false);
+                    }
+                    Err(e) => notify(s, tx, format!("reverting rotation of {monitor_id} failed: {e}"), true),
+                }
+            }
+        }
         return true;
     }
     if let Some(w) = wake {
@@ -2213,7 +2261,11 @@ fn apply_dialog_scale(s: &mut State) {
 }
 
 /// Apply one of the four orientations from the dialog's segmented control.
-fn apply_dialog_rotation(s: &mut State, index: usize) {
+/// A rotation can turn the panel away from the pointer, so it arms the same
+/// keep/revert countdown as a profile apply: unkept, it goes back to the
+/// orientation the display had. The previous orientation is captured from the
+/// live list, not from a cached dialog value.
+fn apply_dialog_rotation(s: &mut State, index: usize, tx: &mut Tx) {
     if locked_by_confirm(s) {
         return;
     }
@@ -2224,6 +2276,7 @@ fn apply_dialog_rotation(s: &mut State, index: usize) {
     if m.rotation == Some(rot) {
         return;
     }
+    let previous = m.rotation.unwrap_or(display_core::Rotation::Landscape);
     match set_rotation_of(&m.id, rot) {
         Ok(()) => {
             s.apply_msg = format!("{} rotated to {}", m.id, rot.label());
@@ -2234,6 +2287,14 @@ fn apply_dialog_rotation(s: &mut State, index: usize) {
             } else {
                 reload_monitors_keep_selection(s);
             }
+            s.confirm = Some(Confirm {
+                name: format!("rotation of {}", m.id),
+                kind: ConfirmKind::Rotation { monitor_id: m.id.clone(), previous },
+                deadline: tx.clock() + CONFIRM_SECS as f64,
+                left: CONFIRM_SECS,
+            });
+            tx.set_document_edited(true);
+            tx.wake_after(std::time::Duration::from_secs(1));
         }
         Err(e) => s.apply_msg = format!("rotation: {e}"),
     }
@@ -4236,8 +4297,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .key("dlg-rotation-seg")
             .label("Orientation")
             .fit()
-            .on_pick(|s: &mut State, index: usize, _tx: &mut Tx| {
-                apply_dialog_rotation(s, index);
+            .on_pick(|s: &mut State, index: usize, tx: &mut Tx| {
+                apply_dialog_rotation(s, index, tx);
             })
             .build(&k);
             let body = col()
@@ -4374,6 +4435,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .on_choose(|s: &mut State, label: &str, _tx: &mut Tx| {
                     if let Ok(p) = label.trim_end_matches('%').parse::<u32>() {
                         s.dlg_scale = Some(p);
+                        // The overlay's pick must record its monitor too, or
+                        // the staged value is discarded as "other monitor".
+                        if let Some(mm) = s.monitors.get(s.selected) {
+                            s.dlg_scale_monitor = Some(mm.id.clone());
+                        }
                     }
                 })
                 .build_overlay(&k, &mut overlays);
@@ -4612,12 +4678,12 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         }];
         s.confirm = Some(Confirm {
             name: "gaming".into(),
-            before: display_core::Profile {
+            kind: ConfirmKind::Profile(display_core::Profile {
                 name: "before".into(),
                 ignore_missing: false,
                 audio: Vec::new(),
                 monitors: Vec::new(),
-            },
+            }),
             deadline: CONFIRM_SECS as f64,
             left: CONFIRM_SECS,
         });
