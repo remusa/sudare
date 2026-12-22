@@ -2430,6 +2430,19 @@ fn button(
         .child(text(label).font(type_::LABEL).color(t.text))
 }
 
+/// A [`button`] that reads as disabled: `.disabled(true)` alone only marks
+/// it for assistive technology (and drops presses/focus) - it does not dim
+/// the paint. Kit's own action buttons multiply the layer by 0.5 when
+/// disabled (`disabled_dim_alpha`); our hand-rolled button has to ask for
+/// the look itself.
+fn button_disabled(el: El, disabled: bool) -> El {
+    if disabled {
+        el.disabled(true).layer_opacity(0.5)
+    } else {
+        el
+    }
+}
+
 /// One titled block: a header line with a rule, then the rows.
 fn section(key: &str, title: &str, t: &tok::Theme, rows: Vec<El>) -> El {
     col()
@@ -2943,7 +2956,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .color(t.text),
                     )
                     .child(rune::spacer())
-                    .child(
+                    .child(button_disabled(
                         button("profile-apply", "Apply", t, move |s, tx| {
                             if locked_by_confirm(s) {
                                 return;
@@ -2952,10 +2965,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 Some(i) => apply_profile_ui(s, tx, i),
                                 None => s.apply_msg = format!("no profile named {apply_name:?}"),
                             }
-                        })
-                        .disabled(locked),
-                    )
-                    .child(
+                        }),
+                        locked,
+                    ))
+                    .child(button_disabled(
                         button("profile-delete", "Delete", t, move |s, _| {
                             if locked_by_confirm(s) {
                                 return;
@@ -2963,9 +2976,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             s.pending_action = Some(PendingAction::DeleteProfile {
                                 name: delete_name.clone(),
                             });
-                        })
-                        .disabled(locked),
-                    ),
+                        }),
+                        locked,
+                    )),
                 toggle("profile-ignore", "Ignore missing", ignore, t, &k, move |s, _| {
                     if locked_by_confirm(s) {
                         return;
@@ -3474,18 +3487,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         });
                     }))
                     .child(
-                        button("make-primary", "Make primary", t, |s, _| {
-                            make_selected_primary(s)
-                        })
                         // Already primary: nothing to switch to.
-                        .disabled(
+                        button_disabled(
+                            button("make-primary", "Make primary", t, |s, _| {
+                                make_selected_primary(s)
+                            }),
                             locked || s.monitors.get(s.selected).map(|m| m.primary).unwrap_or(true),
                         ),
                     )
                     // Detach the selected display (software disconnect) and
                     // bring it back from the detached list below the monitors.
                     // The last attached display cannot be detached.
-                    .child(
+                    .child(button_disabled(
                         button("detach", "Detach", t, |s, _| {
                             if locked_by_confirm(s) {
                                 return;
@@ -3493,9 +3506,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             let Some(m) = s.monitors.get(s.selected) else { return };
                             let sid = m.stable_id.clone();
                             set_monitor_enabled(s, &sid, false);
-                        })
-                        .disabled(locked || s.monitors.len() < 2),
-                    ),
+                        }),
+                        locked || s.monitors.len() < 2,
+                    )),
             ]
             .into_iter()
             .chain([text(s.apply_msg.clone())
