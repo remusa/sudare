@@ -231,6 +231,66 @@ pub fn set_windows_theme(light: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Restore previously captured registry values (exact DWORDs).
+#[cfg(windows)]
+pub fn restore_windows_theme(prev: (u32, u32)) -> Result<(), String> {
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, RegOpenKeyExW, RegSetValueExW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_BROADCAST, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    };
+    use windows::core::PCWSTR;
+    let subkey: Vec<u16> = r#"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"#
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut hkey = windows::Win32::System::Registry::HKEY::default();
+    let res = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR::from_raw(subkey.as_ptr()),
+            None,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
+    if res.is_err() { return Err(format!("RegOpenKeyExW: {res:?}")); }
+    for (name, val) in [("AppsUseLightTheme", prev.0), ("SystemUsesLightTheme", prev.1)] {
+        let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = val.to_le_bytes();
+        let r = unsafe {
+            RegSetValueExW(
+                hkey,
+                PCWSTR::from_raw(name.as_ptr()),
+                None,
+                REG_DWORD,
+                Some(&bytes),
+            )
+        };
+        if r.is_err() { return Err(format!("RegSetValueExW: {r:?}")); }
+    }
+    unsafe { windows::Win32::System::Registry::RegCloseKey(hkey) }.ok();
+    let msg: Vec<u16> = "ImmersiveColorSet\0".encode_utf16().collect();
+    unsafe {
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            windows::Win32::Foundation::WPARAM(0),
+            windows::Win32::Foundation::LPARAM(msg.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            5000,
+            None,
+        )
+    };
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn restore_windows_theme(_prev: (u32, u32)) -> Result<(), String> {
+    Err("windows theme switching is Windows-only".into())
+}
+
 #[cfg(not(windows))]
 pub fn set_windows_theme(_light: bool) -> Result<(), String> {
     Err("windows theme switching is Windows-only".into())
