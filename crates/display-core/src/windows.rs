@@ -1713,6 +1713,18 @@ fn set_rotation_windows(device_name: &str, rotation: crate::Rotation) -> Result<
         crate::Rotation::LandscapeFlipped => 2,
         crate::Rotation::PortraitFlipped => 3,
     };
+    // Portrait (90/270) swaps the pixel width and height; Windows rejects a
+    // rotation whose resolution is not what that orientation allows with
+    // DISP_CHANGE_BADMODE (-2). The current DEVMODE read above already has the
+    // right width/height for an already-portrait panel, so only swap when the
+    // current orientation is the other axis pair.
+    let cur_deg = unsafe { dm.Anonymous1.Anonymous2.dmDisplayOrientation.0 };
+    let cur_portrait = cur_deg == 1 || cur_deg == 3;
+    let want_portrait = want == 1 || want == 3;
+    if cur_portrait != want_portrait {
+        std::mem::swap(&mut dm.dmPelsWidth, &mut dm.dmPelsHeight);
+        dm.dmFields |= DM_PELSWIDTH | DM_PELSHEIGHT;
+    }
     // SAFETY: union member for display devmodes (see current_rotation).
     unsafe {
         dm.Anonymous1.Anonymous2.dmDisplayOrientation =
