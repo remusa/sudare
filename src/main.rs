@@ -172,6 +172,13 @@ struct State {
     mode_select: rune_kit::SelectState,
     /// Open state of the per-monitor scale select popup.
     scale_select: rune_kit::SelectState,
+    /// Open state of the Displays-screen scale select.
+    main_scale_select: rune_kit::SelectState,
+    /// Scale percentage picked in the Displays screen's Scale section (staged
+    /// until Apply). Cleared when the selected monitor changes.
+    main_scale: Option<u32>,
+    /// Monitor the staged `main_scale` belongs to.
+    main_scale_monitor: Option<String>,
     /// Scale percentage picked in the monitor settings dialog, staged until
     /// Apply (like `mode_idx` for the mode select). `None` = the live value.
     dlg_scale: Option<u32>,
@@ -2070,6 +2077,9 @@ fn init() -> State {
         pending_action: None,
         mode_select: rune_kit::SelectState::default(),
         scale_select: rune_kit::SelectState::default(),
+        main_scale_select: rune_kit::SelectState::default(),
+        main_scale: None,
+        main_scale_monitor: None,
         dlg_scale: None,
         dlg_scale_monitor: None,
         display_sort: rune_kit::SortableState::default(),
@@ -2229,6 +2239,32 @@ fn make_selected_primary(s: &mut State) {
             s.apply_msg = format!("{id} is now primary");
         }
         Err(e) => s.apply_msg = e,
+    }
+}
+
+/// Apply the scale picked in the Displays screen's Scale section (live, no
+/// sign-in). Same path as the dialog's Apply scale, just a different control.
+fn apply_main_scale(s: &mut State) {
+    if locked_by_confirm(s) {
+        return;
+    }
+    let Some(m) = s.monitors.get(s.selected).cloned() else { return };
+    let Some(pct) = s.main_scale else {
+        s.apply_msg = "pick a scale first".to_string();
+        return;
+    };
+    match set_scale_live_of(&m.id, pct) {
+        Ok(()) => {
+            s.apply_msg = format!("scale {pct}% applied on {}", m.id);
+            if fixture_enabled() {
+                if let Some(mm) = s.monitors.get_mut(s.selected) {
+                    mm.scale_percent = Some(pct);
+                }
+            } else {
+                reload_monitors_keep_selection(s);
+            }
+        }
+        Err(e) => s.apply_msg = format!("scale: {e}"),
     }
 }
 
@@ -3452,6 +3488,63 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .wrap()])
             .collect(),
         );
+    // Scale: what the selected monitor currently runs at, a dropdown of the
+    // percentages the display accepts (recommended range, not the whole
+    // ladder), and Apply. Staged until Apply; applies live.
+    let scale_section = {
+        let (scale_opts, live_scale, scale_monitor_id) = match s.monitors.get(s.selected) {
+            Some(m) => {
+                let opts = scale_choices_of(&m.id)
+                    .unwrap_or_else(|_| display_core::SCALE_STEPS.to_vec())
+                    .into_iter()
+                    .map(|p| format!("{p}%"))
+                    .collect::<Vec<_>>();
+                (opts, m.scale_percent, m.id.clone())
+            }
+            None => (Vec::new(), None, String::new()),
+        };
+        let staged = if s.main_scale_monitor.as_deref() == Some(scale_monitor_id.as_str()) {
+            s.main_scale
+        } else {
+            None
+        };
+        let current = staged.or(live_scale).map(|p| format!("{p}%"));
+        let live_txt = live_scale
+            .map(|p| format!("{p}% now"))
+            .unwrap_or_else(|| "no scale reported".into());
+        section(
+            "scale",
+            "Scale",
+            &t,
+            vec![
+                row()
+                    .key("scale-row")
+                    .gap(space::S2)
+                    .center_y()
+                    .child(
+                        rune_kit::Select::new("scale-select", &scale_opts)
+                            .current(current.as_deref())
+                            .placeholder("choose a scale")
+                            .width(120.0)
+                            .open_state(&s.main_scale_select, |s: &mut State| &mut s.main_scale_select)
+                            .on_choose(|s: &mut State, label: &str, _tx: &mut Tx| {
+                                if let Ok(p) = label.trim_end_matches('%').parse::<u32>() {
+                                    s.main_scale = Some(p);
+                                    s.main_scale_monitor = s.monitors.get(s.selected).map(|m| m.id.clone());
+                                }
+                            })
+                            .build(&k, &mut overlays),
+                    )
+                    .child(button("apply-scale", "Apply", t, |s, _| apply_main_scale(s)))
+                    .child(
+                        text(live_txt)
+                            .key("scale-now")
+                            .font(type_::LABEL)
+                            .color(t.text_secondary),
+                    ),
+            ],
+        )
+    };
     // A monitor with none of the three controls gets one explanation instead
     // of three bare sliders.
     let no_ddc = s.brightness.is_none() && s.contrast.is_none() && s.volume.is_none();
@@ -4087,7 +4180,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 .font(type_::BODY)
                                 .color(t.text),
                         )
-                        .children([mode_section, picture_section]),
+                        .children([mode_section, scale_section, picture_section]),
                 ),
         ),
         1 => shown.push(profiles_section),
@@ -6063,6 +6156,9 @@ mod tests {
             pending_action: None,
             mode_select: rune_kit::SelectState::default(),
         scale_select: rune_kit::SelectState::default(),
+        main_scale_select: rune_kit::SelectState::default(),
+        main_scale: None,
+        main_scale_monitor: None,
         dlg_scale: None,
         dlg_scale_monitor: None,
             display_sort: rune_kit::SortableState::default(),
