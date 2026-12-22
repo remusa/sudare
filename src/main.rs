@@ -1960,10 +1960,11 @@ fn section(key: &str, title: &str, t: &tok::Theme, rows: Vec<El>) -> El {
 /// the page instead of drifting with the label's length.
 fn field(label: &str, t: &tok::Theme, control: El) -> El {
     row()
+        .w_full()
         .gap(space::S2)
         .center_y()
         .child(text(label).w(104.0).font(type_::LABEL).color(t.text_secondary))
-        .child(control)
+        .child(col().grow(1.0).min_w(0.0).child(control))
 }
 
 /// An on/off switch: the whole row is the hit target, the track shows state.
@@ -3188,6 +3189,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         )
                         .child(
                             row()
+                                .flex_wrap()
                                 .gap(space::S2)
                                 .child(button("sleep-dec", "-15", t, |s, _| arm_sleep(s, -15)))
                                 .child(slider_w(
