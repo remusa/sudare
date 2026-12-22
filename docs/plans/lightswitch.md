@@ -1,6 +1,6 @@
 # Dark/light theme switching (PowerToys LightSwitch parity) + night-light sync
 
-Status: draft, 2026-12-21
+Status: phases 1-5 landed (0.46.0-0.50.0); dev deployed on apollo as 0.50.0.
 Source of ideas: `microsoft/PowerToys` `src/modules/LightSwitch` (MIT).
 Reference: https://github.com/microsoft/PowerToys/tree/main/src/modules/LightSwitch
 Sibling plan: `docs/plans/lightbulb.md` (night light). Both share one schedule.
