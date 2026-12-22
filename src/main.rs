@@ -2281,7 +2281,12 @@ fn slider_w(key: &str, knob: Knob, value: Option<u32>, max: u32, k: &rune_kit::K
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     // The user's preference, on top of the OS setting Rune already reads.
     cx.reduced_motion(s.reduce_motion);
-    let dark = s.theme.dark(cx.system_dark());
+    let dark = match s.theme {
+        theme::ThemePref::Schedule => {
+            s.night_light.as_ref().map(nightlight::theme_is_dark).unwrap_or(cx.system_dark())
+        }
+        other => other.dark(cx.system_dark()),
+    };
     let t = tok::theme(dark);
     let k = theme::kit(dark, s.accent);
     // Kit overlays (select popups, dialogs, toasts) mount here.
@@ -2629,7 +2634,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .on_pick(|s: &mut State, index: usize, tx: &mut Tx| {
                 s.theme = theme::ThemePref::from_index(index);
                 save_settings(s);
-                let scheme = s.theme.color_scheme();
+                let scheme = s.theme.color_scheme_resolved(false, s.night_light.as_ref());
                 tx.set_color_scheme(scheme);
                 if let Some(window) = window_handle() {
                     window.set_color_scheme(scheme);

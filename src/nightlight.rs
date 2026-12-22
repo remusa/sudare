@@ -812,6 +812,26 @@ pub fn pause_reason(_nl: &NightLightSettings) -> Option<String> {
     None
 }
 
+/// Whether the schedule currently resolves to the night phase (dark). Used by
+/// `ThemePref::Schedule`. `None`/unresolvable falls back to `false` (light).
+pub fn theme_is_dark(nl: &NightLightSettings) -> bool {
+    let Some(now) = local_now() else { return false };
+    let Some(events) = nl.resolve_events(now.year, now.day_of_year, now.utc_offset_minutes) else {
+        return false;
+    };
+    match nl.phase(now.minutes, events).kind {
+        PhaseKind::Day => false,
+        PhaseKind::Night => true,
+        PhaseKind::Ramp { progress, to_day } => {
+            if to_day {
+                progress < 0.5
+            } else {
+                progress >= 0.5
+            }
+        }
+    }
+}
+
 /// Read-only status for `sudare night-light [--json]` and `doctor`: what the
 /// schedule resolves to right now, the target, why the filter would pause,
 /// and which outputs accept gamma (HDR skipped). Never writes a ramp.

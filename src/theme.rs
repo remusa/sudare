@@ -16,10 +16,12 @@ pub enum ThemePref {
     System,
     Light,
     Dark,
+    /// Follow the shared night-light schedule: day -> light, night -> dark.
+    Schedule,
 }
 
 /// Segmented-control order, also the persisted index for the accent row.
-pub const APPEARANCES: [ThemePref; 3] = [ThemePref::System, ThemePref::Light, ThemePref::Dark];
+pub const APPEARANCES: [ThemePref; 4] = [ThemePref::System, ThemePref::Light, ThemePref::Dark, ThemePref::Schedule];
 
 /// Number of accent choices (`tok::accent` wraps at six).
 pub const ACCENTS: usize = tok::ACCENT_NAMES.len();
@@ -30,6 +32,7 @@ impl ThemePref {
             ThemePref::System => "System",
             ThemePref::Light => "Light",
             ThemePref::Dark => "Dark",
+            ThemePref::Schedule => "Schedule",
         }
     }
 
@@ -47,6 +50,8 @@ impl ThemePref {
             ThemePref::System => system_dark,
             ThemePref::Light => false,
             ThemePref::Dark => true,
+            // Without a resolved phase, fall back to the OS appearance.
+            ThemePref::Schedule => system_dark,
         }
     }
 
@@ -56,6 +61,31 @@ impl ThemePref {
             ThemePref::System => ColorScheme::System,
             ThemePref::Light => ColorScheme::Light,
             ThemePref::Dark => ColorScheme::Dark,
+            // Resolved by the caller when the phase is known.
+            ThemePref::Schedule => ColorScheme::System,
+        }
+    }
+
+    /// Resolved colour scheme for a Schedule preference, given the current OS
+    /// appearance and the (optional) night-light block. Non-schedule prefs
+    /// ignore the extra inputs and delegate to [`Self::color_scheme`].
+    pub fn color_scheme_resolved(
+        self,
+        system_dark: bool,
+        night_light: Option<&crate::nightlight::NightLightSettings>,
+    ) -> ColorScheme {
+        match self {
+            ThemePref::Schedule => {
+                let dark = night_light
+                    .map(crate::nightlight::theme_is_dark)
+                    .unwrap_or(system_dark);
+                if dark {
+                    ColorScheme::Dark
+                } else {
+                    ColorScheme::Light
+                }
+            }
+            _ => self.color_scheme(),
         }
     }
 }
@@ -66,6 +96,7 @@ impl std::fmt::Display for ThemePref {
             ThemePref::System => "system",
             ThemePref::Light => "light",
             ThemePref::Dark => "dark",
+            ThemePref::Schedule => "schedule",
         };
         f.write_str(text)
     }
@@ -79,6 +110,7 @@ impl std::str::FromStr for ThemePref {
             "system" | "" => Ok(ThemePref::System),
             "light" => Ok(ThemePref::Light),
             "dark" => Ok(ThemePref::Dark),
+            "schedule" => Ok(ThemePref::Schedule),
             _ => Err(()),
         }
     }
