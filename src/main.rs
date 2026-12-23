@@ -1712,8 +1712,10 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         });
         if display_core::desktop_chrome::tick_double_click(tracker, &probe, &mut s.dc_prev_down, t)
         {
+            log_info!("desktop-chrome: double-click on desktop, toggling icons");
             match display_core::desktop_chrome::toggle_desktop_icons() {
                 Ok(hidden) => {
+                    log_info!("desktop-chrome: toggled icons hidden={hidden}");
                     let mut st = settings::load().0;
                     let mut dc = st.desktop_chrome.take().unwrap_or_default();
                     dc.icons_hidden = hidden;
