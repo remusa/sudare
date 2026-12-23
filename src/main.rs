@@ -7963,7 +7963,8 @@ fn apply_scale_for(m: &display_core::MonitorInfo, arg: &str) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::{
-        confirm_step, discard_arrangement, draft_error, effective_rect, hotkey_bindings, parse_mode,
+        confirm_step, discard_arrangement, draft_error, effective_rect, hotkey_bindings,
+        registered_hotkey_bindings, parse_mode,
         staged_for,
         parse_positions, preview_boxes, reorder, scale_step_for, sort_audio_by_preference, tray_menu,
         tray_tooltip, State, PREVIEW_PAD,
@@ -8235,6 +8236,22 @@ mod tests {
         assert_eq!(b[0].1.key, display_core::ChordKey::F14);
         // The junk entry is dropped, so the working default stays in place.
         assert!(b.iter().all(|(n, _)| n != "gaming"));
+    }
+
+    #[test]
+    fn registered_hotkeys_include_user_and_night_light_bindings() {
+        let mut st = crate::settings::Settings::default();
+        st.hotkeys.insert("primary".into(), "ctrl+shift+alt+f14".into());
+        st.hotkeys.insert("gaming".into(), "ctrl+shift+alt+pgup".into());
+        st.hotkeys.insert("night-light-toggle".into(), "ctrl+shift+alt+pgdn".into());
+        let mut nl = crate::nightlight::NightLightSettings::default();
+        nl.hotkeys.insert("temp-up".into(), "ctrl+shift+alt+home".into());
+        st.night_light = Some(nl);
+        let b = registered_hotkey_bindings(&st);
+        assert!(b.iter().any(|(n, c)| n == "primary" && c.key == display_core::ChordKey::F14));
+        assert!(b.iter().any(|(n, _)| n == "gaming"));
+        assert!(b.iter().any(|(n, _)| n == "night-light-toggle"));
+        assert!(b.iter().any(|(n, _)| n == "night-light-temp-up"));
     }
 
     #[test]
