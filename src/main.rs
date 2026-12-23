@@ -200,13 +200,17 @@ struct State {
     /// Borderless settings mirrored from disk (`None` = feature off).
     borderless: Option<settings::BorderlessSettings>,
     /// Strip attempts per HWND, so a window that re-frames itself cannot spin.
-    border_retry: std::collections::HashMap<isize, u8>,
+    border_retry: std::collections::HashMap<isize, u32>,
     /// Top-level windows from the last refresh, for the rule picker.
     border_windows: Vec<display_core::window_style::WindowRef>,
     /// Open state of the add-rule window picker.
     border_window_select: rune_kit::SelectState,
     /// Feedback line for the Borderless settings block.
     border_msg: String,
+    /// Night light schedule editor memory: the manual times and the location
+    /// survive switching modes, so flipping Manual <-> Location keeps them.
+    nl_manual: (String, String),
+    nl_location: (f64, f64),
 }
 
 /// Something that can hurt (blank the screen, quit with a revert pending)
@@ -2071,6 +2075,19 @@ fn init() -> State {
             (name, rune_kit::ShortcutRecorderState::new(shortcut))
         })
         .collect();
+    // Schedule editor memory: whichever mode is active supplies its side,
+    // the other keeps its defaults until it is edited.
+    let (nl_manual, nl_location) = match settings.night_light.as_ref().map(|nl| &nl.schedule) {
+        Some(nightlight::Schedule::Manual { day_time, night_time }) => (
+            (day_time.clone(), night_time.clone()),
+            (35.68, 139.69),
+        ),
+        Some(nightlight::Schedule::Location { lat, lon }) => (
+            ("07:00".into(), "22:00".into()),
+            (*lat, *lon),
+        ),
+        None => (("07:00".into(), "22:00".into()), (35.68, 139.69)),
+    };
     State {
         mode: mode_summary(),
         changes: 0,
@@ -2134,6 +2151,8 @@ fn init() -> State {
         details_open: false,
         borderless: settings.borderless.clone(),
         border_retry: std::collections::HashMap::new(),
+        nl_manual,
+        nl_location,
         border_windows: display_core::window_style::enumerate_windows(),
         border_window_select: rune_kit::SelectState::default(),
         border_msg: String::new(),
@@ -2350,6 +2369,38 @@ fn border_target_rect(
     Some((r.x, r.y, r.width as i32, r.height as i32))
 }
 
+/// Fill rectangle for a borderless target: the requested monitor when it
+/// resolves, else the monitor under the window, else the primary one. A rule
+/// or toggle that asked for a resize must not silently fall back to
+/// strip-only because a display name did not match.
+fn border_fill_target(
+    monitors: &[display_core::MonitorInfo],
+    wanted: &str,
+    hwnd: isize,
+) -> Option<(i32, i32, i32, i32)> {
+    if let Some(r) = border_target_rect(monitors, wanted) {
+        return Some(r);
+    }
+    let under = display_core::window_style::window_rect(hwnd).and_then(|(x, y, w, h)| {
+        let (cx, cy) = (x + w / 2, y + h / 2);
+        monitors.iter().find(|m| {
+            m.rect
+                .map(|r| {
+                    cx >= r.x
+                        && cx < r.x + r.width as i32
+                        && cy >= r.y
+                        && cy < r.y + r.height as i32
+                })
+                .unwrap_or(false)
+        })
+    });
+    let m = under
+        .or_else(|| monitors.iter().find(|m| m.primary))
+        .or(monitors.first())?;
+    let r = m.rect?;
+    Some((r.x, r.y, r.width as i32, r.height as i32))
+}
+
 /// Toggle the active window's frame. The hotkey thread, the CLI and the tray
 /// all call this; Win32 style calls are process-external, so the only shared
 /// state is the saved-frame map.
@@ -2384,7 +2435,7 @@ fn borderless_toggle(settings: &settings::Settings) -> String {
         }
     } else {
         let target = if b.fill_display {
-            border_target_rect(&monitors(), &w.display)
+            border_fill_target(&monitors(), &w.display, w.hwnd)
         } else {
             None
         };
@@ -2421,14 +2472,21 @@ fn borderless_apply_rules(s: &mut State) {
         let Some(idx) = display_core::window_style::active_rule_index(&rules, &w) else {
             continue;
         };
-        let attempts = s.border_retry.entry(w.hwnd).or_insert(0);
-        if *attempts >= 3 {
+        let attempts = s.border_retry.entry(w.hwnd).or_insert(0u32);
+        *attempts = attempts.saturating_add(1);
+        // Every tick for the first tries, then every tenth: an app that
+        // re-adds its frame (Steam, Playnite) keeps being handled instead of
+        // being dropped after three attempts.
+        if *attempts > 3 && *attempts % 10 != 0 {
             continue;
         }
-        *attempts += 1;
         let rule = &rules[idx];
         let target = if rule.resize {
-            border_target_rect(&s.monitors, rule.display.as_deref().unwrap_or(&w.display))
+            border_fill_target(
+                &s.monitors,
+                rule.display.as_deref().unwrap_or(&w.display),
+                w.hwnd,
+            )
         } else {
             None
         };
@@ -2778,7 +2836,35 @@ fn nl_update(s: &mut State, f: impl FnOnce(&mut nightlight::NightLightSettings))
         .clone()
         .unwrap_or_else(nightlight::NightLightSettings::default);
     f(&mut nl);
+    // Remember both sides of the schedule editor, so switching between
+    // Manual and Location does not throw the other mode's values away.
+    match &nl.schedule {
+        nightlight::Schedule::Manual { day_time, night_time } => {
+            s.nl_manual = (day_time.clone(), night_time.clone())
+        }
+        nightlight::Schedule::Location { lat, lon } => s.nl_location = (*lat, *lon),
+    }
     nl_save(s, nl);
+}
+
+/// Step the manual day/night times. The edited pair is kept in the schedule
+/// editor's memory and selected as the active schedule, so a press always
+/// applies (stepping while Location was selected used to do nothing).
+fn nl_step_manual(s: &mut State, key: &str, sign: i32) {
+    let (mut day_time, mut night_time) = s.nl_manual.clone();
+    let field = if key == "day-time" {
+        &mut day_time
+    } else {
+        &mut night_time
+    };
+    let fallback = if key == "day-time" { 420.0 } else { 1320.0 };
+    let mins = nightlight::NightLightSettings::parse_hhmm(field).unwrap_or(fallback) as i64;
+    let next = (mins + sign as i64 * 15).rem_euclid(1440);
+    *field = format!("{:02}:{:02}", next / 60, next % 60);
+    s.nl_manual = (day_time.clone(), night_time.clone());
+    nl_update(s, |nl| {
+        nl.schedule = nightlight::Schedule::Manual { day_time, night_time }
+    });
 }
 
 /// One stepper press (sign +/-1) on a night-light field: temperatures step
@@ -2794,14 +2880,6 @@ fn nl_step(nl: &mut nightlight::NightLightSettings, key: &str, sign: i32) {
         "transition" => nl.transition_minutes = clamp(nl.transition_minutes as i64 + sign as i64 * 5, 0, 120) as i32,
         "offset" => nl.transition_offset_minutes = clamp(nl.transition_offset_minutes as i64 + sign as i64 * 15, -60, 60) as i32,
         "poll" => nl.gamma_poll_ms = clamp(nl.gamma_poll_ms as i64 + sign as i64 * 500, 0, 10000) as u32,
-        "day-time" | "night-time" => {
-            if let nightlight::Schedule::Manual { day_time, night_time } = &mut nl.schedule {
-                let field = if key == "day-time" { day_time } else { night_time };
-                let mins = nightlight::NightLightSettings::parse_hhmm(field).unwrap_or(420.0) as i64;
-                let next = (mins + sign as i64 * 15).rem_euclid(1440);
-                *field = format!("{:02}:{:02}", next / 60, next % 60);
-            }
-        }
         _ => {}
     }
 }
@@ -3422,6 +3500,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .key("theme-row")
         .gap(space::S2)
         .center_y()
+        .flex_wrap()
         .child(text("Theme").font(type_::LABEL).color(t.text))
         .child(
             rune_kit::SegmentedControl::new(
@@ -3430,6 +3509,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             )
             .key("theme-seg")
             .label("Theme")
+            .fit()
             .on_pick(|s: &mut State, index: usize, tx: &mut Tx| {
                 s.theme = theme::ThemePref::from_index(index);
                 save_settings(s);
@@ -4086,37 +4166,40 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .gap(space::S2)
                         .center_y()
                         .child(button(format!("nightlight-{key}-dec"), dec, t, move |s, _| {
-                            nl_update(s, |nl| nl_step(nl, key, -1))
+                            if key == "day-time" || key == "night-time" {
+                                nl_step_manual(s, key, -1)
+                            } else {
+                                nl_update(s, |nl| nl_step(nl, key, -1))
+                            }
                         }))
                         .child(text(shown).key(format!("nightlight-{key}")).font(type_::BODY).color(t.text))
                         .child(button(format!("nightlight-{key}-inc"), inc, t, move |s, _| {
-                            nl_update(s, |nl| nl_step(nl, key, 1))
+                            if key == "day-time" || key == "night-time" {
+                                nl_step_manual(s, key, 1)
+                            } else {
+                                nl_update(s, |nl| nl_step(nl, key, 1))
+                            }
                         })),
                 )
             };
-            let (day_time, night_time) = match &nl.schedule {
-                nightlight::Schedule::Manual { day_time, night_time } => {
-                    (day_time.clone(), night_time.clone())
-                }
-                nightlight::Schedule::Location { .. } => ("location".into(), "location".into()),
-            };
+            // The time rows are the manual schedule's editor: they show the
+            // remembered pair even while Location is active, and a step
+            // selects Manual so the edit always applies.
+            let (day_time, night_time) = s.nl_manual.clone();
             let mode_row = field(
                 "schedule",
                 &t,
                 row()
                     .gap(space::S2)
                     .child(button("nightlight-sched-manual", "Manual", t, |s, _| {
+                        let (day_time, night_time) = s.nl_manual.clone();
                         nl_update(s, |nl| {
-                            nl.schedule = nightlight::Schedule::Manual {
-                                day_time: "07:00".into(),
-                                night_time: "22:00".into(),
-                            }
+                            nl.schedule = nightlight::Schedule::Manual { day_time, night_time }
                         })
                     }))
                     .child(button("nightlight-sched-location", "Location", t, |s, _| {
-                        nl_update(s, |nl| {
-                            nl.schedule = nightlight::Schedule::Location { lat: 35.68, lon: 139.69 }
-                        })
+                        let (lat, lon) = s.nl_location;
+                        nl_update(s, |nl| nl.schedule = nightlight::Schedule::Location { lat, lon })
                     })),
             );
             let mode_bits = field(
@@ -4402,13 +4485,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // fields as the Night light section, compact and read through the same
     // updater (one settings block drives both).
     let theme_schedule_rows: Vec<El> = if s.theme == theme::ThemePref::Schedule && s.night_light.is_some() {
-        let nl = s.night_light.clone().unwrap();
-        let (day_time, night_time) = match &nl.schedule {
-            nightlight::Schedule::Manual { day_time, night_time } => {
-                (day_time.clone(), night_time.clone())
-            }
-            nightlight::Schedule::Location { .. } => ("location".into(), "location".into()),
-        };
+        let (day_time, night_time) = s.nl_manual.clone();
         vec![
             text("Theme schedule: day = light, night = dark (shared with Night light).")
                 .key("theme-schedule-note")
@@ -4437,7 +4514,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .gap(space::S2)
                     .center_y()
                     .child(button("theme-day-time-dec", "-", t, |s, _| {
-                        nl_update(s, |nl| nl_step(nl, "day-time", -1))
+                        nl_step_manual(s, "day-time", -1)
                     }))
                     .child(
                         text(format!("Day {day_time}"))
@@ -4446,7 +4523,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .color(t.text),
                     )
                     .child(button("theme-day-time-inc", "+", t, |s, _| {
-                        nl_update(s, |nl| nl_step(nl, "day-time", 1))
+                        nl_step_manual(s, "day-time", 1)
                     })),
             ),
             field(
@@ -4456,7 +4533,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .gap(space::S2)
                     .center_y()
                     .child(button("theme-night-time-dec", "-", t, |s, _| {
-                        nl_update(s, |nl| nl_step(nl, "night-time", -1))
+                        nl_step_manual(s, "night-time", -1)
                     }))
                     .child(
                         text(format!("Night {night_time}"))
@@ -4465,7 +4542,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .color(t.text),
                     )
                     .child(button("theme-night-time-inc", "+", t, |s, _| {
-                        nl_update(s, |nl| nl_step(nl, "night-time", 1))
+                        nl_step_manual(s, "night-time", 1)
                     })),
             ),
         ]
@@ -6757,6 +6834,8 @@ mod tests {
             border_windows: Vec::new(),
             border_window_select: rune_kit::SelectState::default(),
             border_msg: String::new(),
+            nl_manual: ("07:00".into(), "22:00".into()),
+            nl_location: (35.68, 139.69),
             audio_endpoints: Vec::new(),
             audio_default: None,
             confirm: None,

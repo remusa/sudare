@@ -1,6 +1,6 @@
 [package]
 name = "sudare"
-version = "0.59.0"
+version = "0.60.0"
 edition = "2024"
 license = "MIT"
 description = "Sudare — lightweight tray display utility (resolution/refresh/scale/HDR/DDC-CI). Clean-room rewrite; see PROVENANCE.md."

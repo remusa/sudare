@@ -414,6 +414,12 @@ mod win {
         unsafe { IsIconic(HWND(hwnd as *mut _)) }.as_bool()
     }
 
+    /// Outer rectangle of a window, `(x, y, width, height)`.
+    pub fn window_rect(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+        let r = rect_of(HWND(hwnd as *mut _))?;
+        Some((r.left, r.top, r.right - r.left, r.bottom - r.top))
+    }
+
     /// Default rule text for a match kind (the value the picker fills in).
     pub fn default_text(kind: MatchKind, window: &WindowRef) -> String {
         match kind {
@@ -427,7 +433,7 @@ mod win {
 #[cfg(windows)]
 pub use win::{
     active_window, default_text, enumerate_windows, is_borderless, is_minimized, record_style,
-    reframe, restore, strip,
+    reframe, restore, strip, window_rect,
 };
 
 /// No window styles to manage off Windows: the workspace still compiles and
@@ -465,6 +471,11 @@ pub fn record_style(_hwnd: isize) -> Option<Before> {
 #[cfg(not(windows))]
 pub fn is_borderless(_hwnd: isize) -> bool {
     false
+}
+
+#[cfg(not(windows))]
+pub fn window_rect(_hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    None
 }
 
 #[cfg(not(windows))]

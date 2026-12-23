@@ -174,6 +174,10 @@ impl NightLightSettings {
     /// ramps run linearly (K and %) across `transition_minutes` centred on
     /// each event. `transition_minutes = 0` steps at the event.
     pub fn phase(&self, now: f64, (day_event, night_event): (f64, f64)) -> Phase {
+        // A schedule that crosses midnight (night before day on the clock)
+        // is shifted onto one monotonic line; without this, everything after
+        // the day event read as night.
+        let (now, day_event, night_event) = ordered_events(now, (day_event, night_event));
         let t = self.transition_minutes.max(0) as f64;
         let (day_k, day_pct) = (self.day_temperature_k, self.day_brightness);
         let (night_k, night_pct) = (self.night_temperature_k, self.night_brightness);
@@ -204,6 +208,19 @@ impl NightLightSettings {
             }
         };
         Phase::new(kind, (day_k, day_pct), (night_k, night_pct))
+    }
+}
+
+/// Put an event pair in day-order for `now`: when the night event comes
+/// earlier on the clock than the day event (the schedule crosses midnight),
+/// both events and `now` shift by a day so the plateau logic sees one
+/// monotonic line.
+fn ordered_events(now: f64, (day_event, night_event): (f64, f64)) -> (f64, f64, f64) {
+    if night_event < day_event {
+        let now = if now < day_event { now + 1440.0 } else { now };
+        (now, day_event, night_event + 1440.0)
+    } else {
+        (now, day_event, night_event)
     }
 }
 
@@ -372,6 +389,19 @@ mod tests {
         nl.theme_switch_at = ThemeSwitchAt::End;
         assert!(theme_dark_at(&nl, 434.0, events), "end of rise still dark");
         assert!(!theme_dark_at(&nl, 436.0, events));
+    }
+
+    #[test]
+    fn phase_handles_a_night_that_crosses_midnight() {
+        // Day becomes light at 17:00, night falls at 08:00: night runs
+        // 08:00-17:00, day the rest of the clock.
+        let nl = NightLightSettings::default();
+        assert_eq!(nl.phase(600.0, (1020.0, 480.0)).kind, PhaseKind::Night);
+        assert_eq!(nl.phase(1050.0, (1020.0, 480.0)).kind, PhaseKind::Day);
+        assert_eq!(nl.phase(360.0, (1020.0, 480.0)).kind, PhaseKind::Day);
+        // The normal order is unchanged.
+        assert_eq!(nl.phase(600.0, (420.0, 1320.0)).kind, PhaseKind::Day);
+        assert_eq!(nl.phase(60.0, (420.0, 1320.0)).kind, PhaseKind::Night);
     }
 
     #[test]
