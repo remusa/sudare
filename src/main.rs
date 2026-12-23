@@ -107,8 +107,12 @@ struct State {
     /// Selected section tab (remembered while the window hides, not persisted).
     section: usize,
     monitors: Vec<display_core::MonitorInfo>,
-    /// Known displays that are software-detached (not in `monitors`).
+    /// Known displays that were detached (not attached ones).
     detached: Vec<display_core::KnownMonitor>,
+    /// Ticks left to re-read the monitor list after an attach/detach. Windows
+    /// can report the new topology a moment after SetDisplayConfig returns,
+    /// so one immediate reload is not enough.
+    pending_display_refresh: u8,
     /// Night light block from settings (None = feature untouched/off).
     night_light: Option<nightlight::NightLightSettings>,
     /// Last resolved darkness applied for a Schedule theme, for catch-up.
@@ -445,6 +449,8 @@ fn set_monitor_enabled(s: &mut State, stable_id: &str, enable: bool) {
         Ok(()) => {
             s.draft_pos.clear();
             reload_monitors_keep_selection(s);
+            // The display may not be enumerated yet; retry on the next ticks.
+            s.pending_display_refresh = 3;
             s.apply_msg = format!(
                 "{} {}",
                 if enable { "attached" } else { "detached" },
@@ -1766,6 +1772,11 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     }
     // Toast expiry first: it runs whether or not a profile apply is pending.
     let mut redraw = ddc_redraw;
+    if s.pending_display_refresh > 0 {
+        s.pending_display_refresh -= 1;
+        reload_monitors_keep_selection(s);
+        redraw = true;
+    }
     // Desktop chrome: double-click on the desktop toggles the icons. A 100 ms
     // tick while enabled catches a click edge quickly enough to feel native;
     // otherwise the poll loop is idle.
@@ -2317,6 +2328,7 @@ fn init() -> State {
         audio_sort: rune_kit::SortableState::default(),
         section: 0,
         detached: known_monitors().into_iter().filter(|k| !k.active).collect(),
+        pending_display_refresh: 0,
         night_light,
         theme_resolved_dark,
         pending_theme_dark,
@@ -8123,6 +8135,7 @@ mod tests {
             audio_sort: rune_kit::SortableState::default(),
             section: 0,
             detached: Vec::new(),
+            pending_display_refresh: 0,
             night_light: None,
             theme_resolved_dark: None,
             pending_theme_dark: None,
