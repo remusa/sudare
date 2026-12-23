@@ -203,6 +203,12 @@ struct State {
     borderless: Option<settings::BorderlessSettings>,
     /// Strip attempts per HWND, so a window that re-frames itself cannot spin.
     border_retry: std::collections::HashMap<isize, u32>,
+    /// Per-app display assignment settings.
+    app_display: Option<settings::AppDisplaySettings>,
+    /// (hwnd, monitor stable id) pairs already placed by a rule.
+    app_display_placed: std::collections::HashSet<(isize, String)>,
+    /// HWNDs belonging to this process, skipped by the watcher.
+    own_process_hwnds: std::collections::HashSet<isize>,
     /// Windows whose frame was stripped by a rule (not by the toggle), so a
     /// removed rule can restore exactly those and nothing else.
     border_rule_ids: std::collections::HashSet<isize>,
@@ -2155,6 +2161,9 @@ fn init() -> State {
         arrange_msg: String::new(),
         details_open: false,
         borderless: settings.borderless.clone(),
+        app_display: settings.app_display.clone(),
+        app_display_placed: std::collections::HashSet::new(),
+        own_process_hwnds: std::collections::HashSet::new(),
         border_retry: std::collections::HashMap::new(),
         border_rule_ids: std::collections::HashSet::new(),
         profile_hotkeys: std::collections::HashMap::new(),
@@ -6968,9 +6977,12 @@ mod tests {
             arrange_msg: String::new(),
             details_open: false,
             borderless: None,
+            app_display: None,
             border_retry: std::collections::HashMap::new(),
             border_rule_ids: std::collections::HashSet::new(),
             profile_hotkeys: std::collections::HashMap::new(),
+            app_display_placed: std::collections::HashSet::new(),
+            own_process_hwnds: std::collections::HashSet::new(),
             border_windows: Vec::new(),
             border_window_select: rune_kit::SelectState::default(),
             border_msg: String::new(),
