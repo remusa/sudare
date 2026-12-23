@@ -887,12 +887,19 @@ pub struct Chord {
     pub ctrl: bool,
     pub shift: bool,
     pub alt: bool,
+    /// Windows key ("super"/"meta" in the chord text).
+    pub win: bool,
     pub key: ChordKey,
 }
 
 impl std::fmt::Display for Chord {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (set, name) in [(self.ctrl, "ctrl"), (self.shift, "shift"), (self.alt, "alt")] {
+        for (set, name) in [
+            (self.ctrl, "ctrl"),
+            (self.shift, "shift"),
+            (self.alt, "alt"),
+            (self.win, "win"),
+        ] {
             if set {
                 write!(f, "{name}+")?;
             }
@@ -907,13 +914,14 @@ impl std::fmt::Display for Chord {
 /// Named keys only, so a chord can never be a bare printable key that would
 /// swallow typing.
 pub fn parse_chord(s: &str) -> Option<Chord> {
-    let mut chord = Chord { ctrl: false, shift: false, alt: false, key: ChordKey::F14 };
+    let mut chord = Chord { ctrl: false, shift: false, alt: false, win: false, key: ChordKey::F14 };
     let mut key = None;
     for part in s.trim().to_ascii_lowercase().split('+').map(str::trim) {
         match part {
             "ctrl" | "control" => chord.ctrl = true,
             "shift" => chord.shift = true,
             "alt" => chord.alt = true,
+            "win" | "super" | "meta" => chord.win = true,
             "pgup" | "pageup" => key = Some(ChordKey::PageUp),
             "pgdn" | "pagedown" => key = Some(ChordKey::PageDown),
             "home" => key = Some(ChordKey::Home),
@@ -923,7 +931,7 @@ pub fn parse_chord(s: &str) -> Option<Chord> {
         }
     }
     chord.key = key?;
-    if !(chord.ctrl || chord.shift || chord.alt) {
+    if !(chord.ctrl || chord.shift || chord.alt || chord.win) {
         return None;
     }
     Some(chord)
@@ -931,7 +939,7 @@ pub fn parse_chord(s: &str) -> Option<Chord> {
 
 /// Default profile chords.
 pub fn default_hotkeys() -> Vec<(String, Chord)> {
-    let c = |key| Chord { ctrl: true, shift: true, alt: true, key };
+    let c = |key| Chord { ctrl: true, shift: true, alt: true, win: false, key };
     vec![
         // Reserved app-level bindings only; profiles are user-defined and
         // each carries its own chord (see Settings.hotkeys keyed by name).
@@ -1856,8 +1864,11 @@ mod tests {
     #[test]
     fn chord_parsing_and_defaults() {
         let c = parse_chord("Ctrl+Shift+Alt+PgUp").expect("valid chord");
-        assert_eq!(c, Chord { ctrl: true, shift: true, alt: true, key: ChordKey::PageUp });
+        assert_eq!(c, Chord { ctrl: true, shift: true, alt: true, win: false, key: ChordKey::PageUp });
         assert_eq!(c.to_string(), "ctrl+shift+alt+pgup");
+        let w = parse_chord("ctrl+alt+win+pgup").expect("win chord");
+        assert!(w.win && w.ctrl && w.alt && !w.shift);
+        assert_eq!(w.to_string(), "ctrl+alt+win+pgup");
         // Bare keys would swallow typing; named keys only.
         assert!(parse_chord("pgup").is_none());
         assert!(parse_chord("ctrl+n").is_none());

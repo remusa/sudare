@@ -1443,7 +1443,12 @@ fn rune_shortcut(chord: &display_core::Chord) -> Option<rune::Shortcut> {
         ChordKey::F15 => "f15",
     };
     let mut text = String::new();
-    for (set, name) in [(chord.ctrl, "ctrl"), (chord.shift, "shift"), (chord.alt, "alt")] {
+    for (set, name) in [
+        (chord.ctrl, "ctrl"),
+        (chord.shift, "shift"),
+        (chord.alt, "alt"),
+        (chord.win, "win"),
+    ] {
         if set {
             text.push_str(name);
             text.push('+');

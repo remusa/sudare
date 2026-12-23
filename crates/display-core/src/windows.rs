@@ -1288,7 +1288,7 @@ pub fn spawn_hotkeys(
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
-            HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+            HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
             UnregisterHotKey,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -1308,6 +1308,9 @@ pub fn spawn_hotkeys(
             }
             if chord.alt {
                 mods |= MOD_ALT;
+            }
+            if chord.win {
+                mods |= MOD_WIN;
             }
             // SAFETY: None hwnd = post WM_HOTKEY to this thread's queue.
             let res = unsafe { RegisterHotKey(None, id, mods, chord.key.vk()) };
