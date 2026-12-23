@@ -4478,6 +4478,144 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             ],
         );
     let profiles_section = section("profiles", "Profiles", &t, profile_rows);
+    // Per-app display assignment block, under Settings.
+    let app_display_section = {
+        let ad = s.app_display.clone().unwrap_or_default();
+        let rule_rows: Vec<El> = ad
+            .rules
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let name = if r.monitor_name.is_empty() {
+                    r.monitor.clone()
+                } else {
+                    r.monitor_name.clone()
+                };
+                row()
+                    .key(format!("assign-rule-{i}"))
+                    .gap(space::S2)
+                    .center_y()
+                    .child(
+                        text(format!("{}{}", r.exe, if r.title_contains.is_empty() { String::new() } else { format!(" [{}]", r.title_contains) }))
+                            .key(format!("assign-rule-{i}-name"))
+                            .font(type_::BODY)
+                            .color(t.text)
+                            .wrap()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(text(name).key(format!("assign-rule-{i}-mon")).font(type_::LABEL).color(t.text_secondary))
+                    .child(text(r.placement.clone()).key(format!("assign-rule-{i}-place")).font(type_::LABEL).color(t.text_secondary))
+                    .child(button(format!("assign-rule-{i}-remove"), "Remove", t, move |s, _| {
+                        let mut st = settings::load().0;
+                        let mut ad = st.app_display.take().unwrap_or_default();
+                        if i < ad.rules.len() {
+                            ad.rules.remove(i);
+                        }
+                        st.app_display = Some(ad);
+                        let _ = settings::save(&st);
+                        s.app_display = settings::load().0.app_display;
+                    }))
+            })
+            .collect();
+        let monitors = s.monitors.clone();
+        let picker_options: Vec<String> = s
+            .border_windows
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let exe = w
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                format!("{}. {}", i + 1, if exe.is_empty() { "?" } else { exe.as_str() })
+            })
+            .collect();
+        let mon_options: Vec<String> = monitors
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                format!(
+                    "{}. {}",
+                    i + 1,
+                    if m.name.is_empty() { m.id.clone() } else { m.name.clone() }
+                )
+            })
+            .collect();
+        section(
+            "app-display",
+            "Per-app displays",
+            &t,
+            vec![
+                toggle("app-display-enabled", "Keep assigned apps on their displays", ad.enabled, t, &k, |s, _| {
+                    let mut st = settings::load().0;
+                    let mut ad = st.app_display.take().unwrap_or_default();
+                    ad.enabled = !ad.enabled;
+                    st.app_display = Some(ad);
+                    let _ = settings::save(&st);
+                    s.app_display = settings::load().0.app_display;
+                }),
+                text("Windows has no native app-to-monitor assignment; Sudare moves the window when the app opens.")
+                    .key("app-display-note")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .wrap(),
+                field(
+                    "assign-add",
+                    &t,
+                    rune_kit::Select::new("assign-add-select", &picker_options)
+                        .placeholder("add a rule from a window...")
+                        .width(280.0)
+                        .open_state(&s.border_window_select, |s: &mut State| &mut s.border_window_select)
+                        .on_choose(|s: &mut State, label: &str, _tx: &mut Tx| {
+                            let Some(idx) = label.split('.').next().and_then(|n| n.trim().parse::<usize>().ok()).and_then(|n| n.checked_sub(1)) else { return; };
+                            let Some(w) = s.border_windows.get(idx) else { return; };
+                            let exe = w.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            // pick the first monitor as the default target
+                            let mon = s.monitors.first();
+                            let Some(mon) = mon else { return; };
+                            let mut st = settings::load().0;
+                            let mut ad = st.app_display.take().unwrap_or_default();
+                            ad.enabled = true;
+                            ad.rules.retain(|r| !r.exe.eq_ignore_ascii_case(&exe));
+                            ad.rules.push(settings::AppDisplayRuleEntry {
+                                exe: exe.clone(),
+                                title_contains: String::new(),
+                                monitor: mon.stable_id.clone(),
+                                monitor_name: if mon.name.is_empty() { mon.id.clone() } else { mon.name.clone() },
+                                placement: "keep".into(),
+                                ignore: true,
+                            });
+                            st.app_display = Some(ad);
+                            let _ = settings::save(&st);
+                            s.app_display = settings::load().0.app_display;
+                            s.border_msg = format!("assigned {exe}");
+                        })
+                        .build(&k, &mut overlays),
+                ),
+                field(
+                    "assign-monitors",
+                    &t,
+                    text(if mon_options.is_empty() { "no monitors".into() } else { mon_options.join(", ") })
+                        .key("assign-monitors")
+                        .font(type_::BODY)
+                        .color(t.text_secondary)
+                        .wrap(),
+                ),
+            ]
+            .into_iter()
+            .chain(rule_rows)
+            .chain([text(s.border_msg.clone())
+                .key("assign-msg")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .role("status")
+                .live_region(rune::LiveRegion::Polite)
+                .wrap()])
+            .collect(),
+        )
+    };
     let hotkeys_section = 
             section("hotkeys", "Hotkeys", &t, chord_rows)
                 .child(
@@ -4897,6 +5035,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         // Settings: every preference, grouped by its own section heading.
         _ => shown.extend([
             hotkeys_section,
+            app_display_section,
             borderless_section,
             sleep_section,
             audio_section,
@@ -5489,6 +5628,37 @@ const SCENES: &[(&str, fn(&mut State))] = &[
             title: "Hades".into(),
             path: "C:\\Games\\Hades\\Hades.exe".into(),
             display: r"\.\DISPLAY1".into(),
+            borderless: false,
+        }];
+    }),
+    ("app-display", |s| {
+        s.section = 2;
+        s.app_display = Some(settings::AppDisplaySettings {
+            enabled: true,
+            rules: vec![
+                settings::AppDisplayRuleEntry {
+                    exe: "chrome.exe".into(),
+                    title_contains: "YouTube".into(),
+                    monitor: r"\\.\DISPLAY2".into(),
+                    monitor_name: "Odyssey G81SF".into(),
+                    placement: "fill".into(),
+                    ignore: true,
+                },
+                settings::AppDisplayRuleEntry {
+                    exe: "playnite.desktopapp.exe".into(),
+                    title_contains: String::new(),
+                    monitor: r"\\.\DISPLAY1".into(),
+                    monitor_name: "S90F".into(),
+                    placement: "keep".into(),
+                    ignore: true,
+                },
+            ],
+        });
+        s.border_windows = vec![display_core::window_style::WindowRef {
+            hwnd: 1,
+            title: "YouTube - Brave".into(),
+            path: "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe".into(),
+            display: r"\\.\DISPLAY1".into(),
             borderless: false,
         }];
     }),
