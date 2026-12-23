@@ -339,18 +339,12 @@ mod win {
         Ok(())
     }
 
-    /// Toggle the desktop icons: flip the shell's `fHideIcons` and also
-    /// show/hide the icon list so the change is immediate even if the shell
-    /// broadcasts asynchronously. Returns the resulting hidden state.
-    pub fn toggle_desktop_icons() -> Result<bool, String> {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            IsWindowVisible, SW_HIDE, SW_SHOW, ShowWindow,
-        };
-        let visible = match find_icon_list() {
-            Some(list) => unsafe { IsWindowVisible(list) }.as_bool(),
-            None => !shell_icons_hidden().ok_or("shell settings unavailable")?,
-        };
-        let hidden = visible;
+    /// Set the desktop icons hidden (`true`) or shown (`false`): flip the
+    /// shell's `fHideIcons` through the documented API and show/hide the icon
+    /// list so the change is immediate even if the shell broadcasts
+    /// asynchronously. Returns the hidden state.
+    pub fn set_desktop_icons(hidden: bool) -> Result<bool, String> {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindow};
         set_shell_icons_hidden(hidden)?;
         if let Some(list) = find_icon_list() {
             unsafe {
@@ -358,6 +352,12 @@ mod win {
             }
         }
         Ok(hidden)
+    }
+
+    /// Flip the icons from their live state.
+    pub fn toggle_desktop_icons() -> Result<bool, String> {
+        let current = icons_hidden().unwrap_or(false);
+        set_desktop_icons(!current)
     }
 
     /// Effective desktop-icons state: the icon list's visibility when the
@@ -419,7 +419,8 @@ mod win {
 
 #[cfg(windows)]
 pub use win::{
-    icons_hidden, probe, set_taskbar_autohide, taskbar_autohide, toggle_desktop_icons,
+    icons_hidden, probe, set_desktop_icons, set_taskbar_autohide, taskbar_autohide,
+    toggle_desktop_icons,
 };
 
 /// System double-click window in seconds (`GetDoubleClickTime`, 500 ms by
@@ -439,6 +440,11 @@ pub fn probe() -> DesktopProbe {
 
 #[cfg(not(windows))]
 pub fn toggle_desktop_icons() -> Result<bool, String> {
+    Err("desktop chrome is Windows-only".into())
+}
+
+#[cfg(not(windows))]
+pub fn set_desktop_icons(_hidden: bool) -> Result<bool, String> {
     Err("desktop chrome is Windows-only".into())
 }
 

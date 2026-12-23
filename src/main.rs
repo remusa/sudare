@@ -2842,10 +2842,7 @@ fn desktop_chrome_update(
 /// (the shell has only a toggle command). Returns the resulting hidden state.
 fn dc_set_icons(want: Option<bool>) -> Result<bool, String> {
     let live = display_core::desktop_chrome::icons_hidden().unwrap_or(false);
-    match want {
-        Some(b) if b == live => Ok(live),
-        _ => display_core::desktop_chrome::toggle_desktop_icons(),
-    }
+    display_core::desktop_chrome::set_desktop_icons(want.unwrap_or(!live))
 }
 
 /// Parse an on/off/toggle argument against the current state.
