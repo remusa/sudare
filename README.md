@@ -27,6 +27,7 @@ light.
 - [x] Live scale change (DisplayConfig SET_DPI_SCALE, no sign-in) and rotation (0/90/180/270) from the monitor dialog and CLI
 - [x] Borderless windows: hotkey toggle, per-app rules applied automatically, Settings block and `sudare borderless` CLI
 - [x] Per-app display assignment: rules by exe and title hint move a window to a monitor by stable id, with a Settings block and `sudare assign` CLI
+- [x] Desktop chrome: double-click the desktop to hide/show icons, auto-hide taskbar (`sudare desktop-chrome` CLI)
 - [x] Sleep display: tray item, reserved hotkey, `sudare sleep-display` and the stdin command
 - [x] More DDC/CI controls: volume write, input source, color temperature, power state reads (capability-gated)
 - [x] Audio output per profile (endpoint id, applied after the displays, verified with rollback)

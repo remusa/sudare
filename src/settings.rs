@@ -64,6 +64,8 @@ pub struct Inner {
     pub borderless: Option<BorderlessSettings>,
     // Sudare-only: per-app display assignment; absent = off.
     pub app_display: Option<AppDisplaySettings>,
+    // Sudare-only: desktop chrome (desktop double-click icons, auto-hide taskbar).
+    pub desktop_chrome: Option<DesktopChromeSettings>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -105,6 +107,8 @@ pub struct Settings {
     pub borderless: Option<BorderlessSettings>,
     /// Per-app display assignment; `None` = feature off (old settings files).
     pub app_display: Option<AppDisplaySettings>,
+    /// Desktop chrome; `None` = feature off (old settings files).
+    pub desktop_chrome: Option<DesktopChromeSettings>,
 }
 
 /// One "always borderless" rule as persisted. `display-core` has no serde of
@@ -147,6 +151,20 @@ impl BorderRuleEntry {
 /// Per-app display assignment: windows matched by exe (and title hint) are
 /// moved to a monitor identified by its stable id. Lives outside profiles, so
 /// a profile swap does not detach an app from the display it was pinned to.
+/// Desktop chrome: double-click the desktop to hide/show its icons, and an
+/// auto-hide taskbar (Windows reveals it on hover itself).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DesktopChromeSettings {
+    pub enabled: bool,
+    /// Double-click on the desktop toggles the icon visibility.
+    pub double_click_icons: bool,
+    /// Last state we applied, restored on launch.
+    pub icons_hidden: bool,
+    /// Auto-hide taskbar requested.
+    pub taskbar_autohide: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppDisplaySettings {
@@ -388,6 +406,7 @@ fn parse(text: &str) -> Option<Settings> {
         night_light: file.settings.night_light,
         borderless: file.settings.borderless,
         app_display: file.settings.app_display,
+        desktop_chrome: file.settings.desktop_chrome,
     })
 }
 
@@ -439,6 +458,8 @@ fn save_to(path: &std::path::Path, settings: &Settings) -> std::io::Result<()> {
             window: settings.window,
             night_light: settings.night_light.clone(),
             borderless: settings.borderless.clone(),
+            app_display: settings.app_display.clone(),
+            desktop_chrome: settings.desktop_chrome.clone(),
             ..Default::default()
         },
     };

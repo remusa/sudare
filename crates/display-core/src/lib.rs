@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 pub mod arrangement;
 pub mod gamma;
+pub mod desktop_chrome;
 pub mod window_place;
 pub mod window_style;
 

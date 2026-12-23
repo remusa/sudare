@@ -1,6 +1,13 @@
 # Desktop double-click hides icons; taskbar reveals on hover
 
-Status: plan, 2026-12-23. Not implemented.
+Status: phases 1-5 implemented 2026-12-23 (0.68.0): display-core
+`desktop_chrome` (class predicates, ClickTracker, edge math, reveal strip,
+DesktopProbe/tick_double_click + Win32 HideIcons toggle, AppBar auto-hide,
+desktop probe; 6 unit tests), settings block `desktopChrome`, CLI/stdin/doctor
+`desktop-chrome`, poll watcher at 100 ms, Settings "Desktop" section and the
+`desktop-chrome` scene (snap-all 26 PNGs). Phase 6 hardware check remains.
+Also fixed: `settings::save` had stopped writing `appDisplay`, so app-display
+rules are now persisted.
 Requested: AutoHotkey-style behaviours built into Sudare (no AHK dependency):
 - Double-click on an empty spot of the desktop hides/shows the desktop icons
   (works on a single monitor and per-monitor).

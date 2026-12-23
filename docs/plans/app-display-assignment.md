@@ -1,9 +1,11 @@
 # Assign applications to a display (per-app monitor pinning)
 
 Status: phases 1-5 done 2026-12-23 (0.65.0-0.66.0): settings block,
-CLI (`sudare assign ...`), doctor lines, poll watcher, Settings block, the
-`app-display` scene and snap-all (24 PNGs). Phase 6 (hardware check on apollo)
-remains.
+CLI (`sudare assign ...`), doctor lines, Settings block, the `app-display`
+scene and snap-all. Phase 4's poll watcher (`app_display_apply_rules`) landed
+in 0.68.0 (the earlier commit message claimed it but the function was never
+written; also `settings::save` had stopped writing `appDisplay`). Phase 6
+hardware check on apollo follows.
 Requested as feature 4: "Assign applications to a display by monitor ID, so even
 switching main display keeps assigned apps on their monitors."
 

@@ -210,6 +210,14 @@ struct State {
     border_retry: std::collections::HashMap<isize, u32>,
     /// Per-app display assignment settings.
     app_display: Option<settings::AppDisplaySettings>,
+    /// Desktop chrome settings (desktop double-click icons, auto-hide taskbar).
+    desktop_chrome: Option<settings::DesktopChromeSettings>,
+    /// Double-click detector for the desktop icons toggle.
+    dc_tracker: Option<display_core::desktop_chrome::ClickTracker>,
+    /// Last left-button state for the desktop double-click edge detector.
+    dc_prev_down: bool,
+    /// Status line of the Desktop settings block.
+    dc_msg: String,
     /// A profile apply is running on a worker thread (UI stays responsive).
     profile_busy: bool,
     /// (hwnd, monitor stable id) pairs already placed by a rule.
@@ -1659,10 +1667,19 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // picker needs a fresh window list, so both keep a 1 s tick (the poll loop
     // is otherwise idle between events). The block is re-read from disk here,
     // so the Settings UI and hand edits both take effect without a restart.
-    if s.borderless.as_ref().map(|b| b.enabled).unwrap_or(false) || s.section == 2 {
+    let dc_enabled = s
+        .desktop_chrome
+        .as_ref()
+        .map(|d| d.enabled)
+        .unwrap_or(false);
+    if s.borderless.as_ref().map(|b| b.enabled).unwrap_or(false)
+        || s.section == 2
+        || dc_enabled
+    {
         // Fixture scenes set the block themselves: do not overwrite them.
         if !fixture_enabled() {
             s.borderless = settings::load().0.borderless;
+            s.desktop_chrome = settings::load().0.desktop_chrome;
         }
         if s.borderless.as_ref().map(|b| b.enabled).unwrap_or(false) {
             borderless_apply_rules(s);
@@ -1674,6 +1691,51 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     }
     // Toast expiry first: it runs whether or not a profile apply is pending.
     let mut redraw = ddc_redraw;
+    // Per-app display assignment: re-read the block and move matching windows
+    // (the same 1 s tick as borderless).
+    if !fixture_enabled() && s.app_display.as_ref().map(|a| a.enabled).unwrap_or(false) {
+        s.app_display = settings::load().0.app_display;
+        app_display_apply_rules(s);
+        tx.wake_after(std::time::Duration::from_secs(1));
+    }
+    // Desktop chrome: double-click on the desktop toggles the icons. A 100 ms
+    // tick while enabled catches a click edge quickly enough to feel native;
+    // otherwise the poll loop is idle.
+    if !fixture_enabled()
+        && s.desktop_chrome
+            .as_ref()
+            .map(|d| d.enabled && d.double_click_icons)
+            .unwrap_or(false)
+    {
+        let probe = display_core::desktop_chrome::probe();
+        let tracker = s.dc_tracker.get_or_insert_with(|| {
+            display_core::desktop_chrome::ClickTracker::new(
+                display_core::desktop_chrome::double_click_secs(),
+                4,
+            )
+        });
+        if display_core::desktop_chrome::tick_double_click(tracker, &probe, &mut s.dc_prev_down, t)
+        {
+            match display_core::desktop_chrome::toggle_desktop_icons() {
+                Ok(hidden) => {
+                    let mut st = settings::load().0;
+                    let mut dc = st.desktop_chrome.take().unwrap_or_default();
+                    dc.icons_hidden = hidden;
+                    st.desktop_chrome = Some(dc.clone());
+                    let _ = settings::save(&st);
+                    s.desktop_chrome = Some(dc);
+                    s.dc_msg = format!(
+                        "desktop icons {}",
+                        if hidden { "hidden" } else { "shown" }
+                    );
+                    s.apply_msg = s.dc_msg.clone();
+                    redraw = true;
+                }
+                Err(e) => s.dc_msg = format!("toggle icons: {e}"),
+            }
+        }
+        tx.wake_after(std::time::Duration::from_millis(100));
+    }
     if let Some(toast) = &mut s.toast {
         match toast.until {
             // Armed lazily: the creator scheduled the wake, not the clock.
@@ -2209,6 +2271,10 @@ fn init() -> State {
         details_open: false,
         borderless: settings.borderless.clone(),
         app_display: settings.app_display.clone(),
+        desktop_chrome: settings.desktop_chrome.clone(),
+        dc_tracker: None,
+        dc_prev_down: false,
+        dc_msg: String::new(),
         profile_busy: false,
         app_display_placed: std::collections::HashSet::new(),
         own_process_hwnds: std::collections::HashSet::new(),
@@ -2523,6 +2589,72 @@ fn borderless_toggle(settings: &settings::Settings) -> String {
     msg
 }
 
+/// Move matching windows onto their assigned monitor (per-app display
+/// assignment). One-shot per (hwnd, monitor): once a window is placed it is
+/// left alone until it closes, so a user drag is never fought. Windows that
+/// are already on the target monitor are recorded without a move.
+fn app_display_apply_rules(s: &mut State) {
+    let Some(ad) = s.app_display.clone() else { return };
+    if !ad.enabled {
+        return;
+    }
+    let rules = ad.rules();
+    if rules.is_empty() {
+        return;
+    }
+    let windows = display_core::window_style::enumerate_windows();
+    let live: std::collections::HashSet<isize> = windows.iter().map(|w| w.hwnd).collect();
+    for w in windows {
+        if display_core::window_style::is_minimized(w.hwnd) {
+            continue;
+        }
+        let Some(exe) = display_core::window_place::process_name(w.hwnd) else {
+            continue;
+        };
+        let Some(rule) = display_core::window_place::active_rule(&rules, &exe, &w.title) else {
+            continue;
+        };
+        let key = (w.hwnd, rule.monitor.clone());
+        if s.app_display_placed.contains(&key) {
+            continue;
+        }
+        // A detached target (or one the rules do not know) leaves the window
+        // where Windows put it; the rule becomes live when it reattaches.
+        let Some(target) = display_core::resolve_monitor(&s.monitors, &rule.monitor) else {
+            continue;
+        };
+        let current = display_core::window_place::gdi_name_under(w.hwnd)
+            .and_then(|gdi| s.monitors.iter().find(|m| m.id == gdi).map(|m| m.stable_id.clone()));
+        if current.as_deref() == Some(rule.monitor.as_str()) {
+            s.app_display_placed.insert(key);
+            continue;
+        }
+        let work = display_core::window_place::work_rect_of_device(&target.id)
+            .or_else(|| target.rect.map(|r| (r.x, r.y, r.width as i32, r.height as i32)));
+        let Some(work) = work else { continue };
+        let rect = display_core::window_place::rect(w.hwnd).unwrap_or(work);
+        let Some(dest) =
+            display_core::window_place::target_rect(work, rect, rule.placement)
+        else {
+            continue;
+        };
+        match display_core::window_place::move_window(w.hwnd, dest, rule.placement) {
+            Ok(()) => {
+                let label = if rule.monitor_name.is_empty() {
+                    rule.monitor.clone()
+                } else {
+                    rule.monitor_name.clone()
+                };
+                log_info!("app-display: moved {exe} ({:?}) to {label}", w.title);
+                s.apply_msg = format!("moved {exe} to {label}");
+                s.app_display_placed.insert(key);
+            }
+            Err(e) => log_warn!("app-display {exe}: {e}"),
+        }
+    }
+    s.app_display_placed.retain(|(h, _)| live.contains(h));
+}
+
 /// Undo every frame the rules stripped: restore the saved style and rect and
 /// forget the window. Used when a rule is removed, or the feature is turned
 /// off, so a window does not stay borderless with nothing left to explain it.
@@ -2659,10 +2791,107 @@ fn borderless_by_query(query: &str, want: bool) -> Result<String, String> {
     Ok(msg)
 }
 
+/// Update the desktop-chrome block on disk and mirror it into the UI.
+fn desktop_chrome_update(
+    s: &mut State,
+    f: impl FnOnce(&mut settings::DesktopChromeSettings),
+) {
+    let mut st = settings::load().0;
+    let mut dc = st.desktop_chrome.take().unwrap_or_default();
+    f(&mut dc);
+    st.desktop_chrome = Some(dc.clone());
+    if let Err(e) = settings::save(&st) {
+        log_error!("saving desktop chrome: {e}");
+        s.dc_msg = format!("saving: {e}");
+        return;
+    }
+    s.desktop_chrome = Some(dc);
+}
+
+/// Force desktop icons to `want` by toggling when the live state differs
+/// (the shell has only a toggle command). Returns the resulting hidden state.
+fn dc_set_icons(want: Option<bool>) -> Result<bool, String> {
+    let live = display_core::desktop_chrome::icons_hidden().unwrap_or(false);
+    match want {
+        Some(b) if b == live => Ok(live),
+        _ => display_core::desktop_chrome::toggle_desktop_icons(),
+    }
+}
+
+/// Parse an on/off/toggle argument against the current state.
+fn dc_parse_switch(arg: Option<&str>, current: bool) -> Result<bool, String> {
+    match arg.map(|a| a.to_ascii_lowercase()).as_deref() {
+        Some("on") => Ok(true),
+        Some("off") => Ok(false),
+        Some("toggle") => Ok(!current),
+        _ => Err("expected on|off|toggle".into()),
+    }
+}
+
+/// `sudare desktop-chrome ...`. The watcher runs only inside the tray process;
+/// the CLI applies the shell state itself and persists the same settings.
+fn run_desktop_chrome_cli(args: &[String]) -> Result<(), String> {
+    let mut st = settings::load().0;
+    let cmd = args.first().map(String::as_str).unwrap_or("status");
+    if cmd == "status" || cmd == "--json" {
+        let dc = st.desktop_chrome.clone().unwrap_or_default();
+        let icons_live = display_core::desktop_chrome::icons_hidden();
+        let autohide_live = display_core::desktop_chrome::taskbar_autohide();
+        if args.iter().any(|a| a == "--json") {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "enabled": dc.enabled,
+                    "doubleClickIcons": dc.double_click_icons,
+                    "iconsHidden": icons_live.or(Some(dc.icons_hidden)),
+                    "taskbarAutohide": autohide_live || dc.taskbar_autohide,
+                }))
+                .unwrap_or_default()
+            );
+        } else {
+            println!("enabled: {}", dc.enabled);
+            println!("double-click icons: {}", dc.double_click_icons);
+            println!(
+                "desktop icons: {}",
+                match icons_live {
+                    Some(true) => "hidden",
+                    Some(false) => "shown",
+                    None => "unknown",
+                }
+            );
+            println!("taskbar auto-hide: {}", autohide_live);
+        }
+        return Ok(());
+    }
+    let dc = st.desktop_chrome.take().unwrap_or_default();
+    let mut dc = dc;
+    match cmd {
+        "icons" => {
+            let want = dc_parse_switch(args.get(1).map(String::as_str), dc.icons_hidden)?;
+            let hidden = dc_set_icons(Some(want))?;
+            dc.icons_hidden = hidden;
+            dc.enabled = true;
+            st.desktop_chrome = Some(dc);
+            settings::save(&st).map_err(|e| e.to_string())?;
+            println!("desktop icons {}", if hidden { "hidden" } else { "shown" });
+        }
+        "taskbar-autohide" => {
+            let want = dc_parse_switch(args.get(1).map(String::as_str), dc.taskbar_autohide)?;
+            let now = display_core::desktop_chrome::set_taskbar_autohide(want)?;
+            dc.taskbar_autohide = now;
+            dc.enabled = true;
+            st.desktop_chrome = Some(dc);
+            settings::save(&st).map_err(|e| e.to_string())?;
+            println!("taskbar auto-hide {}", if now { "on" } else { "off" });
+        }
+        other => return Err(format!("unknown desktop-chrome command {other:?}")),
+    }
+    Ok(())
+}
+
 /// `sudare assign ...`.
 fn run_assign_cli(args: &[String]) -> Result<(), String> {
-    use settings::AppDisplayRuleEntry;
-    if args.is_empty() || args[0] == "list" {
+        if args.is_empty() || args[0] == "list" {
         let (st, _) = settings::load();
         let ad = st.app_display.unwrap_or_default();
         println!("enabled: {}", ad.enabled);
@@ -4664,6 +4893,101 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .collect(),
         )
     };
+    // Desktop chrome: double-click on the desktop toggles the icons, and the
+    // taskbar can be put into auto-hide (Windows then reveals it on hover).
+    let desktop_section = {
+        let dc = s.desktop_chrome.clone().unwrap_or_default();
+        let icons_hidden = display_core::desktop_chrome::icons_hidden().unwrap_or(dc.icons_hidden);
+        section(
+            "desktop-chrome",
+            "Desktop",
+            &t,
+            vec![
+                toggle("dc-enabled", "Enable", dc.enabled, t, &k, |s, _| {
+                    desktop_chrome_update(s, |dc| dc.enabled = !dc.enabled)
+                }),
+                toggle(
+                    "dc-doubleclick",
+                    "Double-click desktop hides icons",
+                    dc.double_click_icons,
+                    t,
+                    &k,
+                    |s, tx| {
+                        desktop_chrome_update(s, |dc| {
+                            dc.double_click_icons = !dc.double_click_icons;
+                            if dc.double_click_icons {
+                                dc.enabled = true;
+                            }
+                        });
+                        tx.wake_after(std::time::Duration::from_millis(100));
+                        s.dc_msg = if s
+                            .desktop_chrome
+                            .as_ref()
+                            .map(|d| d.double_click_icons)
+                            .unwrap_or(false)
+                        {
+                            "desktop double-click enabled".into()
+                        } else {
+                            "desktop double-click disabled".into()
+                        };
+                    },
+                ),
+                toggle(
+                    "dc-autohide",
+                    "Auto-hide taskbar",
+                    if fixture_enabled() {
+                        dc.taskbar_autohide
+                    } else {
+                        display_core::desktop_chrome::taskbar_autohide()
+                    },
+                    t,
+                    &k,
+                    |s, _| {
+                        let want = !s
+                            .desktop_chrome
+                            .as_ref()
+                            .map(|d| d.taskbar_autohide)
+                            .unwrap_or(false);
+                        if fixture_enabled() {
+                            desktop_chrome_update(s, |dc| {
+                                dc.taskbar_autohide = want;
+                                dc.enabled = true;
+                            });
+                            s.dc_msg = format!("taskbar auto-hide {}", if want { "on" } else { "off" });
+                            return;
+                        }
+                        match display_core::desktop_chrome::set_taskbar_autohide(want) {
+                            Ok(now) => {
+                                desktop_chrome_update(s, |dc| {
+                                    dc.taskbar_autohide = now;
+                                    dc.enabled = true;
+                                });
+                                s.dc_msg = format!(
+                                    "taskbar auto-hide {}",
+                                    if now { "on" } else { "off" }
+                                );
+                            }
+                            Err(e) => s.dc_msg = format!("taskbar: {e}"),
+                        }
+                    },
+                ),
+                text(format!(
+                    "desktop icons: {}",
+                    if icons_hidden { "hidden" } else { "shown" }
+                ))
+                .key("dc-icons-state")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+                text(s.dc_msg.clone())
+                    .key("dc-msg")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .role("status")
+                    .live_region(rune::LiveRegion::Polite)
+                    .wrap(),
+            ],
+        )
+    };
     let hotkeys_section = 
             section("hotkeys", "Hotkeys", &t, chord_rows)
                 .child(
@@ -5085,6 +5409,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             hotkeys_section,
             app_display_section,
             borderless_section,
+            desktop_section,
             sleep_section,
             audio_section,
             appearance_section,
@@ -5710,6 +6035,16 @@ const SCENES: &[(&str, fn(&mut State))] = &[
             borderless: false,
         }];
     }),
+    ("desktop-chrome", |s| {
+        s.section = 2;
+        s.desktop_chrome = Some(settings::DesktopChromeSettings {
+            enabled: true,
+            double_click_icons: true,
+            icons_hidden: true,
+            taskbar_autohide: true,
+        });
+        s.dc_msg = "desktop icons hidden".into();
+    }),
     ("theme-schedule", |s| {
         s.section = 2;
         s.theme = theme::ThemePref::Schedule;
@@ -5829,6 +6164,18 @@ fn run_doctor() {
     match &st.borderless {
         Some(b) => {
             println!("borderless: on rules={}", b.rules.len());
+    match &st.desktop_chrome {
+        Some(dc) if dc.enabled => {
+            println!(
+                "desktop chrome: on (doubleClickIcons={}, taskbarAutohide={})",
+                dc.double_click_icons, dc.taskbar_autohide
+            );
+            if let Some(hidden) = display_core::desktop_chrome::icons_hidden() {
+                println!("desktop icons: {}", if hidden { "hidden" } else { "shown" });
+            }
+        }
+        _ => println!("desktop chrome: off"),
+    }
     match &st.app_display {
         Some(ad) if ad.enabled => {
             println!("app-display: on rules={}", ad.rules.len());
@@ -6183,6 +6530,15 @@ fn main() {
         return;
     }
 
+    // `sudare desktop-chrome [status|--json|icons on|off|toggle|taskbar-autohide on|off|toggle]`.
+    if args.first().map(String::as_str) == Some("desktop-chrome") {
+        if let Err(e) = run_desktop_chrome_cli(&args[1..]) {
+            eprintln!("sudare: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // `sudare sleep-display`: turn the displays off (any input wakes them).
     if args.first().map(String::as_str) == Some("sleep-display") {
         match display_core::gamma::sleep_display() {
@@ -6502,6 +6858,22 @@ fn main() {
                 }
                 "sleep-display" | "sleep display" => {
                     eprintln!("sudare: {}", sleep_display_msg());
+                }
+                other if other == "desktop-chrome" => {
+                    if let Err(e) = run_desktop_chrome_cli(&[]) {
+                        eprintln!("sudare: {e}");
+                    }
+                }
+                other if other.starts_with("desktop-chrome ") => {
+                    let parts: Vec<String> = other
+                        .strip_prefix("desktop-chrome ")
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .map(str::to_string)
+                        .collect();
+                    if let Err(e) = run_desktop_chrome_cli(&parts) {
+                        eprintln!("sudare: {e}");
+                    }
                 }
                 "assign" => {
                     eprintln!("sudare: assign is CLI-only; use `sudare assign ...`");
@@ -7302,6 +7674,10 @@ mod tests {
             details_open: false,
             borderless: None,
             app_display: None,
+            desktop_chrome: None,
+            dc_tracker: None,
+            dc_prev_down: false,
+            dc_msg: String::new(),
             profile_busy: false,
             border_retry: std::collections::HashMap::new(),
             border_rule_ids: std::collections::HashSet::new(),

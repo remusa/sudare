@@ -114,18 +114,17 @@ pub fn target_rect(
     match placement {
         Placement::Fill | Placement::Maximize => Some(work),
         Placement::Keep => {
-            let (_, _, width, height) = window;
+            let (x, y, width, height) = window;
             if width <= 0 || height <= 0 {
                 return None;
             }
             let width = width.min(ww);
             let height = height.min(wh);
-            Some((
-                wx + ((ww - width) / 2).max(0),
-                wy + ((wh - height) / 2).max(0),
-                width,
-                height,
-            ))
+            // Keep the position where the app put it, slid inside the target
+            // work area so the titlebar stays reachable.
+            let x = x.clamp(wx, wx + ww - width);
+            let y = y.clamp(wy, wy + wh - height);
+            Some((x, y, width, height))
         }
     }
 }
@@ -176,6 +175,82 @@ mod win {
         }
     }
 
+    /// Image name of the process owning `hwnd` (e.g. `playnite.desktopapp.exe`),
+    /// or `None` for an elevated window we cannot query.
+    pub fn process_name(hwnd: isize) -> Option<String> {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid)) };
+        if pid == 0 {
+            return None;
+        }
+        let process =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = unsafe {
+            QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                windows::core::PWSTR::from_raw(buf.as_mut_ptr()),
+                &mut len,
+            )
+        }
+        .is_ok();
+        let _ = unsafe { CloseHandle(process) };
+        if !ok {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        path.rsplit(['\\', '/']).next().map(str::to_string)
+    }
+
+    /// Work area of a specific monitor by its GDI device name (`\\.\DISPLAY2`),
+    /// so the watcher can place onto a monitor the window is not currently on.
+    pub fn work_rect_of_device(device: &str) -> Option<(i32, i32, i32, i32)> {
+        use windows::Win32::Foundation::{LPARAM, RECT};
+        use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
+        use windows::core::BOOL;
+        struct Search<'a> {
+            device: &'a str,
+            found: Option<(i32, i32, i32, i32)>,
+        }
+        unsafe extern "system" fn cb(
+            mon: HMONITOR,
+            _hdc: HDC,
+            _clip: *mut RECT,
+            lparam: LPARAM,
+        ) -> windows::core::BOOL {
+            let search = &mut *(lparam.0 as *mut Search);
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(mon, &mut info.monitorInfo as *mut _ as *mut MONITORINFO).as_bool() {
+                let name = String::from_utf16_lossy(&info.szDevice);
+                let name = name.trim_end_matches('\0');
+                if name.eq_ignore_ascii_case(search.device) {
+                    let r = info.monitorInfo.rcWork;
+                    search.found = Some((r.left, r.top, r.right - r.left, r.bottom - r.top));
+                }
+            }
+            windows::core::BOOL(1)
+        }
+        let mut search = Search { device, found: None };
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                None,
+                None,
+                Some(cb),
+                LPARAM(&mut search as *mut Search as isize),
+            );
+        }
+        search.found
+    }
+
     /// Move/resize `hwnd` to `rect` without activating it, then maximize it
     /// for `Placement::Maximize`.
     pub fn move_window(
@@ -213,7 +288,9 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{gdi_name_under, move_window, rect, work_rect_under};
+pub use win::{
+    gdi_name_under, move_window, process_name, rect, work_rect_of_device, work_rect_under,
+};
 
 #[cfg(not(windows))]
 pub fn work_rect_under(_hwnd: isize) -> Option<(i32, i32, i32, i32)> {
@@ -237,6 +314,16 @@ pub fn move_window(
     _placement: Placement,
 ) -> Result<(), String> {
     Err("windows only".into())
+}
+
+#[cfg(not(windows))]
+pub fn process_name(_hwnd: isize) -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn work_rect_of_device(_device: &str) -> Option<(i32, i32, i32, i32)> {
+    None
 }
 
 #[cfg(test)]
@@ -299,10 +386,15 @@ mod tests {
         // Fill and maximize take the work area as-is.
         assert_eq!(target_rect(work, (100, 100, 800, 600), Placement::Fill), Some(work));
         assert_eq!(target_rect(work, (100, 100, 800, 600), Placement::Maximize), Some(work));
-        // Keep preserves the size and centres it in the work area.
+        // Keep preserves the size and slides the window inside the work area.
         assert_eq!(
             target_rect(work, (5000, -200, 800, 600), Placement::Keep),
-            Some((880, 400, 800, 600))
+            Some((1760, 0, 800, 600))
+        );
+        // An in-bounds window keeps its exact position.
+        assert_eq!(
+            target_rect(work, (300, 200, 800, 600), Placement::Keep),
+            Some((300, 200, 800, 600))
         );
         // A window larger than the display shrinks to it.
         assert_eq!(
