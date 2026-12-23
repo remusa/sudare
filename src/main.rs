@@ -450,7 +450,7 @@ fn set_monitor_enabled(s: &mut State, stable_id: &str, enable: bool) {
             s.draft_pos.clear();
             reload_monitors_keep_selection(s);
             // The display may not be enumerated yet; retry on the next ticks.
-            s.pending_display_refresh = 3;
+            s.pending_display_refresh = 6;
             s.apply_msg = format!(
                 "{} {}",
                 if enable { "attached" } else { "detached" },
@@ -1774,8 +1774,13 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     let mut redraw = ddc_redraw;
     if s.pending_display_refresh > 0 {
         s.pending_display_refresh -= 1;
-        reload_monitors_keep_selection(s);
-        redraw = true;
+        // One delayed reload, not one per tick: Windows needs a few seconds
+        // before the calling process's display enumeration sees its own
+        // SetDisplayConfig change.
+        if s.pending_display_refresh == 0 {
+            reload_monitors_keep_selection(s);
+            redraw = true;
+        }
     }
     // Desktop chrome: double-click on the desktop toggles the icons. A 100 ms
     // tick while enabled catches a click edge quickly enough to feel native;
