@@ -201,6 +201,9 @@ struct State {
     borderless: Option<settings::BorderlessSettings>,
     /// Strip attempts per HWND, so a window that re-frames itself cannot spin.
     border_retry: std::collections::HashMap<isize, u32>,
+    /// Windows whose frame was stripped by a rule (not by the toggle), so a
+    /// removed rule can restore exactly those and nothing else.
+    border_rule_ids: std::collections::HashSet<isize>,
     /// Top-level windows from the last refresh, for the rule picker.
     border_windows: Vec<display_core::window_style::WindowRef>,
     /// Open state of the add-rule window picker.
@@ -2151,6 +2154,7 @@ fn init() -> State {
         details_open: false,
         borderless: settings.borderless.clone(),
         border_retry: std::collections::HashMap::new(),
+        border_rule_ids: std::collections::HashSet::new(),
         nl_manual,
         nl_location,
         border_windows: display_core::window_style::enumerate_windows(),
@@ -2459,20 +2463,50 @@ fn borderless_toggle(settings: &settings::Settings) -> String {
     msg
 }
 
+/// Undo every frame the rules stripped: restore the saved style and rect and
+/// forget the window. Used when a rule is removed, or the feature is turned
+/// off, so a window does not stay borderless with nothing left to explain it.
+fn borderless_restore_rules(s: &mut State, keep: &std::collections::HashSet<isize>) {
+    let gone: Vec<isize> = s
+        .border_rule_ids
+        .iter()
+        .filter(|h| !keep.contains(h))
+        .copied()
+        .collect();
+    if gone.is_empty() {
+        s.border_rule_ids = keep.clone();
+        return;
+    }
+    let mut styles = border_styles().lock().unwrap_or_else(|e| e.into_inner());
+    for hwnd in &gone {
+        if let Some(before) = styles.remove(hwnd) {
+            match display_core::window_style::restore(*hwnd, before) {
+                Ok(()) => log_info!("borderless rule gone: restored 0x{hwnd:x}"),
+                Err(e) => log_warn!("borderless restore 0x{hwnd:x}: {e}"),
+            }
+        }
+        s.border_retry.remove(hwnd);
+    }
+    s.border_rule_ids = keep.clone();
+}
+
 /// Apply the borderless rules from `poll`: strip windows that match and are
 /// not borderless yet, capped per window so an app that re-frames itself
 /// cannot spin the loop.
 fn borderless_apply_rules(s: &mut State) {
     let Some(b) = s.borderless.as_ref() else { return };
+    let windows = display_core::window_style::enumerate_windows();
+    let live: std::collections::HashSet<isize> = windows.iter().map(|w| w.hwnd).collect();
     if !b.enabled {
+        borderless_restore_rules(s, &std::collections::HashSet::new());
         return;
     }
     let rules = b.rules();
     if rules.is_empty() {
+        borderless_restore_rules(s, &std::collections::HashSet::new());
         return;
     }
-    let windows = display_core::window_style::enumerate_windows();
-    let live: std::collections::HashSet<isize> = windows.iter().map(|w| w.hwnd).collect();
+    let mut matched: std::collections::HashSet<isize> = std::collections::HashSet::new();
     for w in windows {
         if display_core::window_style::is_minimized(w.hwnd) {
             continue;
@@ -2480,6 +2514,7 @@ fn borderless_apply_rules(s: &mut State) {
         let Some(idx) = display_core::window_style::active_rule_index(&rules, &w) else {
             continue;
         };
+        matched.insert(w.hwnd);
         let rule = &rules[idx];
         let target = if rule.resize {
             border_fill_target(
@@ -2522,10 +2557,14 @@ fn borderless_apply_rules(s: &mut State) {
             }
         }
     }
+    // A window that stopped matching (rule removed, app renamed) gets its
+    // frame back; `matched` is what the rules still own.
+    borderless_restore_rules(s, &matched);
     // Forget windows that closed; a reused HWND must not inherit a frame.
     let mut styles = border_styles().lock().unwrap_or_else(|e| e.into_inner());
     styles.retain(|hwnd, _| live.contains(hwnd));
     s.border_retry.retain(|hwnd, _| live.contains(hwnd));
+    s.border_rule_ids.retain(|hwnd| live.contains(hwnd));
 }
 
 /// Borderless windows by exe name, full path or window title: strip (`on`)
@@ -6854,6 +6893,7 @@ mod tests {
             details_open: false,
             borderless: None,
             border_retry: std::collections::HashMap::new(),
+            border_rule_ids: std::collections::HashSet::new(),
             border_windows: Vec::new(),
             border_window_select: rune_kit::SelectState::default(),
             border_msg: String::new(),
