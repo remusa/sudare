@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
 
 /// When the theme flips inside a transition ramp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
@@ -118,6 +119,49 @@ pub enum BrightnessMode {
     /// nits target; 1% is near-black. Preferred where the panel reports its
     /// luminance range.
     Nits,
+}
+
+/// Transient manual offsets on top of the schedule, like LightBulb's
+/// temperature/brightness offsets. They live in the running process only:
+/// a restart clears them, and the reset action clears them early.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Offsets {
+    pub temperature_k: i32,
+    pub brightness: i32,
+}
+
+static OFFSETS: OnceLock<Mutex<Offsets>> = OnceLock::new();
+
+fn offsets_lock() -> std::sync::MutexGuard<'static, Offsets> {
+    OFFSETS
+        .get_or_init(|| Mutex::new(Offsets::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Current transient offsets.
+pub fn offsets() -> Offsets {
+    *offsets_lock()
+}
+
+/// Change the transient offsets and return the new value.
+pub fn adjust_offsets(f: impl FnOnce(&mut Offsets)) -> Offsets {
+    let mut guard = offsets_lock();
+    f(&mut guard);
+    *guard
+}
+
+/// Clear both transient offsets.
+pub fn reset_offsets() -> Offsets {
+    adjust_offsets(|o| *o = Offsets::default())
+}
+
+/// Apply the transient offsets to a phase target, clamped to usable ranges.
+pub fn with_offsets(phase: Phase, off: Offsets) -> (u32, u32) {
+    (
+        (phase.temperature_k as i32 + off.temperature_k).clamp(1000, 10000) as u32,
+        (phase.brightness as i32 + off.brightness).clamp(0, 100) as u32,
+    )
 }
 
 /// Perceptual brightness scale: multiply-ramp percent is applied to gamma
@@ -629,6 +673,21 @@ mod tests {
             utc_offset_minutes: 0,
         };
         assert!(schedule_summary(&nl, now).is_none());
+    }
+
+    #[test]
+    fn offsets_shift_and_clamp_the_phase_target() {
+        let nl = NightLightSettings::default();
+        let phase = nl.phase(720.0, (420.0, 1320.0));
+        assert_eq!(with_offsets(phase, Offsets::default()), (phase.temperature_k, phase.brightness));
+        let warmer = with_offsets(phase, Offsets { temperature_k: -500, brightness: -10 });
+        assert_eq!(warmer.0, phase.temperature_k - 500);
+        assert_eq!(warmer.1, phase.brightness - 10);
+        // Extremes clamp instead of wrapping.
+        let hot = with_offsets(phase, Offsets { temperature_k: 99999, brightness: 999 });
+        assert_eq!(hot, (10000, 100));
+        let cold = with_offsets(phase, Offsets { temperature_k: -99999, brightness: -999 });
+        assert_eq!(cold, (1000, 0));
     }
 
     #[test]
@@ -1200,9 +1259,10 @@ pub fn spawn() {
                     continue;
                 }
                 let phase = nl.phase(now.minutes, events);
+                let (temperature_k, raw_brightness) = with_offsets(phase, offsets());
                 let brightness = match nl.brightness_mode {
-                    BrightnessMode::Gamma => phase.brightness,
-                    BrightnessMode::Nits => perceptual_percent(phase.brightness),
+                    BrightnessMode::Gamma => raw_brightness,
+                    BrightnessMode::Nits => perceptual_percent(raw_brightness),
                 };
                 // A fullscreen app or a whitelisted one suspends the filter:
                 // restore the captured ramps rather than showing a washed
@@ -1218,7 +1278,7 @@ pub fn spawn() {
                     }
                     continue;
                 }
-                let target = gamma_ramp(phase.temperature_k, brightness);
+                let target = gamma_ramp(temperature_k, brightness);
                 let monitors = display_core::monitors();
                 ramps.apply(&monitors, &target, nl.gamma_smoothing);
                 ramps.poll_overwritten(

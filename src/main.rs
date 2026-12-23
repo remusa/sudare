@@ -4970,6 +4970,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ("temp-down", "Cooler"),
                 ("bright-up", "Brighter"),
                 ("bright-down", "Dimmer"),
+                ("reset", "Reset"),
             ]
             .into_iter()
             .map(|(action, label)| {
@@ -5109,6 +5110,28 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .font(type_::LABEL)
                     .color(t.text_secondary)
                     .wrap(),
+                    row()
+                        .key("nightlight-offsets")
+                        .gap(space::S2)
+                        .center_y()
+                        .child(
+                            text(format!(
+                                "Hotkey offset: {:+} K, {:+}%",
+                                nightlight::offsets().temperature_k,
+                                nightlight::offsets().brightness
+                            ))
+                            .font(type_::LABEL)
+                            .color(t.text_secondary),
+                        )
+                        .child(button(
+                            "nightlight-reset-offsets",
+                            "Reset offset",
+                            t,
+                            |s, _| {
+                                nightlight::reset_offsets();
+                                s.apply_msg = "night light offsets reset".into();
+                            },
+                        )),
                     toggle("nightlight-smoothing", "Smooth", nl.gamma_smoothing, t, &k, |s, _| {
                         nl_update(s, |nl| nl.gamma_smoothing = !nl.gamma_smoothing)
                     }),
@@ -7471,34 +7494,53 @@ fn main() {
             // hotkeys, registered via `registered_hotkey_bindings`.
             if name == "night-light-toggle" || name.starts_with("night-light-") {
                 let action = name.strip_prefix("night-light-").unwrap_or("toggle");
-                let mut cur = settings::load().0;
-                let msg = if let Some(nl) = cur.night_light.as_mut() {
-                    match action {
-                        "toggle" => nl.enabled = !nl.enabled,
-                        "temp-up" => {
-                            nl.night_temperature_k =
-                                (nl.night_temperature_k as i64 + 100).clamp(2000, 6600) as u32
-                        }
-                        "temp-down" => {
-                            nl.night_temperature_k =
-                                (nl.night_temperature_k as i64 - 100).clamp(2000, 6600) as u32
-                        }
-                        "bright-up" => {
-                            nl.night_brightness = (nl.night_brightness as i64 + 5).clamp(0, 100) as u32
-                        }
-                        "bright-down" => {
-                            nl.night_brightness = (nl.night_brightness as i64 - 5).clamp(0, 100) as u32
-                        }
-                        other => {
-                            log_warn!("unknown night-light hotkey action {other:?}");
+                let msg = match action {
+                    // LightBulb's ToggleHotKey flips the master switch; the
+                    // schedule keeps running underneath.
+                    "toggle" => {
+                        let mut cur = settings::load().0;
+                        let enabled = match cur.night_light.as_mut() {
+                            Some(nl) => {
+                                nl.enabled = !nl.enabled;
+                                Some(nl.enabled)
+                            }
+                            None => None,
+                        };
+                        match enabled {
+                            Some(enabled) => match settings::save(&cur) {
+                                Ok(()) => format!("night light: enabled={enabled}"),
+                                Err(e) => format!("night light: save failed: {e}"),
+                            },
+                            None => "night light: not set up".into(),
                         }
                     }
-                    match settings::save(&cur) {
-                        Ok(()) => format!("night light: {action}"),
-                        Err(e) => format!("night light: save failed: {e}"),
+                    // Temperature/brightness are transient offsets on top of
+                    // the schedule (LightBulb's model), not edits to the
+                    // day/night configuration.
+                    "temp-up" | "temp-down" | "bright-up" | "bright-down" => {
+                        let step = match action {
+                            "temp-up" => (100, 0),
+                            "temp-down" => (-100, 0),
+                            "bright-up" => (0, 5),
+                            _ => (0, -5),
+                        };
+                        let o = nightlight::adjust_offsets(|o| {
+                            o.temperature_k += step.0;
+                            o.brightness += step.1;
+                        });
+                        format!(
+                            "night light offset: {:+} K, {:+}%",
+                            o.temperature_k, o.brightness
+                        )
                     }
-                } else {
-                    "night light: not set up".into()
+                    "reset" => {
+                        nightlight::reset_offsets();
+                        "night light offsets reset".into()
+                    }
+                    other => {
+                        log_warn!("unknown night-light hotkey action {other:?}");
+                        return;
+                    }
                 };
                 log_info!("{msg}");
                 let update = reveal.clone();
