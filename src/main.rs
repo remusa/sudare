@@ -6617,6 +6617,11 @@ fn main() {
         }
     });
 
+    // Kick the poll loop once: `poll` is otherwise only reached through
+    // window/tray events, and the borderless rules and the theme schedule
+    // need a first tick to arm their own wake timers.
+    app.handle()
+        .update(|_, tx| tx.wake_after(std::time::Duration::from_secs(1)));
     app.run();
     drop(tray_slot.lock().unwrap_or_else(|e| e.into_inner()).take());
 }
