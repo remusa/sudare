@@ -144,7 +144,7 @@ impl BorderRuleEntry {
 }
 
 /// Borderless windows: master switch, toggle chord and the auto-apply rules.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BorderlessSettings {
     /// Off = rules are not auto-applied and the toggle chord does nothing.
@@ -154,6 +154,20 @@ pub struct BorderlessSettings {
     pub rules: Vec<BorderRuleEntry>,
     /// Fill the display for the toggle (rules carry their own `resize`).
     pub fill_display: bool,
+}
+
+impl Default for BorderlessSettings {
+    fn default() -> Self {
+        // Borderless means fullscreen borderless: a stripped frame that keeps
+        // its windowed size is the confusing half-state. The per-rule and
+        // per-toggle switches can still turn the fill off.
+        Self {
+            enabled: false,
+            shortcut: None,
+            rules: Vec::new(),
+            fill_display: true,
+        }
+    }
 }
 
 impl BorderlessSettings {
@@ -455,6 +469,21 @@ mod tests {
         assert!(raw.contains("\"nightTemperatureK\": 3000"), "{raw}");
         assert_eq!(load_from(Some(&path), None).0.night_light, Some(nl));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn borderless_defaults_to_fullscreen() {
+        // "Borderless" reads as fullscreen borderless; a stripped frame that
+        // keeps its windowed size is the confusing half-state.
+        assert!(BorderlessSettings::default().fill_display);
+        let w = display_core::window_style::WindowRef {
+            hwnd: 1,
+            title: "Hades".into(),
+            path: "C:\\Games\\Hades\\Hades.exe".into(),
+            display: r"\\.\DISPLAY1".into(),
+            borderless: false,
+        };
+        assert!(display_core::window_style::BorderRule::for_window(&w).resize);
     }
 
     #[test]

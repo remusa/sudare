@@ -63,7 +63,9 @@ impl BorderRule {
             path: file_name(&window.path),
             title: window.title.clone(),
             kind: MatchKind::Name,
-            resize: false,
+            // Borderless means fullscreen borderless; the rule row can turn
+            // the fill back off for a window that should keep its size.
+            resize: true,
             display: None,
         }
     }

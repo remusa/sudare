@@ -4344,7 +4344,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     )
                     .child(toggle(
                         &fill_key,
-                        "Fill",
+                        "Fullscreen",
                         fill,
                         t,
                         &k,
@@ -4395,7 +4395,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     // Chords register at startup only (same rule as Hotkeys).
                     s.border_msg = "restart Sudare to register the borderless hotkey".into();
                 }),
-                toggle("borderless-fill", "Fill display on toggle", bl.fill_display, t, &k, |s, _| {
+                toggle("borderless-fill", "Fullscreen on toggle", bl.fill_display, t, &k, |s, _| {
                     borderless_update(s, |b| b.fill_display = !b.fill_display);
                 }),
                 field(
