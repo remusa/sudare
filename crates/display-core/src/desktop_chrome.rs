@@ -264,32 +264,114 @@ mod win {
         }
     }
 
-    /// Toggle the desktop icons via the shell's own "Show desktop icons"
-    /// command id (`0x7402`) sent to `Progman`. Returns the resulting state
-    /// reported by the shell (read back from the registry `HideIcons`).
-    pub fn toggle_desktop_icons() -> Result<bool, String> {
-        let host = desktop_host().ok_or("desktop host window not found")?;
-        // SAFETY: plain window message; 0 = HWND_BROADCAST is not used, the
-        // message goes to the desktop host only.
-        unsafe {
-            SendMessageTimeoutW(
-                host,
-                WM_COMMAND,
-                WPARAM(0x7402),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG,
-                750,
-                None,
-            );
+    /// Find the desktop icon list (`SysListView32` inside `SHELLDLL_DefView`
+    /// under `Progman` or a `WorkerW`). Windows 11 moved the icons into a
+    /// `WorkerW`, so both hosts are searched.
+    fn find_icon_list() -> Option<HWND> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, FindWindowExW,
+        };
+        use windows::core::BOOL;
+        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let class = class_of(hwnd);
+            if class.eq_ignore_ascii_case("progman") || class.eq_ignore_ascii_case("workerw") {
+                let def_class = wide("SHELLDLL_DefView");
+                if let Ok(def) = unsafe {
+                    FindWindowExW(
+                        Some(hwnd),
+                        None,
+                        PCWSTR::from_raw(def_class.as_ptr()),
+                        PCWSTR::null(),
+                    )
+                } && !def.is_invalid()
+                {
+                    let lv_class = wide("SysListView32");
+                    if let Ok(lv) = unsafe {
+                        FindWindowExW(
+                            Some(def),
+                            None,
+                            PCWSTR::from_raw(lv_class.as_ptr()),
+                            PCWSTR::null(),
+                        )
+                    } && !lv.is_invalid()
+                    {
+                        unsafe { *(lparam.0 as *mut isize) = lv.0 as isize };
+                        return BOOL(0);
+                    }
+                }
+            }
+            BOOL(1)
         }
-        // The shell flips HKCU\...\Explorer\Advanced\HideIcons; read it back.
-        // Give Explorer a moment to commit the registry write.
-        std::thread::sleep(std::time::Duration::from_millis(120));
-        Ok(icons_hidden().unwrap_or(false))
+        let mut found: isize = 0;
+        unsafe {
+            let _ = EnumWindows(Some(cb), LPARAM(&mut found as *mut isize as isize));
+        }
+        if found == 0 {
+            None
+        } else {
+            Some(HWND(found as *mut _))
+        }
     }
 
-    /// Read the shell's `HideIcons` value (1 = desktop icons hidden).
+    /// Write the shell's `HideIcons` DWORD so Explorer remembers the state.
+    fn write_icons_hidden(hidden: bool) -> Result<(), String> {
+        use windows::Win32::System::Registry::{
+            HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, RegCloseKey, RegOpenKeyExW,
+            RegSetValueExW,
+        };
+        let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
+        let mut hkey = windows::Win32::System::Registry::HKEY::default();
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR::from_raw(subkey.as_ptr()),
+                None,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        }
+        .is_err()
+        {
+            return Err("cannot open Explorer\\Advanced".into());
+        }
+        let name = wide("HideIcons");
+        let data = (if hidden { 1u32 } else { 0u32 }).to_le_bytes();
+        let _ = unsafe {
+            RegSetValueExW(
+                hkey,
+                PCWSTR::from_raw(name.as_ptr()),
+                None,
+                REG_DWORD,
+                Some(&data),
+            )
+        };
+        unsafe { RegCloseKey(hkey) }.ok();
+        Ok(())
+    }
+
+    /// Toggle the desktop icons: Show/Hide the icon list itself (so the
+    /// change is immediate) and persist `HideIcons` so Explorer remembers it.
+    /// Returns the resulting hidden state.
+    pub fn toggle_desktop_icons() -> Result<bool, String> {
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SW_HIDE, SW_SHOW, ShowWindow};
+        let list = find_icon_list().ok_or("desktop icon list not found")?;
+        let visible = unsafe { IsWindowVisible(list) }.as_bool();
+        let hidden = visible;
+        unsafe {
+            ShowWindow(list, if hidden { SW_HIDE } else { SW_SHOW });
+        }
+        let _ = write_icons_hidden(hidden);
+        Ok(hidden)
+    }
+
+    /// Read the shell's `HideIcons` value (1 = desktop icons hidden); when
+    /// the value is absent fall back to whether the icon list is visible.
     pub fn icons_hidden() -> Option<bool> {
+        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        if let Some(list) = find_icon_list() {
+            let visible = unsafe { IsWindowVisible(list) }.as_bool();
+            return Some(!visible);
+        }
         use windows::Win32::System::Registry::{
             HKEY_CURRENT_USER, KEY_READ, REG_DWORD, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
         };
