@@ -2626,8 +2626,12 @@ fn app_display_apply_rules(s: &mut State) {
         let current = display_core::window_place::gdi_name_under(w.hwnd)
             .and_then(|gdi| s.monitors.iter().find(|m| m.id == gdi).map(|m| m.stable_id.clone()));
         if current.as_deref() == Some(rule.monitor.as_str()) {
-            s.app_display_placed.insert(key);
-            continue;
+            // Already on its monitor: Keep is a no-op, but Fill/Maximize still
+            // have to apply once (the app may not have opened at that size).
+            if rule.placement == display_core::window_place::Placement::Keep {
+                s.app_display_placed.insert(key);
+                continue;
+            }
         }
         let work = display_core::window_place::work_rect_of_device(&target.id)
             .or_else(|| target.rect.map(|r| (r.x, r.y, r.width as i32, r.height as i32)));
