@@ -2,7 +2,10 @@
 
 Status: phases 1-3 implemented 2026-12-22 (0.58.0-0.59.0): `window_style` in
 display-core, persisted settings, reserved hotkey, poll-loop rules, CLI/stdin/doctor,
-Settings block and tray entries. Not hardware-verified yet on apollo.
+Settings block and tray entries. Hardware-verified 2026-12-22 on apollo (see
+Verification). 0.62.0 dropped the optional resize: borderless always fills the
+monitor, so the per-rule and per-toggle fill switches are gone (old settings keys
+are ignored on load).
 Reference: `Z1xus/ihateborders` v2.0.1 (`src/system.rs`, `src/state.rs`,
 `src/config.rs`), read via GitHub API; README: active window toggle, global
 shortcut, "Always borderless" rules matched by exe name / full path / title,
