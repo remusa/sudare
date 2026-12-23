@@ -532,7 +532,6 @@ mod tests {
             path: path.to_string(),
             title: title.to_string(),
             kind,
-            resize: false,
             display: None,
         }
     }
