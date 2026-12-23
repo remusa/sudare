@@ -295,3 +295,33 @@ pub fn restore_windows_theme(_prev: (u32, u32)) -> Result<(), String> {
 pub fn set_windows_theme(_light: bool) -> Result<(), String> {
     Err("windows theme switching is Windows-only".into())
 }
+
+/// Turn the displays off now: the same broadcast the classic "Turn off
+/// display" shortcut sends. Any input wakes them again, so this is not a
+/// power setting and nothing is persisted.
+#[cfg(windows)]
+pub fn sleep_display() -> Result<(), String> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_BROADCAST, SC_MONITORPOWER, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SYSCOMMAND,
+    };
+    // SAFETY: broadcast with a documented system command; the result value
+    // is unused and a hung window is abandoned after the timeout.
+    unsafe {
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SYSCOMMAND,
+            WPARAM(SC_MONITORPOWER as usize),
+            LPARAM(2), // 2 = display off, -1 = on, 1 = low power
+            SMTO_ABORTIFHUNG,
+            1000,
+            None,
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn sleep_display() -> Result<(), String> {
+    Err("sleeping the display is Windows-only".into())
+}

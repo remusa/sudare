@@ -2357,6 +2357,14 @@ fn borderless_update(s: &mut State, f: impl FnOnce(&mut settings::BorderlessSett
     s.borderless = Some(b);
 }
 
+/// Turn the displays off and describe it for the status line / log.
+fn sleep_display_msg() -> String {
+    match display_core::gamma::sleep_display() {
+        Ok(()) => "displays off".to_string(),
+        Err(e) => format!("sleep display: {e}"),
+    }
+}
+
 /// Rectangle of the monitor a borderless fill should target: `wanted` may be
 /// a stable id, the GDI device name or the friendly name. `None` when the
 /// monitor (or its rectangle) is not known - the caller then keeps the size.
@@ -5256,6 +5264,7 @@ fn tray_menu(
         TrayItem::Separator,
         TrayItem::check("borderless", "Borderless rules", borderless_on),
         TrayItem::action("borderless:toggle", "Toggle borderless"),
+        TrayItem::action("sleep-display", "Sleep display"),
         TrayItem::check("displaychange", "Show UI on display change", show_on_change),
         TrayItem::check("pin", "Pin window on top", pinned),
         TrayItem::check("autostart", "Start at login", login_on),
@@ -5794,6 +5803,18 @@ fn main() {
         return;
     }
 
+    // `sudare sleep-display`: turn the displays off (any input wakes them).
+    if args.first().map(String::as_str) == Some("sleep-display") {
+        match display_core::gamma::sleep_display() {
+            Ok(()) => println!("displays off"),
+            Err(e) => {
+                eprintln!("sudare: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     // `sudare borderless [toggle|status|--json|on <exe>|off <exe>]`: strip or
     // restore the active (or named) window's frame.
     if args.first().map(String::as_str) == Some("borderless") {
@@ -6089,6 +6110,9 @@ fn main() {
                     });
                     refresh();
                 }
+                "sleep-display" | "sleep display" => {
+                    eprintln!("sudare: {}", sleep_display_msg());
+                }
                 "borderless" => {
                     let mut cur = settings::load().0;
                     let mut b = cur.borderless.clone().unwrap_or_default();
@@ -6096,6 +6120,11 @@ fn main() {
                     cur.borderless = Some(b);
                     let _ = settings::save(&cur);
                     tray_app.update(|s, _| s.borderless = settings::load().0.borderless);
+                    refresh();
+                }
+                "sleep-display" => {
+                    let msg = sleep_display_msg();
+                    tray_app.update(move |s, _| s.apply_msg = msg.clone());
                     refresh();
                 }
                 "borderless:toggle" => {
@@ -6186,6 +6215,15 @@ fn main() {
     if cfg!(windows) && !headless && !fixture_enabled() {
         let reveal = app.handle();
         let on_hotkey: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |name: &str| {
+            // Sleeping the display must not then reveal the window: that
+            // would wake the screen straight back up.
+            if name == "sleep-display" {
+                let msg = sleep_display_msg();
+                log_info!("{msg}");
+                let update = reveal.clone();
+                update.update(move |s, _| s.apply_msg = msg.clone());
+                return;
+            }
             if name == "borderless" {
                 let msg = borderless_toggle(&settings::load().0);
                 let update = reveal.clone();

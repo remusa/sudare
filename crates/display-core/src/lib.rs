@@ -937,6 +937,8 @@ pub fn default_hotkeys() -> Vec<(String, Chord)> {
         ("primary".to_string(), c(ChordKey::Home)),
         // Reserved for the borderless toggle (the app routes it, not a profile).
         ("borderless".to_string(), c(ChordKey::F15)),
+        // Reserved for turning the displays off (app-routed, not a profile).
+        ("sleep-display".to_string(), c(ChordKey::F14)),
     ]
 }
 
