@@ -4426,13 +4426,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .child(
                         text(if m.primary { format!("{}*", i + 1) } else { format!("{}", i + 1) })
                             .font(type_::LABEL)
-                            .color(if active { t.bg } else { t.text_secondary }),
+                            .color(if active { t.text } else { t.text_secondary }),
                     )
                     .child(
                         text(m.id.clone())
                             .key(format!("arrange-mon-{i}-id"))
                             .font(type_::LABEL)
-                            .color(if active { t.bg } else { t.text_secondary })
+                            .color(if active { t.text } else { t.text_secondary })
                             .wrap(),
                     ),
             );
@@ -8455,6 +8455,35 @@ mod tests {
         assert!(b.iter().any(|(n, _)| n == "gaming"));
         assert!(b.iter().any(|(n, _)| n == "night-light-toggle"));
         assert!(b.iter().any(|(n, _)| n == "night-light-temp-up"));
+    }
+
+    fn relative_luminance(c: rune::Color) -> f32 {
+        0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+    }
+
+    fn contrast_ratio(a: rune::Color, b: rune::Color) -> f32 {
+        let (a, b) = (relative_luminance(a), relative_luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn arrangement_text_meets_wcag_contrast() {
+        for dark in [false, true] {
+            let t = rune::tok::theme(dark);
+            // Selected rectangle: text on the indicator fill.
+            let active = contrast_ratio(t.text, t.indicator);
+            // Unselected rectangle: secondary text on the card fill.
+            let inactive = contrast_ratio(t.text_secondary, t.card);
+            println!("dark={dark} active={active:.2} inactive={inactive:.2}");
+            assert!(
+                active >= 4.5,
+                "active monitor text contrast {active:.2} (dark={dark})"
+            );
+            assert!(
+                inactive >= 4.5,
+                "inactive monitor text contrast {inactive:.2} (dark={dark})"
+            );
+        }
     }
 
     #[test]
