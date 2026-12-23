@@ -3590,15 +3590,20 @@ fn save_profile_audio_ids(name: &str, ids: &[String]) -> Result<(), String> {
 fn profile_hotkey_editor(
     name: &str,
     hotkeys: &std::collections::BTreeMap<String, String>,
+    recorders: &std::collections::HashMap<String, rune_kit::ShortcutRecorderState>,
     t: tok::Theme,
     k: &rune_kit::Kit,
 ) -> El {
-    let recorder_state = rune_kit::ShortcutRecorderState::new(
+    let fallback = rune_kit::ShortcutRecorderState::new(
         hotkeys
             .get(name)
             .and_then(|t| display_core::parse_chord(t))
             .and_then(|c| rune_shortcut(&c)),
     );
+    // The recorder's visual must come from the same state the press handler
+    // mutates. A fresh local state would render as idle on every pass, so a
+    // click would begin capture invisibly.
+    let recorder_state = recorders.get(name).unwrap_or(&fallback);
     let profile_name = name.to_string();
     let profile_name2 = profile_name.clone();
     field(
@@ -4076,7 +4081,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     &k,
                     &mut overlays,
                 ),
-                profile_hotkey_editor(&name, &s.hotkeys, t, &k),
+                profile_hotkey_editor(&name, &s.hotkeys, &s.profile_hotkeys, t, &k),
             ]
         }
     };
@@ -4995,13 +5000,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .get(action)
                     .and_then(|t| display_core::parse_chord(t))
                     .and_then(|c| rune_shortcut(&c));
-                let recorder_state = rune_kit::ShortcutRecorderState::new(current);
+                let fallback = rune_kit::ShortcutRecorderState::new(current);
+                let recorder_state = s.nl_hotkeys.get(action).unwrap_or(&fallback);
                 field(
                     action,
                     &t,
                     rune_kit::ShortcutRecorder::new(
                         format!("nightlight-hotkey-{action}"),
-                        &recorder_state,
+                        recorder_state,
                         move |s: &mut State| {
                             s.nl_hotkeys
                                 .entry(action_now.clone())
