@@ -62,6 +62,8 @@ pub struct Inner {
     pub night_light: Option<NightLightSettings>,
     // Sudare-only: borderless windows (rules, toggle chord); absent = off.
     pub borderless: Option<BorderlessSettings>,
+    // Sudare-only: per-app display assignment; absent = off.
+    pub app_display: Option<AppDisplaySettings>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -101,6 +103,8 @@ pub struct Settings {
     pub night_light: Option<NightLightSettings>,
     /// Borderless windows; `None` = feature off (old settings files).
     pub borderless: Option<BorderlessSettings>,
+    /// Per-app display assignment; `None` = feature off (old settings files).
+    pub app_display: Option<AppDisplaySettings>,
 }
 
 /// One "always borderless" rule as persisted. `display-core` has no serde of
@@ -140,6 +144,62 @@ impl BorderRuleEntry {
 }
 
 /// Borderless windows: master switch, toggle chord and the auto-apply rules.
+/// Per-app display assignment: windows matched by exe (and title hint) are
+/// moved to a monitor identified by its stable id. Lives outside profiles, so
+/// a profile swap does not detach an app from the display it was pinned to.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppDisplaySettings {
+    pub enabled: bool,
+    pub rules: Vec<AppDisplayRuleEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppDisplayRuleEntry {
+    pub exe: String,
+    /// Optional lowercase substring of the window title ("" = any title).
+    pub title_contains: String,
+    /// Monitor stable id (EDID device path).
+    pub monitor: String,
+    /// Display label, kept so a detached monitor can still be named.
+    pub monitor_name: String,
+    /// `keep` | `fill` | `maximize`.
+    pub placement: String,
+    /// Leave the window where Windows put it when the monitor is detached.
+    pub ignore: bool,
+}
+
+impl AppDisplayRuleEntry {
+    pub fn to_rule(&self) -> display_core::window_place::AssignRule {
+        display_core::window_place::AssignRule {
+            exe: self.exe.clone(),
+            title_contains: self.title_contains.clone(),
+            monitor: self.monitor.clone(),
+            monitor_name: self.monitor_name.clone(),
+            placement: display_core::window_place::Placement::parse(&self.placement)
+                .unwrap_or_default(),
+            ignore: self.ignore,
+        }
+    }
+    pub fn from_rule(r: &display_core::window_place::AssignRule) -> Self {
+        Self {
+            exe: r.exe.clone(),
+            title_contains: r.title_contains.clone(),
+            monitor: r.monitor.clone(),
+            monitor_name: r.monitor_name.clone(),
+            placement: r.placement.label().to_string(),
+            ignore: r.ignore,
+        }
+    }
+}
+
+impl AppDisplaySettings {
+    pub fn rules(&self) -> Vec<display_core::window_place::AssignRule> {
+        self.rules.iter().map(AppDisplayRuleEntry::to_rule).collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BorderlessSettings {
@@ -327,6 +387,7 @@ fn parse(text: &str) -> Option<Settings> {
         window: file.settings.window,
         night_light: file.settings.night_light,
         borderless: file.settings.borderless,
+        app_display: file.settings.app_display,
     })
 }
 
