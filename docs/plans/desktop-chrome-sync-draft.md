@@ -1,6 +1,7 @@
 # Desktop chrome: AutoHotkey findings, icon/taskbar sync — DRAFT
 
-Status: draft, 2026-12-23. Not implemented. Written before changing any code.
+Status: implemented 2026-12-23 in 0.69.0-0.69.2 (linked action = the extra
+"Hide icons + auto-hide taskbar" button + `sudare desktop-chrome both`).
 
 ## What the AutoHotkey community does
 
@@ -92,3 +93,28 @@ Treat the OS as the single source of truth; Sudare mirrors it:
   OS state? Draft assumes synced, not linked.
 - Should `doctor`/status call `SHGetSetSettings` live even when desktop chrome
   is off? Draft: yes, read-only, no settings write.
+
+## Implementation notes (2026-12-23, 0.69.x)
+
+- Icons: `set_desktop_icons(hidden)` calls `SHGetSetSettings(SSF_HIDEICONS)`,
+  then `ShowWindow(SysListView32)` for immediate effect, then writes
+  `HideIcons` DWORD — measured on Windows 11 24H2 that `SHGetSetSettings`
+  alone did not persist `HideIcons` (icons hid, registry stayed 0), so the
+  explicit registry write is intentional. `icons_hidden()` reads the icon
+  list visibility (falls back to the shell setting).
+- Sync: the 1 s live poll reads `icons_hidden()` and `taskbar_autohide()` every
+  tick (read-only), stores them as `State.dc_live_icons` /
+  `dc_live_taskbar`, and when the persisted `desktopChrome` cache drifts it is
+  updated and saved. UI toggles and the icons state line use the live values.
+- Linked action: Settings button `dc-both` ("Hide icons + auto-hide taskbar"
+  / "Show icons + restore taskbar") and CLI `sudare desktop-chrome both
+  [on|off|toggle]` set both together; the individual toggles stay independent.
+- Hardware-verified on apollo (0.69.2, 2026-12-23):
+  - `both on` from a clean visible/0 state -> list hidden + HideIcons 1;
+    `both off` -> list visible + HideIcons 0.
+  - External `ShowWindow` on the icon list -> within 3 s the settings cache
+    flipped to iconsHidden=false and status showed "desktop icons: shown";
+    external hide flipped it back.
+  - External `SHAppBarMessage(ABM_SETSTATE)` autohide off -> cache
+    taskbarAutohide=false and status false within 3 s.
+  - Synthetic desktop double-click still toggles HideIcons 0 -> 1 -> 0.
