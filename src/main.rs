@@ -218,6 +218,11 @@ struct State {
     dc_prev_down: bool,
     /// Status line of the Desktop settings block.
     dc_msg: String,
+    /// Live OS state read by the poll (icons hidden, taskbar auto-hide), so
+    /// the UI mirrors external changes (desktop context menu, Windows
+    /// Settings) instead of showing stale persisted values.
+    dc_live_icons: Option<bool>,
+    dc_live_taskbar: Option<bool>,
     /// A profile apply is running on a worker thread (UI stays responsive).
     profile_busy: bool,
     /// (hwnd, monitor stable id) pairs already placed by a rule.
@@ -1680,6 +1685,27 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             s.borderless = disk.borderless;
             s.desktop_chrome = disk.desktop_chrome;
             s.app_display = disk.app_display;
+            // Read the real shell/taskbar state every tick (read-only): the
+            // Settings toggles, doctor and CLI status mirror external changes
+            // (desktop context menu, Windows Settings), and the persisted
+            // cache follows when it drifts.
+            let live_icons = display_core::desktop_chrome::icons_hidden();
+            let live_taskbar = Some(display_core::desktop_chrome::taskbar_autohide());
+            s.dc_live_icons = live_icons;
+            s.dc_live_taskbar = live_taskbar;
+            if let (Some(ic), Some(tb)) = (live_icons, live_taskbar)
+                && let Some(dc) = s.desktop_chrome.as_mut()
+                && (dc.icons_hidden != ic || dc.taskbar_autohide != tb)
+            {
+                dc.icons_hidden = ic;
+                dc.taskbar_autohide = tb;
+                let mut st = settings::load().0;
+                if let Some(d) = st.desktop_chrome.as_mut() {
+                    d.icons_hidden = ic;
+                    d.taskbar_autohide = tb;
+                    let _ = settings::save(&st);
+                }
+            }
         }
         if s.borderless.as_ref().map(|b| b.enabled).unwrap_or(false) {
             borderless_apply_rules(s);
@@ -2273,6 +2299,8 @@ fn init() -> State {
         dc_tracker: None,
         dc_prev_down: false,
         dc_msg: String::new(),
+        dc_live_icons: None,
+        dc_live_taskbar: None,
         profile_busy: false,
         app_display_placed: std::collections::HashSet::new(),
         own_process_hwnds: std::collections::HashSet::new(),
@@ -2885,6 +2913,24 @@ fn run_desktop_chrome_cli(args: &[String]) -> Result<(), String> {
             st.desktop_chrome = Some(dc);
             settings::save(&st).map_err(|e| e.to_string())?;
             println!("taskbar auto-hide {}", if now { "on" } else { "off" });
+        }
+        // Linked action: hide icons + auto-hide taskbar (or show both) in one
+        // call. The two toggles stay independent; this is the convenience.
+        "both" => {
+            let current = dc.icons_hidden && dc.taskbar_autohide;
+            let want = dc_parse_switch(args.get(1).map(String::as_str), current)?;
+            let hidden = dc_set_icons(Some(want))?;
+            let now = display_core::desktop_chrome::set_taskbar_autohide(want)?;
+            dc.icons_hidden = hidden;
+            dc.taskbar_autohide = now;
+            dc.enabled = true;
+            st.desktop_chrome = Some(dc);
+            settings::save(&st).map_err(|e| e.to_string())?;
+            println!(
+                "desktop icons {} + taskbar auto-hide {}",
+                if hidden { "hidden" } else { "shown" },
+                if now { "on" } else { "off" }
+            );
         }
         other => return Err(format!("unknown desktop-chrome command {other:?}")),
     }
@@ -4899,7 +4945,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // taskbar can be put into auto-hide (Windows then reveals it on hover).
     let desktop_section = {
         let dc = s.desktop_chrome.clone().unwrap_or_default();
-        let icons_hidden = display_core::desktop_chrome::icons_hidden().unwrap_or(dc.icons_hidden);
+        // Live values when the poll has read them; scene/settings fallback
+        // otherwise (fixture snapshots and non-Windows).
+        let icons_hidden = s.dc_live_icons.unwrap_or(dc.icons_hidden);
+        let taskbar_now = s.dc_live_taskbar.unwrap_or(dc.taskbar_autohide);
         section(
             "desktop-chrome",
             "Desktop",
@@ -4937,19 +4986,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 toggle(
                     "dc-autohide",
                     "Auto-hide taskbar",
-                    if fixture_enabled() {
-                        dc.taskbar_autohide
-                    } else {
-                        display_core::desktop_chrome::taskbar_autohide()
-                    },
+                    taskbar_now,
                     t,
                     &k,
                     |s, _| {
-                        let want = !s
-                            .desktop_chrome
-                            .as_ref()
-                            .map(|d| d.taskbar_autohide)
-                            .unwrap_or(false);
+                        let want = !s.dc_live_taskbar.unwrap_or(
+                            s.desktop_chrome
+                                .as_ref()
+                                .map(|d| d.taskbar_autohide)
+                                .unwrap_or(false),
+                        );
                         if fixture_enabled() {
                             desktop_chrome_update(s, |dc| {
                                 dc.taskbar_autohide = want;
@@ -4964,12 +5010,62 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                     dc.taskbar_autohide = now;
                                     dc.enabled = true;
                                 });
+                                s.dc_live_taskbar = Some(now);
                                 s.dc_msg = format!(
                                     "taskbar auto-hide {}",
                                     if now { "on" } else { "off" }
                                 );
                             }
                             Err(e) => s.dc_msg = format!("taskbar: {e}"),
+                        }
+                    },
+                ),
+                button(
+                    "dc-both",
+                    if icons_hidden && taskbar_now {
+                        "Show icons + restore taskbar"
+                    } else {
+                        "Hide icons + auto-hide taskbar"
+                    },
+                    t,
+                    move |s, _| {
+                        // Flip the pair from the state the button label shows.
+                        let want = !(icons_hidden && taskbar_now);
+                        if fixture_enabled() {
+                            desktop_chrome_update(s, |dc| {
+                                dc.enabled = true;
+                                dc.icons_hidden = want;
+                                dc.taskbar_autohide = want;
+                            });
+                            s.dc_msg = format!(
+                                "both {} (icons {}, taskbar auto-hide {})",
+                                if want { "on" } else { "off" },
+                                if want { "hidden" } else { "shown" },
+                                if want { "on" } else { "off" }
+                            );
+                            return;
+                        }
+                        match dc_set_icons(Some(want)) {
+                            Ok(hidden) => {
+                                match display_core::desktop_chrome::set_taskbar_autohide(want) {
+                                    Ok(now) => {
+                                        desktop_chrome_update(s, |dc| {
+                                            dc.enabled = true;
+                                            dc.icons_hidden = hidden;
+                                            dc.taskbar_autohide = now;
+                                        });
+                                        s.dc_live_icons = Some(hidden);
+                                        s.dc_live_taskbar = Some(now);
+                                        s.dc_msg = format!(
+                                            "icons {} + taskbar auto-hide {}",
+                                            if hidden { "hidden" } else { "shown" },
+                                            if now { "on" } else { "off" }
+                                        );
+                                    }
+                                    Err(e) => s.dc_msg = format!("taskbar: {e}"),
+                                }
+                            }
+                            Err(e) => s.dc_msg = format!("icons: {e}"),
                         }
                     },
                 ),
@@ -6175,6 +6271,10 @@ fn run_doctor() {
             if let Some(hidden) = display_core::desktop_chrome::icons_hidden() {
                 println!("desktop icons: {}", if hidden { "hidden" } else { "shown" });
             }
+            println!(
+                "taskbar auto-hide (live): {}",
+                display_core::desktop_chrome::taskbar_autohide()
+            );
         }
         _ => println!("desktop chrome: off"),
     }
@@ -7680,6 +7780,8 @@ mod tests {
             dc_tracker: None,
             dc_prev_down: false,
             dc_msg: String::new(),
+            dc_live_icons: None,
+            dc_live_taskbar: None,
             profile_busy: false,
             border_retry: std::collections::HashMap::new(),
             border_rule_ids: std::collections::HashSet::new(),

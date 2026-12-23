@@ -313,103 +313,62 @@ mod win {
         }
     }
 
-    /// Write the shell's `HideIcons` DWORD so Explorer remembers the state.
-    fn write_icons_hidden(hidden: bool) -> Result<(), String> {
-        use windows::Win32::System::Registry::{
-            HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, RegCloseKey, RegOpenKeyExW,
-            RegSetValueExW,
-        };
-        let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
-        let mut hkey = windows::Win32::System::Registry::HKEY::default();
-        if unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                PCWSTR::from_raw(subkey.as_ptr()),
-                None,
-                KEY_SET_VALUE,
-                &mut hkey,
-            )
+    /// The shell's own `fHideIcons` bit (`SHGetSetSettings`, mask
+    /// `SSF_HIDEICONS`): the documented setting behind the desktop
+    /// context-menu "Show desktop icons" checkbox.
+    fn shell_icons_hidden() -> Option<bool> {
+        use windows::Win32::UI::Shell::{SHGetSetSettings, SHELLSTATEA, SSF_HIDEICONS};
+        let mut ss = SHELLSTATEA::default();
+        unsafe { SHGetSetSettings(Some(&mut ss), SSF_HIDEICONS, false) };
+        let bit = SSF_HIDEICONS.0 as i32;
+        Some(ss._bitfield1 & bit != 0)
+    }
+
+    /// Write `fHideIcons` through the documented API (also persists the
+    /// `HideIcons` registry value the shell itself maintains).
+    fn set_shell_icons_hidden(hidden: bool) -> Result<(), String> {
+        use windows::Win32::UI::Shell::{SHGetSetSettings, SHELLSTATEA, SSF_HIDEICONS};
+        let mut ss = SHELLSTATEA::default();
+        let bit = SSF_HIDEICONS.0 as i32;
+        if hidden {
+            ss._bitfield1 |= bit;
+        } else {
+            ss._bitfield1 &= !bit;
         }
-        .is_err()
-        {
-            return Err("cannot open Explorer\\Advanced".into());
-        }
-        let name = wide("HideIcons");
-        let data = (if hidden { 1u32 } else { 0u32 }).to_le_bytes();
-        let _ = unsafe {
-            RegSetValueExW(
-                hkey,
-                PCWSTR::from_raw(name.as_ptr()),
-                None,
-                REG_DWORD,
-                Some(&data),
-            )
-        };
-        unsafe { RegCloseKey(hkey) }.ok();
+        unsafe { SHGetSetSettings(Some(&mut ss), SSF_HIDEICONS, true) };
         Ok(())
     }
 
-    /// Toggle the desktop icons: Show/Hide the icon list itself (so the
-    /// change is immediate) and persist `HideIcons` so Explorer remembers it.
-    /// Returns the resulting hidden state.
+    /// Toggle the desktop icons: flip the shell's `fHideIcons` and also
+    /// show/hide the icon list so the change is immediate even if the shell
+    /// broadcasts asynchronously. Returns the resulting hidden state.
     pub fn toggle_desktop_icons() -> Result<bool, String> {
-        use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SW_HIDE, SW_SHOW, ShowWindow};
-        let list = find_icon_list().ok_or("desktop icon list not found")?;
-        let visible = unsafe { IsWindowVisible(list) }.as_bool();
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsWindowVisible, SW_HIDE, SW_SHOW, ShowWindow,
+        };
+        let visible = match find_icon_list() {
+            Some(list) => unsafe { IsWindowVisible(list) }.as_bool(),
+            None => !shell_icons_hidden().ok_or("shell settings unavailable")?,
+        };
         let hidden = visible;
-        unsafe {
-            ShowWindow(list, if hidden { SW_HIDE } else { SW_SHOW });
+        set_shell_icons_hidden(hidden)?;
+        if let Some(list) = find_icon_list() {
+            unsafe {
+                ShowWindow(list, if hidden { SW_HIDE } else { SW_SHOW });
+            }
         }
-        let _ = write_icons_hidden(hidden);
         Ok(hidden)
     }
 
-    /// Read the shell's `HideIcons` value (1 = desktop icons hidden); when
-    /// the value is absent fall back to whether the icon list is visible.
+    /// Effective desktop-icons state: the icon list's visibility when the
+    /// desktop exists, else the shell's `fHideIcons` setting.
     pub fn icons_hidden() -> Option<bool> {
         use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
         if let Some(list) = find_icon_list() {
             let visible = unsafe { IsWindowVisible(list) }.as_bool();
             return Some(!visible);
         }
-        use windows::Win32::System::Registry::{
-            HKEY_CURRENT_USER, KEY_READ, REG_DWORD, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
-        };
-        let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
-        let mut hkey = windows::Win32::System::Registry::HKEY::default();
-        let ok = unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                PCWSTR::from_raw(subkey.as_ptr()),
-                None,
-                KEY_READ,
-                &mut hkey,
-            )
-        }
-        .is_ok();
-        if !ok {
-            return Some(false);
-        }
-        let name = wide("HideIcons");
-        let mut ty = windows::Win32::System::Registry::REG_VALUE_TYPE::default();
-        let mut data = [0u8; 4];
-        let mut len = data.len() as u32;
-        let r = unsafe {
-            RegQueryValueExW(
-                hkey,
-                PCWSTR::from_raw(name.as_ptr()),
-                None,
-                Some(&mut ty),
-                Some(data.as_mut_ptr()),
-                Some(&mut len),
-            )
-        };
-        unsafe { RegCloseKey(hkey) }.ok();
-        if r.is_ok() && ty == REG_DWORD && len >= 4 {
-            Some(u32::from_le_bytes(data) != 0)
-        } else {
-            Some(false)
-        }
+        shell_icons_hidden()
     }
 
     fn taskbar_window() -> Option<HWND> {
