@@ -66,6 +66,11 @@ const APP_ID: &str = "dev.remusa.sudare";
 /// fn pointer, so the only way to act on the window from it is through here.
 static WINDOW: Mutex<Option<rune::WindowHandle>> = Mutex::new(None);
 
+/// Running app handle, so a worker thread (the async profile apply) can post
+/// its result back to the UI thread without threading a handle through every
+/// call site. Set once before `app.run()`; unset in headless/fixture modes.
+static APP: std::sync::OnceLock<rune::AppHandle<State>> = std::sync::OnceLock::new();
+
 fn window_handle() -> Option<rune::WindowHandle> {
     WINDOW.lock().ok().and_then(|g| g.clone())
 }
@@ -205,6 +210,8 @@ struct State {
     border_retry: std::collections::HashMap<isize, u32>,
     /// Per-app display assignment settings.
     app_display: Option<settings::AppDisplaySettings>,
+    /// A profile apply is running on a worker thread (UI stays responsive).
+    profile_busy: bool,
     /// (hwnd, monitor stable id) pairs already placed by a rule.
     app_display_placed: std::collections::HashSet<(isize, String)>,
     /// HWNDs belonging to this process, skipped by the watcher.
@@ -1440,12 +1447,19 @@ fn locked_by_confirm(s: &mut State) -> bool {
     if s.confirm.is_some() {
         s.apply_msg = "a profile change is waiting: keep or revert it first".to_string();
         true
+    } else if s.profile_busy {
+        s.apply_msg = "a profile change is still applying".to_string();
+        true
     } else {
         false
     }
 }
 
 fn apply_profile_ui(s: &mut State, tx: &mut Tx, idx: usize) {
+    if s.profile_busy {
+        s.apply_msg = "a profile change is already applying".to_string();
+        return;
+    }
     if locked_by_confirm(s) {
         return;
     }
@@ -1457,8 +1471,41 @@ fn apply_profile_ui(s: &mut State, tx: &mut Tx, idx: usize) {
         "before",
         s.audio_default.iter().cloned().collect(),
     );
-    let out = apply_profile_to(&s.monitors, &p);
-    s.apply_msg = format!("profile {}: {}", p.name, profile_summary(&out));
+    // DisplayConfig + DDC writes block for seconds on some panels, so the
+    // apply runs on a worker and the frame returns at once. UI state is only
+    // touched here and in the completion update.
+    let monitors = s.monitors.clone();
+    let Some(handle) = APP.get().cloned() else {
+        // No running app (headless/tests): keep it synchronous.
+        let out = apply_profile_to(&monitors, &p);
+        finish_profile_apply(s, tx, p.name, before, out);
+        return;
+    };
+    s.profile_busy = true;
+    s.apply_msg = format!("profile {}: applying...", p.name);
+    let name = p.name.clone();
+    let p_worker = p.clone();
+    std::thread::spawn(move || {
+        let out = apply_profile_to(&monitors, &p_worker);
+        handle.update(move |s, tx| {
+            s.profile_busy = false;
+            finish_profile_apply(s, tx, name, before, out);
+        });
+    });
+    // Keep polling while the worker runs; completion schedules its own wake.
+    tx.wake_after(std::time::Duration::from_secs(1));
+}
+
+/// Apply completion on the UI thread: report, refresh the topology and arm the
+/// revert timer unless every monitor failed.
+fn finish_profile_apply(
+    s: &mut State,
+    tx: &mut Tx,
+    name: String,
+    before: display_core::Profile,
+    out: Vec<(String, Result<(), String>)>,
+) {
+    s.apply_msg = format!("profile {name}: {}", profile_summary(&out));
     // Every monitor failed: nothing changed, so nothing to revert.
     if out.iter().all(|(_, r)| r.is_err()) {
         return;
@@ -1466,7 +1513,7 @@ fn apply_profile_ui(s: &mut State, tx: &mut Tx, idx: usize) {
     // Attach/detach changed the topology: refresh the lists.
     reload_monitors_keep_selection(s);
     s.confirm = Some(Confirm {
-        name: p.name,
+        name,
         kind: ConfirmKind::Profile(before),
         deadline: tx.clock() + CONFIRM_SECS as f64,
         left: CONFIRM_SECS,
@@ -2162,6 +2209,7 @@ fn init() -> State {
         details_open: false,
         borderless: settings.borderless.clone(),
         app_display: settings.app_display.clone(),
+        profile_busy: false,
         app_display_placed: std::collections::HashSet::new(),
         own_process_hwnds: std::collections::HashSet::new(),
         border_retry: std::collections::HashMap::new(),
@@ -3485,7 +3533,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let profile_sel = s.profile_sel.min(s.profiles.len().saturating_sub(1));
     // While a revert is pending, profile edits are refused (see
     // `locked_by_confirm`); the buttons read as disabled to match.
-    let locked = s.confirm.is_some();
+    let locked = s.confirm.is_some() || s.profile_busy;
     let profile_list: Vec<El> = if s.profiles.is_empty() {
         vec![
             text("no saved profiles yet - arrange the displays, then save the setup below")
@@ -6572,14 +6620,11 @@ fn main() {
             // Any name that is not reserved is a saved profile.
             if !matches!(name, "borderless" | "sleep-display" | "primary") {
                 let owned = name.to_string();
-                let msg = apply_named_profile(&owned)
-                    .map(|out| format!("profile {owned}: {}", profile_summary(&out)))
-                    .unwrap_or_else(|e| e);
                 let update = reveal.clone();
                 update.update(move |s, tx| {
-                    s.apply_msg = msg.clone();
-                    if let Some(idx) = s.profiles.iter().position(|p| p.name == owned) {
-                        apply_profile_ui(s, tx, idx);
+                    match s.profiles.iter().position(|p| p.name == owned) {
+                        Some(idx) => apply_profile_ui(s, tx, idx),
+                        None => s.apply_msg = format!("no profile named {owned:?}"),
                     }
                 });
                 reveal.show();
@@ -7040,6 +7085,7 @@ fn main() {
     // Kick the poll loop once: `poll` is otherwise only reached through
     // window/tray events, and the borderless rules and the theme schedule
     // need a first tick to arm their own wake timers.
+    let _ = APP.set(app.handle());
     app.handle()
         .update(|_, tx| tx.wake_after(std::time::Duration::from_secs(1)));
     app.run();
@@ -7256,6 +7302,7 @@ mod tests {
             details_open: false,
             borderless: None,
             app_display: None,
+            profile_busy: false,
             border_retry: std::collections::HashMap::new(),
             border_rule_ids: std::collections::HashSet::new(),
             profile_hotkeys: std::collections::HashMap::new(),
