@@ -1667,37 +1667,33 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // picker needs a fresh window list, so both keep a 1 s tick (the poll loop
     // is otherwise idle between events). The block is re-read from disk here,
     // so the Settings UI and hand edits both take effect without a restart.
-    let dc_enabled = s
-        .desktop_chrome
-        .as_ref()
-        .map(|d| d.enabled)
-        .unwrap_or(false);
-    if s.borderless.as_ref().map(|b| b.enabled).unwrap_or(false)
-        || s.section == 2
-        || dc_enabled
-    {
-        // Fixture scenes set the block themselves: do not overwrite them.
-        if !fixture_enabled() {
-            s.borderless = settings::load().0.borderless;
-            s.desktop_chrome = settings::load().0.desktop_chrome;
+    // A 1 s tick always runs off fixture mode: the borderless / app-display /
+    // desktop-chrome blocks are re-read from disk, so enabling one from the
+    // CLI or by hand takes effect without restarting the tray app, and each
+    // watcher keeps running while enabled (the poll loop is otherwise idle
+    // between events). Fixture scenes set the blocks themselves and are left
+    // alone.
+    let live_poll = !fixture_enabled();
+    if live_poll || s.section == 2 {
+        if live_poll {
+            let disk = settings::load().0;
+            s.borderless = disk.borderless;
+            s.desktop_chrome = disk.desktop_chrome;
+            s.app_display = disk.app_display;
         }
         if s.borderless.as_ref().map(|b| b.enabled).unwrap_or(false) {
             borderless_apply_rules(s);
         }
-        if !fixture_enabled() {
+        if s.app_display.as_ref().map(|a| a.enabled).unwrap_or(false) {
+            app_display_apply_rules(s);
+        }
+        if live_poll {
             s.border_windows = display_core::window_style::enumerate_windows();
         }
         tx.wake_after(std::time::Duration::from_secs(1));
     }
     // Toast expiry first: it runs whether or not a profile apply is pending.
     let mut redraw = ddc_redraw;
-    // Per-app display assignment: re-read the block and move matching windows
-    // (the same 1 s tick as borderless).
-    if !fixture_enabled() && s.app_display.as_ref().map(|a| a.enabled).unwrap_or(false) {
-        s.app_display = settings::load().0.app_display;
-        app_display_apply_rules(s);
-        tx.wake_after(std::time::Duration::from_secs(1));
-    }
     // Desktop chrome: double-click on the desktop toggles the icons. A 100 ms
     // tick while enabled catches a click edge quickly enough to feel native;
     // otherwise the poll loop is idle.
