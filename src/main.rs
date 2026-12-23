@@ -1726,7 +1726,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if !fixture_enabled()
         && s.desktop_chrome
             .as_ref()
-            .map(|d| d.enabled && d.double_click_icons)
+            .map(|d| d.double_click_icons)
             .unwrap_or(false)
     {
         let probe = display_core::desktop_chrome::probe();
@@ -4966,12 +4966,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             "Desktop",
             &t,
             vec![
-                toggle("dc-enabled", "Enable", dc.enabled, t, &k, |s, _| {
-                    desktop_chrome_update(s, |dc| dc.enabled = !dc.enabled)
-                }),
                 toggle(
                     "dc-doubleclick",
-                    "Double-click desktop hides icons",
+                    "Double-click desktop: hide icons + auto-hide taskbar",
                     dc.double_click_icons,
                     t,
                     &k,
@@ -5086,6 +5083,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     if icons_hidden { "hidden" } else { "shown" }
                 ))
                 .key("dc-icons-state")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+                text(format!(
+                    "taskbar: {}",
+                    if taskbar_now { "auto-hide" } else { "always visible" }
+                ))
+                .key("dc-taskbar-state")
                 .font(type_::LABEL)
                 .color(t.text_secondary),
                 text(s.dc_msg.clone())
@@ -6275,7 +6279,7 @@ fn run_doctor() {
         Some(b) => {
             println!("borderless: on rules={}", b.rules.len());
     match &st.desktop_chrome {
-        Some(dc) if dc.enabled => {
+        Some(dc) if dc.double_click_icons || dc.taskbar_autohide => {
             println!(
                 "desktop chrome: on (doubleClickIcons={}, taskbarAutohide={})",
                 dc.double_click_icons, dc.taskbar_autohide
