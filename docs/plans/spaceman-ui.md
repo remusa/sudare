@@ -171,11 +171,94 @@ rhythm `MODAL.{top,bottom,gap,margin}` 20/16/16/24; reuses the page's rails.
 | hotkey rows with `ShortcutRecorder` | `panes/shortcuts/recorder` grammar: tray is the button, keycap caps, red dot listening, `⌫`/`esc` legends, refusal names the action |
 | colour literals / `t.*` in `main.rs` | `Paint` helpers (`p.text()`, `p.muted()`, `p.row_title()`, …) |
 
+## Splitting Settings (information architecture)
+
+The Settings pane currently stacks ten unrelated cards in one scroll: Hotkeys,
+Per-app displays, Borderless, Desktop, Sleep (AC), Audio, Appearance, Night light,
+App, About. On top of that the Audio card renders a sortable list of *every*
+playback endpoint inline (`audio_list`, `SortableList::new("audio-order")`), so the
+page grows with the machine's device count and the list is the tallest thing on
+the screen.
+
+Spaceman gives each job its own sidebar pane (General, Layout, Rules, Workspaces,
+Shortcuts, Activity, Labs) and keeps a list that can grow out of the page in a
+`Customize…` modal. Sudare should do the same.
+
+### Sidebar panes (8)
+
+| # | Pane | Verb | Cards |
+|---|---|---|---|
+| 1 | Displays | arrange and tune the screens | Arrangement (preview + Save layout / Discard), Monitors list, Monitor detail (Mode, Scale, Picture) |
+| 2 | Profiles | save and apply setups | Profiles list + selected detail (Apply, Delete, Ignore missing, Audio priority), Save current |
+| 3 | Rules | which apps behave how | Borderless windows, Per-app displays |
+| 4 | Shortcuts | rebind keys | Use defaults row, one `section` per group (Window, Displays, Night light, Profiles) |
+| 5 | Night light | schedule the warm filter | Night light (enable, mode, schedule, temps/brightness, transition), Whitelist, Offsets |
+| 6 | Audio | choose the output | Output (default + picker), Priority order (`Customize…`) |
+| 7 | Appearance | theme and accent | Theme segmented, accent swatches, Reduce motion, Windows theme (opt-in) |
+| 8 | General | everything else | App (Start at login, Pin on top, Show on change), Desktop, Sleep (AC), About |
+
+- Sidebar order is the order above; `Displays` opens first. Sidebar keys
+  `pane-displays`, `pane-profiles`, `pane-rules`, `pane-shortcuts`,
+  `pane-night-light`, `pane-audio`, `pane-appearance`, `pane-general`.
+- Sidebar foot: `v0.74.0` (tabular meta) and the settings source
+  (`new` / `legacy`) as the foot caption; no other chrome.
+- `Simulate display change` moves from the window footer into the Displays pane
+  as a quiet button on the Arrangement card (it is a test affordance, not a
+  session action). `Quit` moves to the sidebar foot as a quiet button beside the
+  version, or stays in the tray menu only.
+- The `theme` <- `Night light schedule` link: the `Theme follows the schedule`
+  note and the `Start / Midpoint / End` buttons move into the Night light pane
+  next to the schedule editor, so schedule semantics live in one pane.
+  Appearance keeps only Theme, accent, Reduce motion and Windows theme.
+
+### Audio, out of the page
+
+- **Audio pane, `Output` card:**
+  - `Default output` row: current endpoint name (`p.strong()`), control is a
+    `Select`/ComboBox of playback endpoints (same `set_audio_now` path as today).
+  - `Priority order` row: description "Used to pick an output when devices
+    change", control is `quiet_button("Customize…")`; hidden when fewer than
+    two endpoints are reported.
+- **`Priority order…` modal** (`ModalWidth::Medium`, 560): title, one-line
+  description, then the existing `SortableList` (drag to reorder, press to make
+  default) inside the modal's card; `Done` as the default button. Escape and a
+  press outside close it; every reorder writes `audio_order` live as today.
+  The modal scrolls internally, so device count no longer grows any pane.
+- **Profiles pane:** the profile detail's `Audio priority` section keeps only
+  the endpoints that profile has chosen (compact rows + Remove), the
+  `Add output…` select and `Clear`; the full endpoint list never renders there
+  either.
+
+### Pane sizes (why this split)
+
+| Pane | Cards | Approx rows | Notes |
+|---|---:|---:|---|
+| Displays | 4 | ~18 | longest pane; monitor detail only for the selected monitor |
+| Profiles | 3 | ~8 + profiles | list grows with saved profiles |
+| Rules | 2 | ~2 + rules | rules grow; each row is one line + Remove |
+| Shortcuts | 1 | 1 + 3-4 groups | ~6 + profiles + night-light actions |
+| Night light | 3 | ~16 | schedule, look, whitelist, offsets |
+| Audio | 2 | 2 | constant size; list lives in the modal |
+| Appearance | 1 | 4 | small |
+| General | 4 | ~10 | App, Desktop, Sleep, About |
+
+No pane exceeds ~16 rows once the audio list and the group collapsibles are
+gone; the ten-card single scroll disappears.
+
+### Scenes
+
+`SCENES` switches from `s.section = usize` to a `Pane` value, and
+`--snap-all` gains one scene per pane (`displays`, `profiles`, `rules`,
+`shortcuts`, `night-light`, `audio`, `appearance`, `general`) replacing
+`settings`, `borderless`, `app-display`, `desktop-chrome`, `night-light`,
+`theme-schedule` (those scenarios move into their pane's scene). The modal
+scene adds `audio-priority`.
+
 ## Phases
 
 ### Phase 0 - baseline and harness
 
-- Render snapshots of the three existing screens at both themes into
+- Render snapshots of the existing screens at both themes into
   `docs/plans/spaceman-ui-before/` so the diff is visible.
 - Note the current 26 `SCENES` and the `--tree` output, so keys/roles that tests
   or scripts depend on are known before renames.
@@ -198,8 +281,8 @@ rhythm `MODAL.{top,bottom,gap,margin}` 20/16/16/24; reuses the page's rails.
 - Window: `bg_deep` fill; 220 sidebar + raised rounded panel with `panel_inset`;
   pane header 52 with the pane title as a level-1 heading on the text rail; body
   via `scroll_body`.
-- `State.section` becomes a `Pane` enum with the three panes; sidebar items get
-  keys (`pane-displays`, `pane-profiles`, `pane-settings`), names and
+- `State.section` becomes a `Pane` enum with the eight panes above; sidebar
+  items get keys (`pane-displays`, ..., `pane-general`), names and
   `focus_selected`. Update any scripted `section-nav` references and the scene
   helpers that set `s.section`.
 - Sidebar foot: version `v0.74.0` (tabular meta) and one status line replaced by
@@ -208,7 +291,7 @@ rhythm `MODAL.{top,bottom,gap,margin}` 20/16/16/24; reuses the page's rails.
 - Window size per Decision 3; verify `settings.window` placement restore still
   works.
 
-### Phase 3 - rebuild the three panes on cards
+### Phase 3 - rebuild the eight panes on cards
 
 - Displays: arrangement preview in a card (no change to the preview model),
   monitor list as pressable rows on `row_frame`, monitor detail as sections
@@ -216,11 +299,12 @@ rhythm `MODAL.{top,bottom,gap,margin}` 20/16/16/24; reuses the page's rails.
   Per-app displays rules with `Remove`/`add` rows on `row_frame`.
 - Profiles: list rows (`ListRow` stays, styled on the card), detail as sections;
   the `Shortcut: profile.<name>` pointer and the profile shortcut line stay.
-- Settings: order as today (Shortcuts, Per-app displays, Borderless, Desktop,
-  Sleep, Audio, Appearance, Night light, App, About) with `Collapsible` groups or
-  flat `section`s per group — pick one and keep it consistent (recommendation:
-  one `section` per group, no collapsibles; Spaceman's Shortcuts pane is a flat
-  page of sections and it reads better).
+- Rules: Borderless + Per-app displays in two cards.
+- Shortcuts: one flat `section` per group (no `Collapsible`; Spaceman's
+  Shortcuts pane is a flat page of sections and it reads better).
+- Night light, Audio (with the `Priority order…` modal), Appearance, General
+  per the IA table above. Move `Simulate display change` into the Arrangement
+  card and the theme-schedule controls into Night light.
 - Replace every `button_disabled` with `button_enabled`; remove `button_disabled`
   when nothing uses it.
 - Replace the `t: tok::Theme` parameter threading with `Paint` and delete the
