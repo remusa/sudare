@@ -184,3 +184,15 @@ rect was untouched with `fillDisplay` off, and the frame came back bit-exact
 fallback). The poll-loop rule path shares `strip`/matching but its glue has not
 been exercised on hardware yet, and the hotkey registration needs the feature
 enabled at startup.
+
+Measured 2026-12-22 on apollo with 0.61.0 (Playnite, rule `name
+Playnite.DesktopApp.exe`, `resize` on): Playnite's window is borderless by
+style already (custom chrome, no `WS_CAPTION`/`WS_THICKFRAME`), so the first
+rule pass only stripped nothing - the fill was the missing half. After
+`window_style::fill` was added to the rule path, restoring the window from the
+taskbar left it at `style=0x160b0000 rect=(0,0,2560,1440)` (the monitor rect)
+and it stayed there three seconds later. Two other fixes came out of the same
+session: rules gave up after 3 attempts, so apps that re-add their frame
+(Steam, Playnite) were left framed (retries now continue every tenth tick),
+and `poll` never ran after a windowless launch until some event happened, so
+the rules never applied at all (one 1 s wake is now requested at startup).
