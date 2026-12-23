@@ -1738,23 +1738,38 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         });
         if display_core::desktop_chrome::tick_double_click(tracker, &probe, &mut s.dc_prev_down, t)
         {
-            log_info!("desktop-chrome: double-click on desktop, toggling icons");
-            match display_core::desktop_chrome::toggle_desktop_icons() {
-                Ok(hidden) => {
-                    log_info!("desktop-chrome: toggled icons hidden={hidden}");
-                    let mut st = settings::load().0;
-                    let mut dc = st.desktop_chrome.take().unwrap_or_default();
-                    dc.icons_hidden = hidden;
-                    st.desktop_chrome = Some(dc.clone());
-                    let _ = settings::save(&st);
-                    s.desktop_chrome = Some(dc);
-                    s.dc_msg = format!(
-                        "desktop icons {}",
-                        if hidden { "hidden" } else { "shown" }
-                    );
-                    s.apply_msg = s.dc_msg.clone();
-                    redraw = true;
-                }
+            // Linked semantics: one double-click flips the pair together -
+            // hide the icons AND auto-hide the taskbar (Windows reveals it
+            // on hover), and the next one restores both. The two toggles
+            // stay independently controllable from Settings/CLI.
+            let want = !(s.dc_live_icons.unwrap_or(false) && s.dc_live_taskbar.unwrap_or(false));
+            log_info!("desktop-chrome: double-click on desktop, flipping pair to {want}");
+            match dc_set_icons(Some(want)) {
+                Ok(hidden) => match display_core::desktop_chrome::set_taskbar_autohide(want) {
+                    Ok(now) => {
+                        log_info!(
+                            "desktop-chrome: icons hidden={hidden}, taskbar autohide={now}"
+                        );
+                        let mut st = settings::load().0;
+                        let mut dc = st.desktop_chrome.take().unwrap_or_default();
+                        dc.enabled = true;
+                        dc.icons_hidden = hidden;
+                        dc.taskbar_autohide = now;
+                        st.desktop_chrome = Some(dc.clone());
+                        let _ = settings::save(&st);
+                        s.desktop_chrome = Some(dc);
+                        s.dc_live_icons = Some(hidden);
+                        s.dc_live_taskbar = Some(now);
+                        s.dc_msg = format!(
+                            "icons {} + taskbar auto-hide {}",
+                            if hidden { "hidden" } else { "shown" },
+                            if now { "on" } else { "off" }
+                        );
+                        s.apply_msg = s.dc_msg.clone();
+                        redraw = true;
+                    }
+                    Err(e) => s.dc_msg = format!("taskbar: {e}"),
+                },
                 Err(e) => s.dc_msg = format!("toggle icons: {e}"),
             }
         }
