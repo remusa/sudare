@@ -836,8 +836,49 @@ pub fn pause_reason(nl: &NightLightSettings) -> Option<String> {
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
     };
-    use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN};
+    use windows::Win32::UI::Shell::{
+        SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+    /// Whether the foreground window really is fullscreen: it covers its
+    /// monitor and has no caption frame. `QUNS_BUSY` alone is too broad (a
+    /// maximized borderless app sets it), so the geometry decides.
+    fn foreground_is_fullscreen() -> bool {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, GetWindowRect, GWL_STYLE, WS_CAPTION, WS_THICKFRAME,
+        };
+        // SAFETY: plain queries on the foreground handle; the monitor info
+        // struct is caller-owned and sized before the call.
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_invalid() {
+                return false;
+            }
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            if style & (WS_CAPTION.0 | WS_THICKFRAME.0) != 0 {
+                return false;
+            }
+            let mut wr = RECT::default();
+            if GetWindowRect(hwnd, &mut wr).is_err() {
+                return false;
+            }
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+                return false;
+            }
+            let mr = mi.rcMonitor;
+            wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom
+        }
+    }
 
     // Foreground exe name, for the whitelist.
     let exe = (|| {
@@ -885,7 +926,10 @@ pub fn pause_reason(nl: &NightLightSettings) -> Option<String> {
     if nl.fullscreen_pause {
         // SAFETY: plain query returning a state enum; no preconditions.
         if let Ok(state) = unsafe { SHQueryUserNotificationState() } {
-            if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY {
+            let fullscreen = state == QUNS_RUNNING_D3D_FULL_SCREEN
+                || (matches!(state, QUNS_BUSY | QUNS_PRESENTATION_MODE)
+                    && foreground_is_fullscreen());
+            if fullscreen {
                 return Some(format!("fullscreen {state:?}"));
             }
         }

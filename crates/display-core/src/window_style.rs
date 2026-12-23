@@ -420,6 +420,24 @@ mod win {
         Some((r.left, r.top, r.right - r.left, r.bottom - r.top))
     }
 
+    /// Move/resize a window to `(x, y, width, height)` without touching its
+    /// styles, and do nothing when it already matches. Windows with custom
+    /// chrome (Playnite, games) are borderless from the start, so `strip`
+    /// finds nothing to remove - the fill is the part the user asked for.
+    pub fn fill(hwnd: isize, (x, y, w, h): (i32, i32, i32, i32)) -> Result<(), String> {
+        let hwnd = HWND(hwnd as *mut _);
+        let rect = rect_of(hwnd).ok_or("window is gone")?;
+        if rect.left == x
+            && rect.top == y
+            && rect.right - rect.left == w
+            && rect.bottom - rect.top == h
+        {
+            return Ok(());
+        }
+        unsafe { SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) }
+            .map_err(|e| format!("resize: {e}"))
+    }
+
     /// Default rule text for a match kind (the value the picker fills in).
     pub fn default_text(kind: MatchKind, window: &WindowRef) -> String {
         match kind {
@@ -432,8 +450,8 @@ mod win {
 
 #[cfg(windows)]
 pub use win::{
-    active_window, default_text, enumerate_windows, is_borderless, is_minimized, record_style,
-    reframe, restore, strip, window_rect,
+    active_window, default_text, enumerate_windows, fill, is_borderless, is_minimized,
+    record_style, reframe, restore, strip, window_rect,
 };
 
 /// No window styles to manage off Windows: the workspace still compiles and
@@ -476,6 +494,11 @@ pub fn is_borderless(_hwnd: isize) -> bool {
 #[cfg(not(windows))]
 pub fn window_rect(_hwnd: isize) -> Option<(i32, i32, i32, i32)> {
     None
+}
+
+#[cfg(not(windows))]
+pub fn fill(_hwnd: isize, _target: (i32, i32, i32, i32)) -> Result<(), String> {
+    Err("windows only".into())
 }
 
 #[cfg(not(windows))]

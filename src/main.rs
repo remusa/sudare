@@ -2427,8 +2427,16 @@ fn borderless_toggle(settings: &settings::Settings) -> String {
             Some(before) => display_core::window_style::restore(w.hwnd, before)
                 .map(|()| format!("framed {name}"))
                 .unwrap_or_else(|e| format!("restore {name}: {e}")),
-            // Someone else made it borderless: we do not know its old styles,
-            // so put a plain caption frame back.
+            // Already borderless without our help (custom chrome, a game in
+            // fullscreen): filling is what the toggle is for, framing would
+            // only add a title bar nobody asked for.
+            None if b.fill_display => match border_fill_target(&monitors(), &w.display, w.hwnd) {
+                Some(rect) => display_core::window_style::fill(w.hwnd, rect)
+                    .map(|()| format!("filled {name}"))
+                    .unwrap_or_else(|e| format!("fill {name}: {e}")),
+                None => format!("{name} is already borderless"),
+            },
+            // No saved styles and no fill wanted: put a plain caption back.
             None => display_core::window_style::reframe(w.hwnd)
                 .map(|()| format!("framed {name}"))
                 .unwrap_or_else(|e| format!("restore {name}: {e}")),
@@ -2466,20 +2474,12 @@ fn borderless_apply_rules(s: &mut State) {
     let windows = display_core::window_style::enumerate_windows();
     let live: std::collections::HashSet<isize> = windows.iter().map(|w| w.hwnd).collect();
     for w in windows {
-        if w.borderless || display_core::window_style::is_minimized(w.hwnd) {
+        if display_core::window_style::is_minimized(w.hwnd) {
             continue;
         }
         let Some(idx) = display_core::window_style::active_rule_index(&rules, &w) else {
             continue;
         };
-        let attempts = s.border_retry.entry(w.hwnd).or_insert(0u32);
-        *attempts = attempts.saturating_add(1);
-        // Every tick for the first tries, then every tenth: an app that
-        // re-adds its frame (Steam, Playnite) keeps being handled instead of
-        // being dropped after three attempts.
-        if *attempts > 3 && *attempts % 10 != 0 {
-            continue;
-        }
         let rule = &rules[idx];
         let target = if rule.resize {
             border_fill_target(
@@ -2490,6 +2490,24 @@ fn borderless_apply_rules(s: &mut State) {
         } else {
             None
         };
+        // Custom-chrome windows (Playnite, games) are borderless already:
+        // there is no frame to strip, but the fill still has to happen.
+        if w.borderless {
+            if let Some(rect) = target
+                && let Err(e) = display_core::window_style::fill(w.hwnd, rect)
+            {
+                log_warn!("borderless fill {:?}: {e}", w.title);
+            }
+            continue;
+        }
+        let attempts = s.border_retry.entry(w.hwnd).or_insert(0u32);
+        *attempts = attempts.saturating_add(1);
+        // Every tick for the first tries, then every tenth: an app that
+        // re-adds its frame (Steam, Playnite) keeps being handled instead of
+        // being dropped after three attempts.
+        if *attempts > 3 && *attempts % 10 != 0 {
+            continue;
+        }
         match display_core::window_style::strip(w.hwnd, target) {
             Ok(before) => {
                 log_info!("borderless rule: {:?}", w.title);
