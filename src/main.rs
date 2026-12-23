@@ -2611,6 +2611,85 @@ fn borderless_by_query(query: &str, want: bool) -> Result<String, String> {
     Ok(msg)
 }
 
+/// `sudare assign ...`.
+fn run_assign_cli(args: &[String]) -> Result<(), String> {
+    use settings::AppDisplayRuleEntry;
+    if args.is_empty() || args[0] == "list" {
+        let (st, _) = settings::load();
+        let ad = st.app_display.unwrap_or_default();
+        println!("enabled: {}", ad.enabled);
+        if ad.rules.is_empty() {
+            println!("no rules");
+        }
+        for r in &ad.rules {
+            println!(
+                "  {}{} -> {} ({}){}",
+                r.exe,
+                if r.title_contains.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", r.title_contains)
+                },
+                r.monitor_name,
+                r.placement,
+                if r.ignore { " (ignore when detached)" } else { "" }
+            );
+        }
+        return Ok(());
+    }
+    if args[0] == "remove" {
+        let q = args.get(1).ok_or("usage: sudare assign remove <exe>")?;
+        let mut st = settings::load().0;
+        let mut ad = st.app_display.take().unwrap_or_default();
+        ad.rules.retain(|r| !r.exe.eq_ignore_ascii_case(q));
+        st.app_display = Some(ad);
+        settings::save(&st).map_err(|e| e.to_string())?;
+        println!("removed {q}");
+        return Ok(());
+    }
+    // assign <exe> <monitor> [--placement ...]
+    let exe = args[0].clone();
+    let mon_q = args.get(1).ok_or("usage: sudare assign <exe> <monitor-index|stable-id>")?;
+    let mut placement = "keep".to_string();
+    let mut i = 2;
+    while i < args.len() {
+        if args[i] == "--placement" {
+            placement = args.get(i + 1).cloned().unwrap_or_default();
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if display_core::window_place::Placement::parse(&placement).is_none() {
+        return Err(format!("bad placement {placement:?}"));
+    }
+    let ms = display_core::monitors();
+    let m = if let Ok(idx) = mon_q.parse::<usize>() {
+        ms.get(idx.saturating_sub(1))
+            .ok_or_else(|| format!("no monitor {idx}"))?
+    } else {
+        ms.iter()
+            .find(|m| m.stable_id.eq_ignore_ascii_case(mon_q) || m.id.eq_ignore_ascii_case(mon_q) || m.name.eq_ignore_ascii_case(mon_q))
+            .ok_or_else(|| format!("no monitor {mon_q:?}"))?
+    };
+    let mut st = settings::load().0;
+    let mut ad = st.app_display.take().unwrap_or_default();
+    ad.enabled = true;
+    ad.rules.retain(|r| !r.exe.eq_ignore_ascii_case(&exe));
+    ad.rules.push(settings::AppDisplayRuleEntry {
+        exe: exe.clone(),
+        title_contains: String::new(),
+        monitor: m.stable_id.clone(),
+        monitor_name: if m.name.is_empty() { m.id.clone() } else { m.name.clone() },
+        placement,
+        ignore: true,
+    });
+    st.app_display = Some(ad);
+    settings::save(&st).map_err(|e| e.to_string())?;
+    println!("assigned {} to {}", exe, m.stable_id);
+    Ok(())
+}
+
 /// `sudare borderless [toggle|status|--json|on <exe>|off <exe>]`.
 fn run_borderless_cli(args: &[String]) -> Result<(), String> {
     let st = settings::load().0;
@@ -5532,6 +5611,22 @@ fn run_doctor() {
     match &st.borderless {
         Some(b) => {
             println!("borderless: on rules={}", b.rules.len());
+    match &st.app_display {
+        Some(ad) if ad.enabled => {
+            println!("app-display: on rules={}", ad.rules.len());
+            for r in &ad.rules {
+                let attached = display_core::resolve_monitor(&display_core::monitors(), &r.monitor).is_some();
+                println!(
+                    "  {} -> {} ({}){}",
+                    r.exe,
+                    r.monitor_name,
+                    r.placement,
+                    if attached { "" } else { " [detached]" }
+                );
+            }
+        }
+        _ => println!("app-display: off"),
+    }
             for r in &b.rules {
                 println!(
                     "  rule [{}] {} {}",
@@ -5882,6 +5977,16 @@ fn main() {
         return;
     }
 
+    // `sudare assign <exe> <monitor-index|stable-id> [--placement keep|fill|maximize]`
+    // `sudare assign list` / `sudare assign remove <exe>`.
+    if args.first().map(String::as_str) == Some("assign") {
+        if let Err(e) = run_assign_cli(&args[1..]) {
+            eprintln!("sudare: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // `sudare borderless [toggle|status|--json|on <exe>|off <exe>]`: strip or
     // restore the active (or named) window's frame.
     if args.first().map(String::as_str) == Some("borderless") {
@@ -6179,6 +6284,9 @@ fn main() {
                 }
                 "sleep-display" | "sleep display" => {
                     eprintln!("sudare: {}", sleep_display_msg());
+                }
+                "assign" => {
+                    eprintln!("sudare: assign is CLI-only; use `sudare assign ...`");
                 }
                 "borderless" => {
                     let mut cur = settings::load().0;
