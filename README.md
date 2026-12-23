@@ -20,7 +20,7 @@ light.
 - [x] Scale readout (effective DPI)
 - [x] Primary display switching
 - [x] Named display profiles: save, apply, list, via UI, CLI and hotkeys
-- [x] Global hotkeys with a rebinding UI
+- [x] Global hotkeys with a rebinding UI, one registry for reserved actions, night light and profiles (`sudare shortcuts list|set|clear|reset|defaults`)
 - [x] DDC/CI brightness and contrast for external monitors
 - [x] System sleep / display-off timeout control (AC)
 - [x] Scale apply (per-monitor step read/write; Windows applies it at sign-in)

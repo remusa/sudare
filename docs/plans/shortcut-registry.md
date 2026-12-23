@@ -1,6 +1,9 @@
 # Shortcut registry consolidation
 
-Status: draft, 2026-12-23.
+Status: phases 1-3 implemented 2026-12-23 (`src/shortcuts.rs`); phase 4
+(conflict polish, live re-registration) and phase 5 (remove the legacy maps) are
+open. The appended section at the bottom records what shipped and what it
+changed.
 
 Companion fix: the night-light and profile shortcut recorders were rendering a
 fresh local `ShortcutRecorderState` while their press handler mutated a different
@@ -248,3 +251,27 @@ Keep the old commands as deprecated aliases for one release:
 - No new chord parser keys.
 - No change to which Win32 registration API is used.
 - No removal of legacy settings fields in the migration phase.
+
+## What shipped (2026-12-23)
+
+- `src/shortcuts.rs`: `ShortcutsSettings { defaults, bindings }`, `Action`,
+  `Group`, `Registry::{from_settings, refresh, chord, registrations, conflicts,
+  set, clear, reset, rename_profile, apply_to_settings}`, `migrate_legacy`.
+- `settings.rs`: the `shortcuts` block is parsed and always written; when it is
+  absent the two legacy maps are migrated on load.
+- Settings > Hotkeys is the only editor: a `Use defaults` switch, a summary with
+  conflicts, one collapsible per group, per-row `Reset`, and `default` /
+  `custom` / `inactive` markers. The profile-detail and night-light recorders are
+  replaced by pointer rows.
+- CLI/stdin: `sudare shortcuts list [--json] | set <action> <chord> |
+  clear <action> | reset <action> | defaults on|off`. `hotkey <name> <chord>` and
+  `night-light hotkey ...` still work and now write through the registry.
+- The hotkey listener dispatches namespaced ids (`window.primary`,
+  `display.sleep`, `nightlight.<action>`, `profile.<name>`) and still accepts the
+  legacy spellings until the next restart.
+- `Backspace` on a recorder stores an explicit `null`, so a cleared action stays
+  cleared even with defaults on. `Reset` removes the entry so the default returns.
+- Reassigning a chord another action owns is refused in the UI and the CLI.
+
+Open: live re-registration (the listener has no replace handle yet), a conflict
+badge beyond the text row, and deleting the legacy `hotkeys` mirror.
