@@ -133,6 +133,8 @@ struct State {
     /// A background DDC read for the selected monitor is in flight.
     controls_loading: bool,
     apply_msg: String,
+    /// ShortcutRecorder state per profile, for the in-profile hotkey editor.
+    profile_hotkeys: std::collections::HashMap<String, rune_kit::ShortcutRecorderState>,
     /// RegisterHotKey results ("gaming=ok office=FAIL(...)"), empty when off.
     hotkey_status: String,
     /// Effective chord text per binding (saved or default), persisted on save.
@@ -2155,6 +2157,7 @@ fn init() -> State {
         borderless: settings.borderless.clone(),
         border_retry: std::collections::HashMap::new(),
         border_rule_ids: std::collections::HashSet::new(),
+        profile_hotkeys: std::collections::HashMap::new(),
         nl_manual,
         nl_location,
         border_windows: display_core::window_style::enumerate_windows(),
@@ -2995,6 +2998,60 @@ fn save_profile_audio_ids(name: &str, ids: &[String]) -> Result<(), String> {
 /// The selected profile's audio priority list: reorder on the grip, remove a
 /// row, add any endpoint that is not listed yet, or clear it. The order is the
 /// order `apply_profile_to` tries the endpoints in.
+fn profile_hotkey_editor(
+    name: &str,
+    hotkeys: &std::collections::BTreeMap<String, String>,
+    t: tok::Theme,
+    k: &rune_kit::Kit,
+) -> El {
+    let recorder_state = rune_kit::ShortcutRecorderState::new(
+        hotkeys
+            .get(name)
+            .and_then(|t| display_core::parse_chord(t))
+            .and_then(|c| rune_shortcut(&c)),
+    );
+    let profile_name = name.to_string();
+    let profile_name2 = profile_name.clone();
+    field(
+        "hotkey",
+        &t,
+        rune_kit::ShortcutRecorder::new(
+            format!("profile-hotkey-{profile_name}"),
+            &recorder_state,
+            move |s: &mut State| {
+                s.profile_hotkeys
+                    .entry(profile_name2.clone())
+                    .or_insert_with(rune_kit::ShortcutRecorderState::default)
+            },
+        )
+        .label("Hotkey")
+        .width(200.0)
+        .on_change(move |s: &mut State, shortcut: Option<&rune::Shortcut>, _tx: &mut Tx| {
+            let Some(shortcut) = shortcut else {
+                s.hotkeys.remove(&profile_name);
+                save_settings(s);
+                s.apply_msg = format!("{profile_name}: hotkey cleared");
+                return Ok(());
+            };
+            let text = shortcut.to_string();
+            match display_core::parse_chord(&text) {
+                Some(chord) => {
+                    s.hotkeys.insert(profile_name.clone(), chord.to_string());
+                    save_settings(s);
+                    s.apply_msg = format!(
+                        "{profile_name}: {chord}; restart Sudare to register"
+                    );
+                    Ok(())
+                }
+                None => Err(rune::ShortcutError::InvalidAccelerator(format!(
+                    "{text}: use ctrl/shift/alt + pgup/pgdn/home/f14/f15"
+                ))),
+            }
+        })
+        .build(k),
+    )
+}
+
 fn profile_audio_editor(
     name: &str,
     ids: &[String],
@@ -3430,6 +3487,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     &k,
                     &mut overlays,
                 ),
+                profile_hotkey_editor(&name, &s.hotkeys, t, &k),
             ]
         }
     };
@@ -6224,6 +6282,36 @@ fn main() {
                 update.update(move |s, _| s.apply_msg = msg.clone());
                 return;
             }
+            // Any name that is not reserved is a saved profile.
+            if !matches!(name, "borderless" | "sleep-display" | "primary") {
+                let owned = name.to_string();
+                let msg = apply_named_profile(&owned)
+                    .map(|out| format!("profile {owned}: {}", profile_summary(&out)))
+                    .unwrap_or_else(|e| e);
+                let update = reveal.clone();
+                update.update(move |s, tx| {
+                    s.apply_msg = msg.clone();
+                    if let Some(idx) = s.profiles.iter().position(|p| p.name == owned) {
+                        apply_profile_ui(s, tx, idx);
+                    }
+                });
+                reveal.show();
+                return;
+            }
+            if name == "primary" {
+                if let Ok(out) = apply_named_profile("primary") {
+                    let msg = format!("primary: {}", profile_summary(&out));
+                    let update = reveal.clone();
+                    update.update(move |s, _| s.apply_msg = msg.clone());
+                }
+                reveal.show();
+                return;
+            }
+
+            // Profile hotkey binding is reserved at the app level (primary)
+            // and otherwise looked up in settings.hotkeys by profile name, so
+            // a profile only gets a hotkey when the user binds one in the
+            // profile detail panel (below).
             if name == "borderless" {
                 let msg = borderless_toggle(&settings::load().0);
                 let update = reveal.clone();
@@ -6882,6 +6970,7 @@ mod tests {
             borderless: None,
             border_retry: std::collections::HashMap::new(),
             border_rule_ids: std::collections::HashSet::new(),
+            profile_hotkeys: std::collections::HashMap::new(),
             border_windows: Vec::new(),
             border_window_select: rune_kit::SelectState::default(),
             border_msg: String::new(),
@@ -6930,7 +7019,7 @@ mod tests {
     #[test]
     fn tray_menu_lists_profiles_and_only_offers_keep_when_pending() {
         use rune::TrayItem;
-        let names = vec!["gaming".to_string(), "office".to_string()];
+        let names = vec!["work".to_string(), "gaming".to_string()];
         // Flattens the menu, descending into submenus: profile entries live
         // inside the Profiles submenu.
         fn ids(items: Vec<TrayItem>) -> Vec<String> {
@@ -6945,7 +7034,7 @@ mod tests {
             out
         }
         let idle = ids(tray_menu(&names, false, false, false, None, ("System", false, false), false, false));
-        assert!(idle.contains(&"profile:gaming".to_string()));
+        assert!(idle.contains(&"profile:work".to_string()));
         assert!(!idle.contains(&"keep".to_string()));
 
         let pending = ids(tray_menu(&names, false, false, false, Some("gaming"), ("Schedule", false, true), true, true));
@@ -7044,16 +7133,16 @@ mod tests {
 
     #[test]
     fn hotkey_overrides_apply_and_junk_falls_back() {
+        // Profiles are user-defined; the reserved bindings are primary,
+        // borderless and sleep-display. A saved chord overrides the default
+        // for its name; junk falls back instead of disabling it.
         let mut st = crate::settings::Settings::default();
-        let d = hotkey_bindings(&st);
-        assert_eq!((d[0].0.as_str(), d[0].1.key), ("gaming", display_core::ChordKey::PageUp));
-
-        st.hotkeys.insert("gaming".into(), "ctrl+shift+alt+f14".into());
-        st.hotkeys.insert("office".into(), "not a chord".into());
+        st.hotkeys.insert("primary".into(), "ctrl+shift+alt+f14".into());
+        st.hotkeys.insert("gaming".into(), "not a chord".into());
         let b = hotkey_bindings(&st);
         assert_eq!(b[0].1.key, display_core::ChordKey::F14);
-        // Junk in the file must not disable a working default binding.
-        assert_eq!(b[1].1.key, display_core::ChordKey::PageDown);
+        // The junk entry is dropped, so the working default stays in place.
+        assert!(b.iter().all(|(n, _)| n != "gaming"));
     }
 
     #[test]

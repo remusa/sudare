@@ -932,8 +932,8 @@ pub fn parse_chord(s: &str) -> Option<Chord> {
 pub fn default_hotkeys() -> Vec<(String, Chord)> {
     let c = |key| Chord { ctrl: true, shift: true, alt: true, key };
     vec![
-        ("gaming".to_string(), c(ChordKey::PageUp)),
-        ("office".to_string(), c(ChordKey::PageDown)),
+        // Reserved app-level bindings only; profiles are user-defined and
+        // each carries its own chord (see Settings.hotkeys keyed by name).
         ("primary".to_string(), c(ChordKey::Home)),
         // Reserved for the borderless toggle (the app routes it, not a profile).
         ("borderless".to_string(), c(ChordKey::F15)),
@@ -1861,11 +1861,11 @@ mod tests {
         assert!(parse_chord("pgup").is_none());
         assert!(parse_chord("ctrl+n").is_none());
         assert!(parse_chord("").is_none());
-        // Defaults: ^+!PgUp gaming, ^+!PgDn office, ^+!Home primary.
+        // Defaults: ^+!Home primary, ^+!F15 borderless, ^+!F14 sleep-display.
         let d = default_hotkeys();
-        assert_eq!((d[0].0.as_str(), d[0].1.key), ("gaming", ChordKey::PageUp));
-        assert_eq!((d[1].0.as_str(), d[1].1.key), ("office", ChordKey::PageDown));
-        assert_eq!((d[2].0.as_str(), d[2].1.key), ("primary", ChordKey::Home));
+        assert_eq!((d[0].0.as_str(), d[0].1.key), ("primary", ChordKey::Home));
+        assert_eq!((d[1].0.as_str(), d[1].1.key), ("borderless", ChordKey::F15));
+        assert_eq!((d[2].0.as_str(), d[2].1.key), ("sleep-display", ChordKey::F14));
     }
 
     #[test]
