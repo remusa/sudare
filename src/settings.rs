@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::nightlight::NightLightSettings;
+use crate::shortcuts::ShortcutsSettings;
 use crate::theme::ThemePref;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -44,6 +45,8 @@ pub struct Inner {
     // Sudare-only: named display profiles and their chords (see ProfileEntry).
     pub profiles: Option<BTreeMap<String, ProfileEntry>>,
     pub hotkeys: Option<BTreeMap<String, String>>,
+    // Sudare-only: the one shortcut registry block.
+    pub shortcuts: Option<ShortcutsSettings>,
     pub theme: Option<String>,
     // Sudare-only: opt-in Windows app+system theme switching.
     pub windows_theme: Option<bool>,
@@ -83,7 +86,10 @@ pub struct Settings {
     /// Named display profiles, persisted as text so the JSON stays readable.
     pub profiles: BTreeMap<String, ProfileEntry>,
     /// Profile name (or "primary") -> chord text like `ctrl+shift+alt+pgup`.
+    /// Legacy mirror; the registry in [`crate::shortcuts`] is authoritative.
     pub hotkeys: BTreeMap<String, String>,
+    /// Canonical shortcut registry: defaults toggle plus namespaced bindings.
+    pub shortcuts: ShortcutsSettings,
     /// System / Light / Dark, persisted as the legacy theme string.
     pub theme: ThemePref,
     /// Opt-in Windows app+system theme switching (LightSwitch parity).
@@ -381,6 +387,13 @@ fn parse(text: &str) -> Option<Settings> {
         let inner: Inner = serde_json::from_str(text).ok()?;
         SettingsFile { settings: inner }
     };
+    let legacy_hotkeys = file.settings.hotkeys.clone().unwrap_or_default();
+    let legacy_night_light = file.settings.night_light.clone();
+    let shortcuts = file
+        .settings
+        .shortcuts
+        .clone()
+        .unwrap_or_else(|| crate::shortcuts::migrate_legacy(&legacy_hotkeys, legacy_night_light.as_ref()));
     Some(Settings {
         show_ui_on_monitor_change: file.settings.show_ui_on_monitor_change.unwrap_or(false),
         keyboard_brightness_shortcut: file
@@ -407,6 +420,7 @@ fn parse(text: &str) -> Option<Settings> {
         borderless: file.settings.borderless,
         app_display: file.settings.app_display,
         desktop_chrome: file.settings.desktop_chrome,
+        shortcuts,
     })
 }
 
@@ -435,7 +449,7 @@ pub fn save(settings: &Settings) -> std::io::Result<()> {
     save_to(&path, settings)
 }
 
-fn save_to(path: &std::path::Path, settings: &Settings) -> std::io::Result<()> {
+pub(crate) fn save_to(path: &std::path::Path, settings: &Settings) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -460,6 +474,7 @@ fn save_to(path: &std::path::Path, settings: &Settings) -> std::io::Result<()> {
             borderless: settings.borderless.clone(),
             app_display: settings.app_display.clone(),
             desktop_chrome: settings.desktop_chrome.clone(),
+            shortcuts: Some(settings.shortcuts.clone()),
             ..Default::default()
         },
     };

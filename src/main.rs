@@ -24,6 +24,7 @@ mod log;
 mod nightlight;
 mod power;
 mod settings;
+mod shortcuts;
 mod theme;
 
 // File log lines: the tray app has no console, so failures must be written
@@ -142,16 +143,14 @@ struct State {
     /// A background DDC read for the selected monitor is in flight.
     controls_loading: bool,
     apply_msg: String,
-    /// ShortcutRecorder state per profile, for the in-profile hotkey editor.
-    profile_hotkeys: std::collections::HashMap<String, rune_kit::ShortcutRecorderState>,
-    /// Recorder state for the Night light hotkey rows.
-    nl_hotkeys: std::collections::HashMap<String, rune_kit::ShortcutRecorderState>,
     /// RegisterHotKey results ("gaming=ok office=FAIL(...)"), empty when off.
     hotkey_status: String,
-    /// Effective chord text per binding (saved or default), persisted on save.
-    hotkeys: std::collections::BTreeMap<String, String>,
+    /// The single shortcut registry: actions, defaults and explicit bindings.
+    shortcuts: shortcuts::Registry,
+    /// Which shortcut groups are expanded in Settings.
+    shortcut_groups_open: std::collections::HashMap<shortcuts::Group, bool>,
     /// Editable rows: (binding name, shortcut recorder state).
-    chord_recorders: Vec<(String, rune_kit::ShortcutRecorderState)>,
+    chord_recorders: std::collections::BTreeMap<String, rune_kit::ShortcutRecorderState>,
     hotkey_msg: String,
     /// AC sleep/display-off timeouts (None when unreadable).
     sleep: Option<power::SleepSettings>,
@@ -1357,7 +1356,7 @@ fn save_settings(s: &State) {
     cur.show_ui_on_monitor_change = s.show_on_change;
     cur.keyboard_brightness_shortcut = s.shortcut.clone();
     cur.pinned_window = s.pinned;
-    cur.hotkeys = s.hotkeys.clone();
+    s.shortcuts.apply_to_settings(&mut cur);
     cur.theme = s.theme;
     cur.windows_theme = s.windows_theme;
     cur.windows_theme_prev = s.windows_theme_prev;
@@ -1395,40 +1394,10 @@ fn hotkey_bindings(st: &settings::Settings) -> Vec<(String, display_core::Chord)
         .collect()
 }
 
-/// Every hotkey that should actually be registered with the OS: the reserved
-/// bindings plus any valid user-saved chord (profile hotkeys and night-light
-/// actions). `hotkey_bindings` stays reserved-only so the Settings chord rows
-/// and tests keep their original shape.
+/// Every hotkey that should actually be registered with the OS, from the
+/// one registry (reserved actions, night-light actions and profiles).
 fn registered_hotkey_bindings(st: &settings::Settings) -> Vec<(String, display_core::Chord)> {
-    let mut out = hotkey_bindings(st);
-    for (name, text) in &st.hotkeys {
-        if out.iter().any(|(n, _)| n == name) {
-            continue;
-        }
-        if let Some(chord) = display_core::parse_chord(text) {
-            out.push((name.clone(), chord));
-        }
-    }
-    if let Some(nl) = &st.night_light {
-        for (name, text) in &nl.hotkeys {
-            let registered = format!("night-light-{name}");
-            if out.iter().any(|(n, _)| n == &registered) {
-                continue;
-            }
-            if let Some(chord) = display_core::parse_chord(text) {
-                out.push((registered, chord));
-            }
-        }
-    }
-    out.retain(|(name, _)| {
-        name != "borderless"
-            || st
-                .borderless
-                .as_ref()
-                .map(|b| b.enabled)
-                .unwrap_or(false)
-    });
-    out
+    shortcuts::Registry::from_settings(st).registrations()
 }
 
 /// Our chord as Rune's `Shortcut`, for the recorder's initial value. None when
@@ -2295,20 +2264,19 @@ fn init() -> State {
         .collect();
     // Chord rows start from the effective binding (saved text if it parses,
     // else the default) so the UI never shows a chord that is not in force.
-    let mut hotkeys = settings.hotkeys.clone();
-    let chord_recorders: Vec<(String, rune_kit::ShortcutRecorderState)> = hotkey_bindings(&settings)
-        .into_iter()
-        .map(|(name, chord)| {
-            let text = hotkeys
-                .get(&name)
-                .filter(|t| display_core::parse_chord(t).is_some())
-                .cloned()
-                .unwrap_or_else(|| chord.to_string());
-            hotkeys.insert(name.clone(), text.clone());
-            let shortcut = display_core::parse_chord(&text).and_then(|c| rune_shortcut(&c));
-            (name, rune_kit::ShortcutRecorderState::new(shortcut))
-        })
-        .collect();
+    let shortcut_registry = shortcuts::Registry::from_settings(&settings);
+    let chord_recorders: std::collections::BTreeMap<String, rune_kit::ShortcutRecorderState> =
+        shortcut_registry
+            .actions
+            .iter()
+            .map(|action| {
+                let shortcut = shortcut_registry.chord(&action.id).and_then(|c| rune_shortcut(&c));
+                (
+                    action.id.clone(),
+                    rune_kit::ShortcutRecorderState::new(shortcut),
+                )
+            })
+            .collect();
     // Schedule editor memory: whichever mode is active supplies its side,
     // the other keeps its defaults until it is edited.
     let (nl_manual, nl_location) = match settings.night_light.as_ref().map(|nl| &nl.schedule) {
@@ -2357,7 +2325,8 @@ fn init() -> State {
         controls_loading: false,
         apply_msg: String::new(),
         hotkey_status: String::new(),
-        hotkeys,
+        shortcuts: shortcut_registry,
+        shortcut_groups_open: std::collections::HashMap::new(),
         chord_recorders,
         hotkey_msg: String::new(),
         sleep,
@@ -2397,8 +2366,6 @@ fn init() -> State {
         own_process_hwnds: std::collections::HashSet::new(),
         border_retry: std::collections::HashMap::new(),
         border_rule_ids: std::collections::HashSet::new(),
-        profile_hotkeys: std::collections::HashMap::new(),
-        nl_hotkeys: std::collections::HashMap::new(),
         nl_manual: nl_manual.clone(),
         nl_location,
         nl_day_time_input: rune::TextEdit::new(&nl_manual.0),
@@ -3545,7 +3512,9 @@ fn toggle(
         .key(key)
         .gap(space::S2)
         .center_y()
-        .child(text(label).w(104.0).font(type_::LABEL).color(t.text))
+        // A long label wraps inside its column instead of running under the
+        // switch (measured: "Keep assigned apps on their displays" overlapped).
+        .child(text(label).w(104.0).wrap().font(type_::LABEL).color(t.text))
         .child(
             rune_kit::Switch::new(on)
                 // The visible label is the row's text; the switch keeps the
@@ -3587,65 +3556,6 @@ fn save_profile_audio_ids(name: &str, ids: &[String]) -> Result<(), String> {
 /// The selected profile's audio priority list: reorder on the grip, remove a
 /// row, add any endpoint that is not listed yet, or clear it. The order is the
 /// order `apply_profile_to` tries the endpoints in.
-fn profile_hotkey_editor(
-    name: &str,
-    hotkeys: &std::collections::BTreeMap<String, String>,
-    recorders: &std::collections::HashMap<String, rune_kit::ShortcutRecorderState>,
-    t: tok::Theme,
-    k: &rune_kit::Kit,
-) -> El {
-    let fallback = rune_kit::ShortcutRecorderState::new(
-        hotkeys
-            .get(name)
-            .and_then(|t| display_core::parse_chord(t))
-            .and_then(|c| rune_shortcut(&c)),
-    );
-    // The recorder's visual must come from the same state the press handler
-    // mutates. A fresh local state would render as idle on every pass, so a
-    // click would begin capture invisibly.
-    let recorder_state = recorders.get(name).unwrap_or(&fallback);
-    let profile_name = name.to_string();
-    let profile_name2 = profile_name.clone();
-    field(
-        "hotkey",
-        &t,
-        rune_kit::ShortcutRecorder::new(
-            format!("profile-hotkey-{profile_name}"),
-            &recorder_state,
-            move |s: &mut State| {
-                s.profile_hotkeys
-                    .entry(profile_name2.clone())
-                    .or_insert_with(rune_kit::ShortcutRecorderState::default)
-            },
-        )
-        .label("Hotkey")
-        .width(200.0)
-        .on_change(move |s: &mut State, shortcut: Option<&rune::Shortcut>, _tx: &mut Tx| {
-            let Some(shortcut) = shortcut else {
-                s.hotkeys.remove(&profile_name);
-                save_settings(s);
-                s.apply_msg = format!("{profile_name}: hotkey cleared");
-                return Ok(());
-            };
-            let text = shortcut.to_string();
-            match display_core::parse_chord(&text) {
-                Some(chord) => {
-                    s.hotkeys.insert(profile_name.clone(), chord.to_string());
-                    save_settings(s);
-                    s.apply_msg = format!(
-                        "{profile_name}: {chord}; restart Sudare to register"
-                    );
-                    Ok(())
-                }
-                None => Err(rune::ShortcutError::InvalidAccelerator(format!(
-                    "{text}: use ctrl/shift/alt + pgup/pgdn/home/f14/f15"
-                ))),
-            }
-        })
-        .build(k),
-    )
-}
-
 fn profile_audio_editor(
     name: &str,
     ids: &[String],
@@ -3942,49 +3852,188 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         })
         .build(&k);
 
-    let chord_rows: Vec<El> = s
-        .chord_recorders
-        .iter()
-        .enumerate()
-        .map(|(i, (name, recorder))| {
-            let change_name = name.clone();
-            field(
-                name,
-                &t,
-                rune_kit::ShortcutRecorder::new(
-                    format!("chord-edit-{i}"),
-                    recorder,
-                    move |s: &mut State| &mut s.chord_recorders[i].1,
+    let mut shortcut_view = s.shortcuts.clone();
+    shortcut_view.refresh(
+        s.profiles.iter().map(|p| p.name.clone()),
+        s.night_light.is_some(),
+        s.borderless.as_ref().map(|b| b.enabled).unwrap_or(false),
+    );
+    let taken: Vec<(String, display_core::Chord)> = shortcut_view.registrations();
+    let conflicts = shortcut_view.conflicts();
+    let mut chord_rows: Vec<El> = vec![
+        toggle(
+            "shortcuts-defaults",
+            "Use defaults",
+            shortcut_view.defaults,
+            t,
+            &k,
+            |s, _| {
+                s.shortcuts.defaults = !s.shortcuts.defaults;
+                save_settings(s);
+                s.hotkey_msg = format!(
+                    "defaults {}",
+                    if s.shortcuts.defaults { "on" } else { "off" }
+                );
+            },
+        ),
+        text(format!(
+            "{} shortcut(s){}",
+            shortcut_view.registrations().len(),
+            if conflicts.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " - {} conflict(s): {}",
+                    conflicts.len(),
+                    conflicts
+                        .iter()
+                        .map(|c| format!("{} on {}", c.actions.join(" + "), c.chord))
+                        .collect::<Vec<_>>()
+                        .join("; ")
                 )
-                .label(format!("{name} hotkey"))
-                .width(200.0)
-                .on_change(move |s: &mut State, shortcut: Option<&rune::Shortcut>, _tx: &mut Tx| {
-                    let Some(shortcut) = shortcut else {
-                        // Cleared: drop the override and keep the default binding.
-                        s.hotkeys.remove(&change_name);
+            }
+        ))
+        .key("shortcuts-summary")
+        .font(type_::LABEL)
+        .color(if conflicts.is_empty() { t.text_secondary } else { t.text })
+        .wrap(),
+    ];
+    // One collapsible per group: Window/Displays open (they are the reserved
+    // chords people actually use), Night light and Profiles closed until
+    // asked for, so the settings page stays scannable.
+    let mut group_rows: std::collections::BTreeMap<shortcuts::Group, Vec<El>> =
+        std::collections::BTreeMap::new();
+    for (i, action) in shortcut_view.actions.iter().enumerate() {
+        let explicit = shortcut_view.bindings.contains_key(&action.id);
+        // An unbound, inactive night-light action has nothing to show: its
+        // rows appear once the feature is on or a chord is saved.
+        if action.group == shortcuts::Group::NightLight && !action.enabled && !explicit {
+            continue;
+        }
+        let change_name = action.id.clone();
+        let reset_name = action.id.clone();
+        let change_label = action.label.clone();
+        let msg_label = change_label.clone();
+        let reset_label = change_label.clone();
+        let fallback = rune_kit::ShortcutRecorderState::new(
+            shortcut_view.chord(&action.id).and_then(|c| rune_shortcut(&c)),
+        );
+        let recorder = s.chord_recorders.get(&action.id).unwrap_or(&fallback);
+        let access_name = action.id.clone();
+        let taken = taken.clone();
+        let conflict_here = conflicts
+            .iter()
+            .any(|c| c.actions.iter().any(|id| id == &action.id));
+        group_rows.entry(action.group).or_default().push(field(
+            &change_label,
+            &t,
+            row()
+                .gap(space::S2)
+                .center_y()
+                .child(
+                    rune_kit::ShortcutRecorder::new(
+                        format!("chord-edit-{i}"),
+                        recorder,
+                        move |s: &mut State| {
+                            s.chord_recorders.entry(access_name.clone()).or_default()
+                        },
+                    )
+                    .label(format!("{change_label} shortcut"))
+                    .width(180.0)
+                    .disabled(!action.enabled)
+                    .on_change(
+                        move |s: &mut State, shortcut: Option<&rune::Shortcut>, _tx: &mut Tx| {
+                            let Some(shortcut) = shortcut else {
+                                // Backspace means "no shortcut", not "fall back to the
+                                // default": an explicit null survives the defaults toggle.
+                                s.shortcuts.clear(&change_name);
+                                save_settings(s);
+                                s.hotkey_msg = format!("{msg_label}: cleared");
+                                return Ok(());
+                            };
+                            let text = shortcut.to_string();
+                            match display_core::parse_chord(&text) {
+                                Some(chord) => {
+                                    if let Some((other, _)) = taken
+                                        .iter()
+                                        .find(|(id, c)| id != &change_name && *c == chord)
+                                    {
+                                        return Err(rune::ShortcutError::InvalidAccelerator(
+                                            format!("{chord} is already bound to {other}"),
+                                        ));
+                                    }
+                                    s.shortcuts.set(&change_name, Some(chord));
+                                    save_settings(s);
+                                    s.hotkey_msg = format!(
+                                        "{msg_label}: {chord} saved; restart Sudare to re-register"
+                                    );
+                                    Ok(())
+                                }
+                                None => Err(rune::ShortcutError::InvalidAccelerator(format!(
+                                    "{text}: use ctrl/shift/alt + pgup/pgdn/home/f14/f15"
+                                ))),
+                            }
+                        },
+                    )
+                    .build(&k),
+                )
+                .child(button(
+                    format!("chord-reset-{i}"),
+                    "Reset",
+                    t,
+                    move |s, _| {
+                        s.shortcuts.reset(&reset_name);
                         save_settings(s);
-                        s.hotkey_msg = format!("{change_name}: cleared, using the default");
-                        return Ok(());
-                    };
-                    let text = shortcut.to_string();
-                    match display_core::parse_chord(&text) {
-                        Some(chord) => {
-                            s.hotkeys.insert(change_name.clone(), chord.to_string());
-                            save_settings(s);
-                            s.hotkey_msg = format!(
-                                "{change_name}: {chord} saved; restart Sudare to re-register"
-                            );
-                            Ok(())
-                        }
-                        None => Err(rune::ShortcutError::InvalidAccelerator(format!(
-                            "{text}: use ctrl/shift/alt + pgup/pgdn/home/f14/f15"
-                        ))),
-                    }
+                        s.hotkey_msg = format!("{reset_label}: back to its default");
+                    },
+                ))
+                .child(
+                    text(match (explicit, action.enabled) {
+                        (true, true) => "custom",
+                        (false, true) => "default",
+                        (true, false) => "custom · inactive",
+                        (false, false) => "default · inactive",
+                    })
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+                )
+                .child(
+                    text(if conflict_here { "conflict" } else { "" })
+                        .font(type_::LABEL)
+                        .color(t.text),
+                ),
+        ));
+    }
+    let group_order = [
+        shortcuts::Group::Window,
+        shortcuts::Group::Displays,
+        shortcuts::Group::NightLight,
+        shortcuts::Group::Profiles,
+    ];
+    for group in group_order {
+        let Some(rows) = group_rows.remove(&group) else {
+            continue;
+        };
+        let open = *s.shortcut_groups_open.get(&group).unwrap_or(&matches!(
+            group,
+            shortcuts::Group::Window | shortcuts::Group::Displays
+        ));
+        let count = rows.len();
+        chord_rows.push(
+            rune_kit::Collapsible::new(format!("{} ({count})", group.label()), open)
+                .key(format!("shortcuts-group-{}", group.label()))
+                .arrow_always()
+                .on_toggle(move |s: &mut State| {
+                    let entry = s.shortcut_groups_open.entry(group).or_insert(matches!(
+                        group,
+                        shortcuts::Group::Window | shortcuts::Group::Displays
+                    ));
+                    *entry = !*entry;
                 })
+                .child(col().gap(space::S2).children(rows))
                 .build(&k),
-            )
-        })
-        .collect();
+        );
+    }
 
     // Profiles: a selectable list on top, the selected one's actions and
     // editors below (one profile at a time, so one editor state is enough).
@@ -4081,7 +4130,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     &k,
                     &mut overlays,
                 ),
-                profile_hotkey_editor(&name, &s.hotkeys, &s.profile_hotkeys, t, &k),
+                text(format!(
+                    "Shortcut: profile.{} - edit it in Settings > Shortcuts.",
+                    name
+                ))
+                .key("profile-shortcut-link")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
             ]
         }
     };
@@ -4983,72 +5039,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         },
                     ))
             };
-            let nl_hotkey_rows: Vec<El> = [
-                ("toggle", "Toggle"),
-                ("temp-up", "Warmer"),
-                ("temp-down", "Cooler"),
-                ("bright-up", "Brighter"),
-                ("bright-down", "Dimmer"),
-                ("reset", "Reset"),
-            ]
-            .into_iter()
-            .map(|(action, label)| {
-                let action_now = action.to_string();
-                let action_save = action_now.clone();
-                let current = nl
-                    .hotkeys
-                    .get(action)
-                    .and_then(|t| display_core::parse_chord(t))
-                    .and_then(|c| rune_shortcut(&c));
-                let fallback = rune_kit::ShortcutRecorderState::new(current);
-                let recorder_state = s.nl_hotkeys.get(action).unwrap_or(&fallback);
-                field(
-                    action,
-                    &t,
-                    rune_kit::ShortcutRecorder::new(
-                        format!("nightlight-hotkey-{action}"),
-                        recorder_state,
-                        move |s: &mut State| {
-                            s.nl_hotkeys
-                                .entry(action_now.clone())
-                                .or_insert_with(rune_kit::ShortcutRecorderState::default)
-                        },
-                    )
-                    .label(label)
-                    .width(200.0)
-                    .on_change(
-                        move |s: &mut State, shortcut: Option<&rune::Shortcut>, _tx: &mut Tx| {
-                            let Some(shortcut) = shortcut else {
-                                nl_update(s, |nl| {
-                                    nl.hotkeys.remove(&action_save);
-                                });
-                                s.apply_msg =
-                                    format!("night-light {action_save}: hotkey cleared");
-                                return Ok(());
-                            };
-                            let text = shortcut.to_string();
-                            match display_core::parse_chord(&text) {
-                                Some(chord) => {
-                                    let chord_text = chord.to_string();
-                                    nl_update(s, |nl| {
-                                        nl.hotkeys
-                                            .insert(action_save.clone(), chord_text.clone());
-                                    });
-                                    s.apply_msg = format!(
-                                        "night-light {action_save}: {chord}; restart Sudare to register"
-                                    );
-                                    Ok(())
-                                }
-                                None => Err(rune::ShortcutError::InvalidAccelerator(format!(
-                                    "{text}: use ctrl/shift/alt + pgup/pgdn/home/f14/f15"
-                                ))),
-                            }
-                        },
-                    )
-                    .build(&k),
-                )
-            })
-            .collect();
             let status = nightlight::status_lines().join("\n");
             section(
                 "nightlight",
@@ -5059,6 +5049,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         nl_update(s, |nl| nl.enabled = !nl.enabled)
                     }),
                     mode_bits,
+                    text("Hotkeys: edit nightlight.* in Settings > Shortcuts.")
+                        .key("nightlight-shortcut-link")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .wrap(),
                     step("day-k", "Day temp", format!("{} K", nl.day_temperature_k), "-", "+"),
                     step("night-k", "Night temp", format!("{} K", nl.night_temperature_k), "-", "+"),
                     step("day-pct", "Day bright", format!("{}%", nl.day_brightness), "-", "+"),
@@ -5178,7 +5173,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ],
             )
             .children(whitelist_rows)
-            .children(nl_hotkey_rows)
             .child(
                 text(status)
                     .key("nightlight-status")
@@ -6875,6 +6869,14 @@ fn main() {
         return;
     }
 
+    // `sudare shortcuts`: the one registry, read or edited without the UI.
+    if args.first().map(String::as_str) == Some("shortcuts") {
+        if !run_shortcuts_cli(&args[1..]) {
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // `sudare audio` lists endpoints, `sudare audio <query>` switches now.
     if args.first().map(String::as_str) == Some("audio") {
         match args.get(1) {
@@ -6989,15 +6991,16 @@ fn main() {
                 eprintln!("sudare: night-light hotkey <action> <chord|clear>");
                 std::process::exit(1);
             }
+            // Routed through the registry so the canonical block and the
+            // legacy nightLight.hotkeys mirror stay in step.
             let mut st = settings::load().0;
-            let mut nl = st.night_light.take().unwrap_or_default();
+            let mut reg = shortcuts::Registry::from_settings(&st);
+            let id = format!("nightlight.{action}");
             if value.eq_ignore_ascii_case("clear") {
-                nl.hotkeys.remove(action);
+                reg.clear(&id);
             } else {
                 match display_core::parse_chord(value) {
-                    Some(chord) => {
-                        nl.hotkeys.insert(action.to_string(), chord.to_string());
-                    }
+                    Some(chord) => reg.set(&id, Some(chord)),
                     None => {
                         eprintln!(
                             "sudare: bad chord {value:?} (modifier + pgup/pgdn/home/f14/f15)"
@@ -7006,7 +7009,7 @@ fn main() {
                     }
                 }
             }
-            st.night_light = Some(nl);
+            reg.apply_to_settings(&mut st);
             if let Err(e) = settings::save(&st) {
                 eprintln!("sudare: saving settings: {e}");
                 std::process::exit(1);
@@ -7501,7 +7504,7 @@ fn main() {
         let on_hotkey: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |name: &str| {
             // Sleeping the display must not then reveal the window: that
             // would wake the screen straight back up.
-            if name == "sleep-display" {
+            if name == "display.sleep" || name == "sleep-display" {
                 let msg = sleep_display_msg();
                 log_info!("{msg}");
                 let update = reveal.clone();
@@ -7509,11 +7512,13 @@ fn main() {
                 return;
             }
             // Night-light actions: toggle and nudge the night temperature /
-            // brightness. Stored under `nightLight.hotkeys` (keys like
-            // "toggle", "temp-up", ...) or as top-level `night-light-*`
-            // hotkeys, registered via `registered_hotkey_bindings`.
-            if name == "night-light-toggle" || name.starts_with("night-light-") {
-                let action = name.strip_prefix("night-light-").unwrap_or("toggle");
+            // brightness. Action ids are `nightlight.<action>`; the legacy
+            // `night-light-<action>` spelling stays accepted until restart.
+            if let Some(action) = name
+                .strip_prefix("nightlight.")
+                .or_else(|| name.strip_prefix("night-light-"))
+            {
+                let action = if action.is_empty() { "toggle" } else { action };
                 let msg = match action {
                     // LightBulb's ToggleHotKey flips the master switch; the
                     // schedule keeps running underneath.
@@ -7568,9 +7573,8 @@ fn main() {
                 reveal.show();
                 return;
             }
-            // Any name that is not reserved is a saved profile.
-            if !matches!(name, "borderless" | "sleep-display" | "primary") {
-                let owned = name.to_string();
+            if let Some(profile) = name.strip_prefix("profile.") {
+                let owned = profile.to_string();
                 let update = reveal.clone();
                 update.update(move |s, tx| {
                     match s.profiles.iter().position(|p| p.name == owned) {
@@ -7581,7 +7585,7 @@ fn main() {
                 reveal.show();
                 return;
             }
-            if name == "primary" {
+            if name == "window.primary" || name == "primary" {
                 if let Ok(out) = apply_named_profile("primary") {
                     let msg = format!("primary: {}", profile_summary(&out));
                     let update = reveal.clone();
@@ -7590,18 +7594,23 @@ fn main() {
                 reveal.show();
                 return;
             }
-
-            // Profile hotkey binding is reserved at the app level (primary)
-            // and otherwise looked up in settings.hotkeys by profile name, so
-            // a profile only gets a hotkey when the user binds one in the
-            // profile detail panel (below).
-            if name == "borderless" {
+            if name == "display.borderless" || name == "borderless" {
                 let msg = borderless_toggle(&settings::load().0);
                 let update = reveal.clone();
                 update.update(move |s, _| s.apply_msg = msg.clone());
-            } else {
-                report_profile(apply_named_profile(name), name);
+                reveal.show();
+                return;
             }
+            // Unknown names fall back to the old profile dispatch, for a
+            // registration that predates the registry migration.
+            let owned = name.to_string();
+            let update = reveal.clone();
+            update.update(move |s, tx| {
+                match s.profiles.iter().position(|p| p.name == owned) {
+                    Some(idx) => apply_profile_ui(s, tx, idx),
+                    None => s.apply_msg = format!("no profile named {owned:?}"),
+                }
+            });
             // Reveal without activating: the same invariant as the watcher.
             reveal.show();
         });
@@ -7680,14 +7689,31 @@ fn main() {
                         Err(_) => eprintln!("sudare: bad brightness {:?} (want 0-100)", &other[11..]),
                     }
                 }
+                other if other.starts_with("shortcuts") => {
+                    let words: Vec<String> =
+                        other.split_whitespace().map(str::to_string).collect();
+                    let mut st = settings::load().0;
+                    match run_shortcuts_words(&words[1..], &mut st) {
+                        Ok(lines) => {
+                            for line in lines {
+                                eprintln!("sudare: {line}");
+                            }
+                        }
+                        Err(e) => eprintln!("sudare: {e}"),
+                    }
+                }
                 other if other.starts_with("hotkey ") => {
                     // `hotkey <name> <chord>`: same validation as the UI Save.
+                    // The legacy name maps to its registry id, so the canonical
+                    // block is the thing that changes.
                     let rest = other["hotkey ".len()..].trim();
                     let (name, chord_text) = rest.split_once(' ').unwrap_or((rest, ""));
                     match display_core::parse_chord(chord_text) {
                         Some(chord) => {
                             let mut cur = settings::load().0;
-                            cur.hotkeys.insert(name.to_string(), chord.to_string());
+                            let mut reg = shortcuts::Registry::from_settings(&cur);
+                            reg.set(&shortcuts::legacy_id(name), Some(chord));
+                            reg.apply_to_settings(&mut cur);
                             match settings::save(&cur) {
                                 Ok(()) => eprintln!(
                                     "sudare: hotkey {name}={chord} saved (restart to re-register)"
@@ -8027,7 +8053,7 @@ fn main() {
                     commands.show();
                 }
                 other => eprintln!(
-                    "sudare: unknown command {other:?} (status | monitors | positions [<id> <x> <y> ...] | brightness [pct] | contrast [pct] | volume [pct] | vcp <code> [raw now] | caps | scale [pct|--step n|restore|live <pct>|<mon> <pct>] | rotate [<mon>] <0|90|180|270|name> | audio [endpoint] | apply WxH@Hz | hdr on|off | hotkey <name> <chord> | hotkeys | profile <name> | profile save <name> | profile ignore-missing <name> on|off | profile audio <name> <endpoint|none> | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit)"
+                    "sudare: unknown command {other:?} (status | monitors | positions [<id> <x> <y> ...] | brightness [pct] | contrast [pct] | volume [pct] | vcp <code> [raw now] | caps | scale [pct|--step n|restore|live <pct>|<mon> <pct>] | rotate [<mon>] <0|90|180|270|name> | audio [endpoint] | apply WxH@Hz | hdr on|off | hotkey <name> <chord> | hotkeys | shortcuts [list [--json]|set <action> <chord>|clear <action>|reset <action>|defaults on|off] | profile <name> | profile save <name> | profile ignore-missing <name> on|off | profile audio <name> <endpoint|none> | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit)"
                 ),
             }
         }
@@ -8041,6 +8067,143 @@ fn main() {
         .update(|_, tx| tx.wake_after(std::time::Duration::from_secs(1)));
     app.run();
     drop(tray_slot.lock().unwrap_or_else(|e| e.into_inner()).take());
+}
+
+/// `shortcuts <words>` against one settings value: edit, mirror and save.
+/// Returns the lines to print. Shared by the CLI and the stdin command.
+fn run_shortcuts_words(
+    words: &[String],
+    st: &mut settings::Settings,
+) -> Result<Vec<String>, String> {
+    let mut reg = shortcuts::Registry::from_settings(st);
+    let word = |i: usize| words.get(i).map(String::as_str);
+    match word(0) {
+        Some("list") | None => {
+            let mut out = vec![format!("defaults: {}", if reg.defaults { "on" } else { "off" })];
+            for action in &reg.actions {
+                let chord = reg
+                    .chord(&action.id)
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "-".into());
+                let explicit = match reg.bindings.get(&action.id) {
+                    Some(Some(_)) => " (set)",
+                    Some(None) => " (cleared)",
+                    None => "",
+                };
+                let flag = if action.enabled { "" } else { " [inactive]" };
+                out.push(format!("{:<24} {:<7} {chord}{explicit}{flag}", action.id, action.group.label()));
+            }
+            let conflicts = reg.conflicts();
+            for c in conflicts {
+                out.push(format!("conflict: {} is bound to {}", c.chord, c.actions.join(", ")));
+            }
+            Ok(out)
+        }
+        Some("set") => {
+            let (Some(id), Some(text)) = (word(1), word(2)) else {
+                return Err("shortcuts set <action> <chord>".into());
+            };
+            if reg.action(id).is_none() {
+                return Err(format!("unknown action {id:?} (see `sudare shortcuts list`)"));
+            }
+            let chord = display_core::parse_chord(text)
+                .ok_or_else(|| format!("bad chord {text:?} (modifier + pgup/pgdn/home/f14/f15)"))?;
+            if let Some((other, _)) = reg
+                .registrations()
+                .into_iter()
+                .find(|(other, c)| other != id && *c == chord)
+            {
+                return Err(format!("{chord} is already bound to {other}"));
+            }
+            reg.set(id, Some(chord));
+            reg.apply_to_settings(st);
+            settings::save(st).map_err(|e| format!("saving settings: {e}"))?;
+            Ok(vec![format!("{id}: {chord} saved (restart Sudare to re-register)")])
+        }
+        Some("clear") => {
+            let Some(id) = word(1) else {
+                return Err("shortcuts clear <action>".into());
+            };
+            if reg.action(id).is_none() {
+                return Err(format!("unknown action {id:?} (see `sudare shortcuts list`)"));
+            }
+            reg.clear(id);
+            reg.apply_to_settings(st);
+            settings::save(st).map_err(|e| format!("saving settings: {e}"))?;
+            Ok(vec![format!("{id}: cleared")])
+        }
+        Some("reset") => {
+            let Some(id) = word(1) else {
+                return Err("shortcuts reset <action>".into());
+            };
+            if reg.action(id).is_none() {
+                return Err(format!("unknown action {id:?} (see `sudare shortcuts list`)"));
+            }
+            reg.reset(id);
+            reg.apply_to_settings(st);
+            settings::save(st).map_err(|e| format!("saving settings: {e}"))?;
+            Ok(vec![format!("{id}: back to its default")])
+        }
+        Some("defaults") => {
+            let on = match word(1) {
+                Some("on") => true,
+                Some("off") => false,
+                _ => return Err("shortcuts defaults on|off".into()),
+            };
+            reg.defaults = on;
+            reg.apply_to_settings(st);
+            settings::save(st).map_err(|e| format!("saving settings: {e}"))?;
+            Ok(vec![format!("defaults: {}", if on { "on" } else { "off" })])
+        }
+        Some(other) => Err(format!(
+            "unknown shortcuts command {other:?} (list | set <action> <chord> | clear <action> | reset <action> | defaults on|off)"
+        )),
+    }
+}
+
+fn run_shortcuts_cli(args: &[String]) -> bool {
+    if args.first().map(String::as_str) == Some("list")
+        && args.get(1).map(String::as_str) == Some("--json")
+    {
+        let reg = shortcuts::Registry::from_settings(&settings::load().0);
+        let actions: Vec<_> = reg
+            .actions
+            .iter()
+            .map(|a| {
+                serde_json::json!({
+                    "id": a.id,
+                    "group": a.group.label(),
+                    "label": a.label,
+                    "enabled": a.enabled,
+                    "chord": reg.chord(&a.id).map(|c| c.to_string()),
+                    "explicit": reg.bindings.get(&a.id).map(|v| v.clone()),
+                })
+            })
+            .collect();
+        let v = serde_json::json!({
+            "defaults": reg.defaults,
+            "actions": actions,
+            "conflicts": reg.conflicts().iter().map(|c| serde_json::json!({
+                "chord": c.chord.to_string(),
+                "actions": c.actions,
+            })).collect::<Vec<_>>(),
+        });
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        return true;
+    }
+    let mut st = settings::load().0;
+    match run_shortcuts_words(args, &mut st) {
+        Ok(lines) => {
+            for line in lines {
+                println!("{line}");
+            }
+            true
+        }
+        Err(e) => {
+            eprintln!("sudare: {e}");
+            false
+        }
+    }
 }
 
 /// The step to store so `target` percent shows, given the live scale and the
@@ -8226,8 +8389,9 @@ mod tests {
             controls_loading: false,
             apply_msg: String::new(),
             hotkey_status: String::new(),
-            hotkeys: std::collections::BTreeMap::new(),
-            chord_recorders: Vec::new(),
+            shortcuts: crate::shortcuts::Registry::default(),
+            shortcut_groups_open: std::collections::HashMap::new(),
+            chord_recorders: std::collections::BTreeMap::new(),
             hotkey_msg: String::new(),
             sleep: None,
             sleep_original: None,
@@ -8264,8 +8428,6 @@ mod tests {
             profile_busy: false,
             border_retry: std::collections::HashMap::new(),
             border_rule_ids: std::collections::HashSet::new(),
-            profile_hotkeys: std::collections::HashMap::new(),
-            nl_hotkeys: std::collections::HashMap::new(),
             app_display_placed: std::collections::HashSet::new(),
             own_process_hwnds: std::collections::HashSet::new(),
             border_windows: Vec::new(),
@@ -8449,6 +8611,8 @@ mod tests {
 
     #[test]
     fn registered_hotkeys_include_user_and_night_light_bindings() {
+        // A legacy file has no `shortcuts` block: the registry migrates the
+        // two old maps at load, and every name gets its namespaced id.
         let mut st = crate::settings::Settings::default();
         st.hotkeys.insert("primary".into(), "ctrl+shift+alt+f14".into());
         st.hotkeys.insert("gaming".into(), "ctrl+shift+alt+pgup".into());
@@ -8456,11 +8620,15 @@ mod tests {
         let mut nl = crate::nightlight::NightLightSettings::default();
         nl.hotkeys.insert("temp-up".into(), "ctrl+shift+alt+home".into());
         st.night_light = Some(nl);
+        st.shortcuts = crate::shortcuts::migrate_legacy(&st.hotkeys, st.night_light.as_ref());
         let b = registered_hotkey_bindings(&st);
-        assert!(b.iter().any(|(n, c)| n == "primary" && c.key == display_core::ChordKey::F14));
-        assert!(b.iter().any(|(n, _)| n == "gaming"));
-        assert!(b.iter().any(|(n, _)| n == "night-light-toggle"));
-        assert!(b.iter().any(|(n, _)| n == "night-light-temp-up"));
+        assert!(
+            b.iter()
+                .any(|(n, c)| n == "window.primary" && c.key == display_core::ChordKey::F14)
+        );
+        assert!(b.iter().any(|(n, _)| n == "profile.gaming"));
+        assert!(b.iter().any(|(n, _)| n == "nightlight.toggle"));
+        assert!(b.iter().any(|(n, _)| n == "nightlight.temp-up"));
     }
 
     fn relative_luminance(c: rune::Color) -> f32 {
