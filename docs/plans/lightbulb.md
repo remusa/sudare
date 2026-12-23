@@ -1,6 +1,6 @@
 # Night light (LightBulb-style gamma temperature/brightness)
 
-Status: phases 1-6 landed 2026-12-22 (0.45.0); follow-ups landed 2026-12-23 (0.71.0): whitelist add/remove, HH:MM + lat/lon text inputs with Apply, hotkey actions for toggle/temp/brightness (bind via `sudare hotkey night-light-<action> <chord>`).
+Status: phases 1-6 landed 2026-12-22 (0.45.0); follow-ups landed 2026-12-23 (0.71.0-0.72.0): whitelist add/remove, HH:MM + lat/lon text inputs with Apply, hotkey actions for toggle/temp/brightness with Settings recorders and CLI (`sudare night-light hotkey <action> <chord|clear>`).
 Original draft: 2026-12-21
 Source of ideas: `Tyrrrz/LightBulb` (MIT, C#/WPF, Windows). Read-only reference —
 feature list from its README plus the user's list below.

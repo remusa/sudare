@@ -140,6 +140,8 @@ struct State {
     apply_msg: String,
     /// ShortcutRecorder state per profile, for the in-profile hotkey editor.
     profile_hotkeys: std::collections::HashMap<String, rune_kit::ShortcutRecorderState>,
+    /// Recorder state for the Night light hotkey rows.
+    nl_hotkeys: std::collections::HashMap<String, rune_kit::ShortcutRecorderState>,
     /// RegisterHotKey results ("gaming=ok office=FAIL(...)"), empty when off.
     hotkey_status: String,
     /// Effective chord text per binding (saved or default), persisted on save.
@@ -2374,6 +2376,7 @@ fn init() -> State {
         border_retry: std::collections::HashMap::new(),
         border_rule_ids: std::collections::HashSet::new(),
         profile_hotkeys: std::collections::HashMap::new(),
+        nl_hotkeys: std::collections::HashMap::new(),
         nl_manual: nl_manual.clone(),
         nl_location,
         nl_day_time_input: rune::TextEdit::new(&nl_manual.0),
@@ -4898,6 +4901,111 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         ))
                 })
                 .collect();
+            let summary = nightlight::local_now()
+                .and_then(|n| nightlight::schedule_summary(&nl, n));
+            let phase_label = summary
+                .map(|x| x.phase.label())
+                .unwrap_or_else(|| "-".into());
+            let next_flip = summary
+                .and_then(|x| x.next_edge)
+                .map(nightlight::hhmm)
+                .unwrap_or_else(|| "-".into());
+            let theme_follows = s.theme == theme::ThemePref::Schedule;
+            let theme_link = if theme_follows {
+                text(format!(
+                    "Theme: Schedule · next flip {next_flip} · now {phase_label}"
+                ))
+                .key("nightlight-theme-link")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap()
+            } else {
+                row()
+                    .key("nightlight-theme-link")
+                    .gap(space::S2)
+                    .center_y()
+                    .child(
+                        text("Theme: not following this schedule")
+                            .font(type_::LABEL)
+                            .color(t.text_secondary),
+                    )
+                    .child(button(
+                        "nightlight-follow-theme",
+                        "Follow this schedule",
+                        t,
+                        |s, tx| {
+                            s.theme = theme::ThemePref::Schedule;
+                            s.theme_resolved_dark = None;
+                            save_settings(s);
+                            s.apply_msg = "theme now follows the night-light schedule".into();
+                            tx.wake_after(std::time::Duration::from_millis(100));
+                        },
+                    ))
+            };
+            let nl_hotkey_rows: Vec<El> = [
+                ("toggle", "Toggle"),
+                ("temp-up", "Warmer"),
+                ("temp-down", "Cooler"),
+                ("bright-up", "Brighter"),
+                ("bright-down", "Dimmer"),
+            ]
+            .into_iter()
+            .map(|(action, label)| {
+                let action_now = action.to_string();
+                let action_save = action_now.clone();
+                let current = nl
+                    .hotkeys
+                    .get(action)
+                    .and_then(|t| display_core::parse_chord(t))
+                    .and_then(|c| rune_shortcut(&c));
+                let recorder_state = rune_kit::ShortcutRecorderState::new(current);
+                field(
+                    action,
+                    &t,
+                    rune_kit::ShortcutRecorder::new(
+                        format!("nightlight-hotkey-{action}"),
+                        &recorder_state,
+                        move |s: &mut State| {
+                            s.nl_hotkeys
+                                .entry(action_now.clone())
+                                .or_insert_with(rune_kit::ShortcutRecorderState::default)
+                        },
+                    )
+                    .label(label)
+                    .width(200.0)
+                    .on_change(
+                        move |s: &mut State, shortcut: Option<&rune::Shortcut>, _tx: &mut Tx| {
+                            let Some(shortcut) = shortcut else {
+                                nl_update(s, |nl| {
+                                    nl.hotkeys.remove(&action_save);
+                                });
+                                s.apply_msg =
+                                    format!("night-light {action_save}: hotkey cleared");
+                                return Ok(());
+                            };
+                            let text = shortcut.to_string();
+                            match display_core::parse_chord(&text) {
+                                Some(chord) => {
+                                    let chord_text = chord.to_string();
+                                    nl_update(s, |nl| {
+                                        nl.hotkeys
+                                            .insert(action_save.clone(), chord_text.clone());
+                                    });
+                                    s.apply_msg = format!(
+                                        "night-light {action_save}: {chord}; restart Sudare to register"
+                                    );
+                                    Ok(())
+                                }
+                                None => Err(rune::ShortcutError::InvalidAccelerator(format!(
+                                    "{text}: use ctrl/shift/alt + pgup/pgdn/home/f14/f15"
+                                ))),
+                            }
+                        },
+                    )
+                    .build(&k),
+                )
+            })
+            .collect();
             let status = nightlight::status_lines().join("\n");
             section(
                 "nightlight",
@@ -4915,6 +5023,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     step("transition", "Transition", format!("{} min", nl.transition_minutes), "-5", "+5"),
                     step("offset", "Offset", format!("{} min", nl.transition_offset_minutes), "-15", "+15"),
                     mode_row,
+                    theme_link,
                     field(
                         "Location",
                         &t,
@@ -4939,7 +5048,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             })),
                     ),
                     field(
-                        "Day at",
+                        "Light from",
                         &t,
                         row()
                             .gap(space::S2)
@@ -4955,7 +5064,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             })),
                     ),
                     field(
-                        "Night at",
+                        "Dark from",
                         &t,
                         row()
                             .gap(space::S2)
@@ -4970,6 +5079,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 nl_apply_manual_text(s)
                             })),
                     ),
+                    text(format!(
+                        "Theme flips at the midpoint of the {}-minute transition unless changed in Appearance.",
+                        nl.transition_minutes
+                    ))
+                    .key("nightlight-flip-note")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .wrap(),
                     toggle("nightlight-smoothing", "Smooth", nl.gamma_smoothing, t, &k, |s, _| {
                         nl_update(s, |nl| nl.gamma_smoothing = !nl.gamma_smoothing)
                     }),
@@ -4996,6 +5113,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ],
             )
             .children(whitelist_rows)
+            .children(nl_hotkey_rows)
             .child(
                 text(status)
                     .key("nightlight-status")
@@ -5491,18 +5609,29 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .wrap(),
             ],
         );
-    // Theme schedule controls: shown when the preference is Schedule so the
-    // shared night-light schedule is editable from the Appearance tab. Same
-    // fields as the Night light section, compact and read through the same
-    // updater (one settings block drives both).
+    // Theme schedule controls: the schedule itself lives in Night light;
+    // this surface only explains the link and exposes the theme-specific
+    // midpoint choice. Keeping one editor avoids two sets of day/night
+    // controls that look interchangeable but edit the same block.
     let theme_schedule_rows: Vec<El> = if s.theme == theme::ThemePref::Schedule && s.night_light.is_some() {
         let (day_time, night_time) = s.nl_manual.clone();
+        let next_flip = nightlight::local_now()
+            .and_then(|n| {
+                s.night_light
+                    .as_ref()
+                    .and_then(|nl| nightlight::schedule_summary(nl, n))
+            })
+            .and_then(|x| x.next_edge)
+            .map(nightlight::hhmm)
+            .unwrap_or_else(|| "-".into());
         vec![
-            text("Theme schedule: day = light, night = dark (shared with Night light).")
-                .key("theme-schedule-note")
-                .font(type_::LABEL)
-                .color(t.text_secondary)
-                .wrap(),
+            text(format!(
+                "Theme follows the Night light schedule. Light from {day_time}, dark from {night_time}. Next flip {next_flip}. Edit the times in Night light."
+            ))
+            .key("theme-schedule-note")
+            .font(type_::LABEL)
+            .color(t.text_secondary)
+            .wrap(),
             field(
                 "theme-switch-at",
                 &t,
@@ -5516,44 +5645,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     }))
                     .child(button("theme-switch-end", "End", t, |s, _| {
                         nl_update(s, |nl| nl.theme_switch_at = nightlight::ThemeSwitchAt::End)
-                    })),
-            ),
-            field(
-                "theme-schedule-day",
-                &t,
-                row()
-                    .gap(space::S2)
-                    .center_y()
-                    .child(button("theme-day-time-dec", "-", t, |s, _| {
-                        nl_step_manual(s, "day-time", -1)
-                    }))
-                    .child(
-                        text(format!("Day {day_time}"))
-                            .key("theme-day-time")
-                            .font(type_::BODY)
-                            .color(t.text),
-                    )
-                    .child(button("theme-day-time-inc", "+", t, |s, _| {
-                        nl_step_manual(s, "day-time", 1)
-                    })),
-            ),
-            field(
-                "theme-schedule-night",
-                &t,
-                row()
-                    .gap(space::S2)
-                    .center_y()
-                    .child(button("theme-night-time-dec", "-", t, |s, _| {
-                        nl_step_manual(s, "night-time", -1)
-                    }))
-                    .child(
-                        text(format!("Night {night_time}"))
-                            .key("theme-night-time")
-                            .font(type_::BODY)
-                            .color(t.text),
-                    )
-                    .child(button("theme-night-time-inc", "+", t, |s, _| {
-                        nl_step_manual(s, "night-time", 1)
                     })),
             ),
         ]
@@ -6826,6 +6917,38 @@ fn main() {
 
     // `sudare night-light [--json]`: read-only schedule/phase/gamma status.
     if args.first().map(String::as_str) == Some("night-light") {
+        if args.get(1).map(String::as_str) == Some("hotkey") {
+            let action = args.get(2).map(String::as_str).unwrap_or("");
+            let value = args.get(3).map(String::as_str).unwrap_or("");
+            if action.is_empty() || value.is_empty() {
+                eprintln!("sudare: night-light hotkey <action> <chord|clear>");
+                std::process::exit(1);
+            }
+            let mut st = settings::load().0;
+            let mut nl = st.night_light.take().unwrap_or_default();
+            if value.eq_ignore_ascii_case("clear") {
+                nl.hotkeys.remove(action);
+            } else {
+                match display_core::parse_chord(value) {
+                    Some(chord) => {
+                        nl.hotkeys.insert(action.to_string(), chord.to_string());
+                    }
+                    None => {
+                        eprintln!(
+                            "sudare: bad chord {value:?} (modifier + pgup/pgdn/home/f14/f15)"
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+            st.night_light = Some(nl);
+            if let Err(e) = settings::save(&st) {
+                eprintln!("sudare: saving settings: {e}");
+                std::process::exit(1);
+            }
+            println!("night-light {action}: {value} (restart to re-register)");
+            return;
+        }
         if args.iter().any(|a| a == "--json") {
             println!(
                 "{}",
@@ -8057,6 +8180,7 @@ mod tests {
             border_retry: std::collections::HashMap::new(),
             border_rule_ids: std::collections::HashSet::new(),
             profile_hotkeys: std::collections::HashMap::new(),
+            nl_hotkeys: std::collections::HashMap::new(),
             app_display_placed: std::collections::HashSet::new(),
             own_process_hwnds: std::collections::HashSet::new(),
             border_windows: Vec::new(),

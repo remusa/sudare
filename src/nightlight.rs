@@ -602,6 +602,36 @@ mod tests {
     }
 
     #[test]
+    fn schedule_summary_reports_phase_and_next_edge() {
+        let nl = NightLightSettings::default();
+        let now = Now {
+            minutes: 430.0,
+            day_of_year: 100,
+            year: 2026,
+            utc_offset_minutes: 0,
+        };
+        let s = schedule_summary(&nl, now).expect("manual schedule resolves");
+        assert_eq!((s.day_event, s.night_event), (420.0, 1320.0));
+        assert!(matches!(s.phase.kind, PhaseKind::Ramp { to_day: true, .. }));
+        assert_eq!(s.next_edge, Some(1320.0));
+        assert_eq!(hhmm(s.day_event), "07:00");
+        assert_eq!(hhmm(1445.0), "00:05");
+    }
+
+    #[test]
+    fn schedule_summary_is_none_at_polar_latitudes() {
+        let mut nl = NightLightSettings::default();
+        nl.schedule = Schedule::Location { lat: 85.0, lon: 0.0 };
+        let now = Now {
+            minutes: 720.0,
+            day_of_year: 172,
+            year: 2026,
+            utc_offset_minutes: 0,
+        };
+        assert!(schedule_summary(&nl, now).is_none());
+    }
+
+    #[test]
     fn gamma_ramp_is_monotonic_per_channel() {
         let r = gamma_ramp(5000, 100);
         for c in 0..3 {
@@ -997,6 +1027,35 @@ pub fn next_theme_edge(nl: &NightLightSettings, now: f64, (day_event, night_even
         .filter(|d| *d > 1e-6)
         .min_by(|a, b| a.partial_cmp(b).unwrap())
         .map(|d| (now + d).rem_euclid(1440.0))
+}
+
+/// One read of the schedule for the UI: where the clock is now, the target,
+/// and when the theme next flips. `None` when the schedule cannot be resolved
+/// (unparsable times or polar latitude).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScheduleSummary {
+    pub phase: Phase,
+    pub next_edge: Option<f64>,
+    pub day_event: f64,
+    pub night_event: f64,
+}
+
+/// Resolve the schedule for `now` and report the phase plus the next theme
+/// edge. Pure: the caller supplies the clock.
+pub fn schedule_summary(nl: &NightLightSettings, now: Now) -> Option<ScheduleSummary> {
+    let events = nl.resolve_events(now.year, now.day_of_year, now.utc_offset_minutes)?;
+    Some(ScheduleSummary {
+        phase: nl.phase(now.minutes, events),
+        next_edge: next_theme_edge(nl, now.minutes, events),
+        day_event: events.0,
+        night_event: events.1,
+    })
+}
+
+/// `HH:MM` for a minutes-since-midnight value, wrapped into one day.
+pub fn hhmm(minutes: f64) -> String {
+    let m = minutes.rem_euclid(1440.0).round() as i64;
+    format!("{:02}:{:02}", m / 60, m % 60)
 }
 
 /// Whether the schedule resolves to dark right now (the shared clock read).
