@@ -3331,6 +3331,8 @@ fn button(
         .radius(radius::MD)
         .fill(t.card)
         .border(1.0, t.card_border)
+        .hover(t.hover)
+        .press(t.press)
         .on_press(f)
         .child(text(label).font(type_::LABEL).color(t.text))
 }
@@ -4276,15 +4278,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             let drag_id = m.id.clone();
             let key_id = m.id.clone();
             kids.push(
-                el()
+                col()
                     .key(format!("arrange-mon-{i}"))
                     .role("button")
-                    .label(format!("monitor {}", monitor_label(m)))
+                    .label(format!("monitor {} {}", m.id, monitor_label(m)))
                     .absolute(left, top)
                     .size(w, h)
+                    .items_center()
+                    .justify_center()
+                    .gap(2.0)
                     .radius(3.0)
                     .fill(if active { t.indicator } else { t.card })
                     .border(if active { 1.5 } else { 1.0 }, t.card_border)
+                    .hover(t.hover)
+                    .press(t.press)
                     .focusable(true)
                     .on_press({
                         let i = i;
@@ -4420,6 +4427,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         text(if m.primary { format!("{}*", i + 1) } else { format!("{}", i + 1) })
                             .font(type_::LABEL)
                             .color(if active { t.bg } else { t.text_secondary }),
+                    )
+                    .child(
+                        text(m.id.clone())
+                            .key(format!("arrange-mon-{i}-id"))
+                            .font(type_::LABEL)
+                            .color(if active { t.bg } else { t.text_secondary })
+                            .wrap(),
                     ),
             );
         }
