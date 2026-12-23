@@ -242,6 +242,14 @@ struct State {
     /// survive switching modes, so flipping Manual <-> Location keeps them.
     nl_manual: (String, String),
     nl_location: (f64, f64),
+    /// Text inputs for the night-light schedule editor (lat/lon, manual
+    /// times) and the whitelist add field. Kept as strings so a half-typed
+    /// value does not clobber the applied setting.
+    nl_day_time_input: rune::TextEdit,
+    nl_night_time_input: rune::TextEdit,
+    nl_lat_input: rune::TextEdit,
+    nl_lon_input: rune::TextEdit,
+    nl_whitelist_input: rune::TextEdit,
 }
 
 /// Something that can hurt (blank the screen, quit with a revert pending)
@@ -1379,6 +1387,42 @@ fn hotkey_bindings(st: &settings::Settings) -> Vec<(String, display_core::Chord)
         .collect()
 }
 
+/// Every hotkey that should actually be registered with the OS: the reserved
+/// bindings plus any valid user-saved chord (profile hotkeys and night-light
+/// actions). `hotkey_bindings` stays reserved-only so the Settings chord rows
+/// and tests keep their original shape.
+fn registered_hotkey_bindings(st: &settings::Settings) -> Vec<(String, display_core::Chord)> {
+    let mut out = hotkey_bindings(st);
+    for (name, text) in &st.hotkeys {
+        if out.iter().any(|(n, _)| n == name) {
+            continue;
+        }
+        if let Some(chord) = display_core::parse_chord(text) {
+            out.push((name.clone(), chord));
+        }
+    }
+    if let Some(nl) = &st.night_light {
+        for (name, text) in &nl.hotkeys {
+            let registered = format!("night-light-{name}");
+            if out.iter().any(|(n, _)| n == &registered) {
+                continue;
+            }
+            if let Some(chord) = display_core::parse_chord(text) {
+                out.push((registered, chord));
+            }
+        }
+    }
+    out.retain(|(name, _)| {
+        name != "borderless"
+            || st
+                .borderless
+                .as_ref()
+                .map(|b| b.enabled)
+                .unwrap_or(false)
+    });
+    out
+}
+
 /// Our chord as Rune's `Shortcut`, for the recorder's initial value. None when
 /// the chord uses a modifier Rune names differently (super/cmd on macOS).
 fn rune_shortcut(chord: &display_core::Chord) -> Option<rune::Shortcut> {
@@ -1798,6 +1842,14 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         // through nl_update into `s`, but an external edit or a rebuilt file
         // is only visible by re-reading).
         let disk = settings::load().0;
+        if let Some(nl) = &disk.night_light {
+            match &nl.schedule {
+                nightlight::Schedule::Manual { day_time, night_time } => {
+                    s.nl_manual = (day_time.clone(), night_time.clone())
+                }
+                nightlight::Schedule::Location { lat, lon } => s.nl_location = (*lat, *lon),
+            }
+        }
         s.night_light = disk.night_light;
         s.windows_theme = disk.windows_theme;
         log_debug!("theme poll: theme={:?} win={} resolved={:?}", s.theme, s.windows_theme, s.theme_resolved_dark);
@@ -2322,8 +2374,13 @@ fn init() -> State {
         border_retry: std::collections::HashMap::new(),
         border_rule_ids: std::collections::HashSet::new(),
         profile_hotkeys: std::collections::HashMap::new(),
-        nl_manual,
+        nl_manual: nl_manual.clone(),
         nl_location,
+        nl_day_time_input: rune::TextEdit::new(&nl_manual.0),
+        nl_night_time_input: rune::TextEdit::new(&nl_manual.1),
+        nl_lat_input: rune::TextEdit::new(format!("{:.2}", nl_location.0)),
+        nl_lon_input: rune::TextEdit::new(format!("{:.2}", nl_location.1)),
+        nl_whitelist_input: rune::TextEdit::new(""),
         border_windows: display_core::window_style::enumerate_windows(),
         border_window_select: rune_kit::SelectState::default(),
         border_msg: String::new(),
@@ -3337,9 +3394,89 @@ fn nl_step_manual(s: &mut State, key: &str, sign: i32) {
     let next = (mins + sign as i64 * 15).rem_euclid(1440);
     *field = format!("{:02}:{:02}", next / 60, next % 60);
     s.nl_manual = (day_time.clone(), night_time.clone());
+    s.nl_day_time_input.text = day_time.clone();
+    s.nl_night_time_input.text = night_time.clone();
     nl_update(s, |nl| {
         nl.schedule = nightlight::Schedule::Manual { day_time, night_time }
     });
+}
+
+/// Keep the night-light text inputs in sync with the remembered schedule
+/// editor state (used after a stepper press or an apply).
+fn nl_sync_text_inputs(s: &mut State) {
+    s.nl_day_time_input.text = s.nl_manual.0.clone();
+    s.nl_night_time_input.text = s.nl_manual.1.clone();
+    s.nl_lat_input.text = format!("{:.2}", s.nl_location.0);
+    s.nl_lon_input.text = format!("{:.2}", s.nl_location.1);
+}
+
+fn nl_apply_manual_text(s: &mut State) {
+    let day = s.nl_day_time_input.text.trim().to_string();
+    let night = s.nl_night_time_input.text.trim().to_string();
+    if nightlight::NightLightSettings::parse_hhmm(&day).is_none()
+        || nightlight::NightLightSettings::parse_hhmm(&night).is_none()
+    {
+        s.apply_msg = "bad time (use HH:MM)".into();
+        return;
+    }
+    s.nl_manual = (day.clone(), night.clone());
+    nl_update(s, |nl| {
+        nl.schedule = nightlight::Schedule::Manual {
+            day_time: day,
+            night_time: night,
+        }
+    });
+    s.apply_msg = "manual schedule applied".into();
+}
+
+fn nl_apply_location_text(s: &mut State) {
+    let lat: f64 = match s.nl_lat_input.text.trim().parse() {
+        Ok(v) => v,
+        Err(_) => {
+            s.apply_msg = "bad latitude".into();
+            return;
+        }
+    };
+    let lon: f64 = match s.nl_lon_input.text.trim().parse() {
+        Ok(v) => v,
+        Err(_) => {
+            s.apply_msg = "bad longitude".into();
+            return;
+        }
+    };
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        s.apply_msg = "lat/lon out of range".into();
+        return;
+    }
+    s.nl_location = (lat, lon);
+    nl_sync_text_inputs(s);
+    nl_update(s, |nl| {
+        nl.schedule = nightlight::Schedule::Location { lat, lon }
+    });
+    s.apply_msg = "location schedule applied".into();
+}
+
+fn nl_add_whitelist(s: &mut State) {
+    let name = s.nl_whitelist_input.text.trim().to_string();
+    if name.is_empty() {
+        return;
+    }
+    nl_update(s, |nl| {
+        if !nl.whitelist.iter().any(|w| w.eq_ignore_ascii_case(&name)) {
+            nl.whitelist.push(name.clone());
+        }
+    });
+    s.nl_whitelist_input = rune::TextEdit::new("");
+    s.apply_msg = "whitelist updated".into();
+}
+
+fn nl_remove_whitelist(s: &mut State, idx: usize) {
+    nl_update(s, |nl| {
+        if idx < nl.whitelist.len() {
+            nl.whitelist.remove(idx);
+        }
+    });
+    s.apply_msg = "whitelist updated".into();
 }
 
 /// One stepper press (sign +/-1) on a night-light field: temperatures step
@@ -4715,21 +4852,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             // The time rows are the manual schedule's editor: they show the
             // remembered pair even while Location is active, and a step
             // selects Manual so the edit always applies.
-            let (day_time, night_time) = s.nl_manual.clone();
             let mode_row = field(
                 "schedule",
                 &t,
                 row()
                     .gap(space::S2)
                     .child(button("nightlight-sched-manual", "Manual", t, |s, _| {
-                        let (day_time, night_time) = s.nl_manual.clone();
-                        nl_update(s, |nl| {
-                            nl.schedule = nightlight::Schedule::Manual { day_time, night_time }
-                        })
+                        nl_apply_manual_text(s)
                     }))
                     .child(button("nightlight-sched-location", "Location", t, |s, _| {
-                        let (lat, lon) = s.nl_location;
-                        nl_update(s, |nl| nl.schedule = nightlight::Schedule::Location { lat, lon })
+                        nl_apply_location_text(s)
                     })),
             );
             let mode_bits = field(
@@ -4744,6 +4876,28 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         nl_update(s, |nl| nl.brightness_mode = nightlight::BrightnessMode::Nits)
                     })),
             );
+            let whitelist_rows: Vec<El> = nl
+                .whitelist
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    row()
+                        .gap(space::S2)
+                        .center_y()
+                        .child(
+                            text(name.clone())
+                                .font(type_::BODY)
+                                .color(t.text)
+                                .grow(1.0),
+                        )
+                        .child(button(
+                            format!("nightlight-whitelist-remove-{i}"),
+                            "×",
+                            t,
+                            move |s, _| nl_remove_whitelist(s, i),
+                        ))
+                })
+                .collect();
             let status = nightlight::status_lines().join("\n");
             section(
                 "nightlight",
@@ -4761,8 +4915,61 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     step("transition", "Transition", format!("{} min", nl.transition_minutes), "-5", "+5"),
                     step("offset", "Offset", format!("{} min", nl.transition_offset_minutes), "-15", "+15"),
                     mode_row,
-                    step("day-time", "Day at", day_time, "-15", "+15"),
-                    step("night-time", "Night at", night_time, "-15", "+15"),
+                    field(
+                        "Location",
+                        &t,
+                        row()
+                            .gap(space::S2)
+                            .child(
+                                rune_kit::TextInput::new(&s.nl_lat_input)
+                                    .placeholder("lat")
+                                    .on_edit(|s: &mut State| &mut s.nl_lat_input)
+                                    .width(Some(90.0))
+                                    .build(&k),
+                            )
+                            .child(
+                                rune_kit::TextInput::new(&s.nl_lon_input)
+                                    .placeholder("lon")
+                                    .on_edit(|s: &mut State| &mut s.nl_lon_input)
+                                    .width(Some(90.0))
+                                    .build(&k),
+                            )
+                            .child(button("nightlight-location-apply", "Apply", t, |s, _| {
+                                nl_apply_location_text(s)
+                            })),
+                    ),
+                    field(
+                        "Day at",
+                        &t,
+                        row()
+                            .gap(space::S2)
+                            .child(
+                                rune_kit::TextInput::new(&s.nl_day_time_input)
+                                    .placeholder("07:00")
+                                    .on_edit(|s: &mut State| &mut s.nl_day_time_input)
+                                    .width(Some(90.0))
+                                    .build(&k),
+                            )
+                            .child(button("nightlight-day-time-apply", "Apply", t, |s, _| {
+                                nl_apply_manual_text(s)
+                            })),
+                    ),
+                    field(
+                        "Night at",
+                        &t,
+                        row()
+                            .gap(space::S2)
+                            .child(
+                                rune_kit::TextInput::new(&s.nl_night_time_input)
+                                    .placeholder("22:00")
+                                    .on_edit(|s: &mut State| &mut s.nl_night_time_input)
+                                    .width(Some(90.0))
+                                    .build(&k),
+                            )
+                            .child(button("nightlight-night-time-apply", "Apply", t, |s, _| {
+                                nl_apply_manual_text(s)
+                            })),
+                    ),
                     toggle("nightlight-smoothing", "Smooth", nl.gamma_smoothing, t, &k, |s, _| {
                         nl_update(s, |nl| nl.gamma_smoothing = !nl.gamma_smoothing)
                     }),
@@ -4773,24 +4980,30 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     field(
                         "whitelist",
                         &t,
-                        text(if nl.whitelist.is_empty() {
-                            "none".to_string()
-                        } else {
-                            nl.whitelist.join(", ")
-                        })
-                        .key("nightlight-whitelist")
-                        .font(type_::BODY)
-                        .color(t.text_secondary)
-                        .wrap(),
+                        row()
+                            .gap(space::S2)
+                            .child(
+                                rune_kit::TextInput::new(&s.nl_whitelist_input)
+                                    .placeholder("app.exe")
+                                    .on_edit(|s: &mut State| &mut s.nl_whitelist_input)
+                                    .width(Some(180.0))
+                                    .build(&k),
+                            )
+                            .child(button("nightlight-whitelist-add", "Add", t, |s, _| {
+                                nl_add_whitelist(s)
+                            })),
                     ),
-                    text(status)
-                        .key("nightlight-status")
-                        .font(type_::LABEL)
-                        .color(t.text_secondary)
-                        .role("status")
-                        .live_region(rune::LiveRegion::Polite)
-                        .wrap(),
                 ],
+            )
+            .children(whitelist_rows)
+            .child(
+                text(status)
+                    .key("nightlight-status")
+                    .font(type_::LABEL)
+                    .color(t.text_secondary)
+                    .role("status")
+                    .live_region(rune::LiveRegion::Polite)
+                    .wrap(),
             )
         }
     };
@@ -6361,7 +6574,7 @@ fn run_doctor() {
         );
     }
     println!("hotkeys:");
-    for (name, chord) in hotkey_bindings(&st) {
+    for (name, chord) in registered_hotkey_bindings(&st) {
         println!("  {name}: {chord}");
     }
 
@@ -7107,6 +7320,47 @@ fn main() {
                 update.update(move |s, _| s.apply_msg = msg.clone());
                 return;
             }
+            // Night-light actions: toggle and nudge the night temperature /
+            // brightness. Stored under `nightLight.hotkeys` (keys like
+            // "toggle", "temp-up", ...) or as top-level `night-light-*`
+            // hotkeys, registered via `registered_hotkey_bindings`.
+            if name == "night-light-toggle" || name.starts_with("night-light-") {
+                let action = name.strip_prefix("night-light-").unwrap_or("toggle");
+                let mut cur = settings::load().0;
+                let msg = if let Some(nl) = cur.night_light.as_mut() {
+                    match action {
+                        "toggle" => nl.enabled = !nl.enabled,
+                        "temp-up" => {
+                            nl.night_temperature_k =
+                                (nl.night_temperature_k as i64 + 100).clamp(2000, 6600) as u32
+                        }
+                        "temp-down" => {
+                            nl.night_temperature_k =
+                                (nl.night_temperature_k as i64 - 100).clamp(2000, 6600) as u32
+                        }
+                        "bright-up" => {
+                            nl.night_brightness = (nl.night_brightness as i64 + 5).clamp(0, 100) as u32
+                        }
+                        "bright-down" => {
+                            nl.night_brightness = (nl.night_brightness as i64 - 5).clamp(0, 100) as u32
+                        }
+                        other => {
+                            log_warn!("unknown night-light hotkey action {other:?}");
+                        }
+                    }
+                    match settings::save(&cur) {
+                        Ok(()) => format!("night light: {action}"),
+                        Err(e) => format!("night light: save failed: {e}"),
+                    }
+                } else {
+                    "night light: not set up".into()
+                };
+                log_info!("{msg}");
+                let update = reveal.clone();
+                update.update(move |s, _| s.apply_msg = msg.clone());
+                reveal.show();
+                return;
+            }
             // Any name that is not reserved is a saved profile.
             if !matches!(name, "borderless" | "sleep-display" | "primary") {
                 let owned = name.to_string();
@@ -7144,7 +7398,7 @@ fn main() {
             // Reveal without activating: the same invariant as the watcher.
             reveal.show();
         });
-        let bindings = hotkey_bindings(&settings::load().0);
+        let bindings = registered_hotkey_bindings(&settings::load().0);
         // Chord text in the status line, so a rebind can be confirmed by eye.
         let chords: std::collections::HashMap<String, String> = bindings
             .iter()
@@ -7809,6 +8063,11 @@ mod tests {
             border_msg: String::new(),
             nl_manual: ("07:00".into(), "22:00".into()),
             nl_location: (35.68, 139.69),
+            nl_day_time_input: rune::TextEdit::new("07:00"),
+            nl_night_time_input: rune::TextEdit::new("22:00"),
+            nl_lat_input: rune::TextEdit::new("35.68"),
+            nl_lon_input: rune::TextEdit::new("139.69"),
+            nl_whitelist_input: rune::TextEdit::new(""),
             audio_endpoints: Vec::new(),
             audio_default: None,
             confirm: None,
