@@ -2434,23 +2434,15 @@ fn borderless_toggle(settings: &settings::Settings) -> String {
             // Already borderless without our help (custom chrome, a game in
             // fullscreen): filling is what the toggle is for, framing would
             // only add a title bar nobody asked for.
-            None if b.fill_display => match border_fill_target(&monitors(), &w.display, w.hwnd) {
+            None => match border_fill_target(&monitors(), &w.display, w.hwnd) {
                 Some(rect) => display_core::window_style::fill(w.hwnd, rect)
                     .map(|()| format!("filled {name}"))
                     .unwrap_or_else(|e| format!("fill {name}: {e}")),
                 None => format!("{name} is already borderless"),
             },
-            // No saved styles and no fill wanted: put a plain caption back.
-            None => display_core::window_style::reframe(w.hwnd)
-                .map(|()| format!("framed {name}"))
-                .unwrap_or_else(|e| format!("restore {name}: {e}")),
         }
     } else {
-        let target = if b.fill_display {
-            border_fill_target(&monitors(), &w.display, w.hwnd)
-        } else {
-            None
-        };
+        let target = border_fill_target(&monitors(), &w.display, w.hwnd);
         match display_core::window_style::strip(w.hwnd, target) {
             Ok(before) => {
                 styles.insert(w.hwnd, before);
@@ -2516,15 +2508,11 @@ fn borderless_apply_rules(s: &mut State) {
         };
         matched.insert(w.hwnd);
         let rule = &rules[idx];
-        let target = if rule.resize {
-            border_fill_target(
-                &s.monitors,
-                rule.display.as_deref().unwrap_or(&w.display),
-                w.hwnd,
-            )
-        } else {
-            None
-        };
+        let target = border_fill_target(
+            &s.monitors,
+            rule.display.as_deref().unwrap_or(&w.display),
+            w.hwnd,
+        );
         // Custom-chrome windows (Playnite, games) are borderless already:
         // there is no frame to strip, but the fill still has to happen.
         if w.borderless {
@@ -2569,7 +2557,7 @@ fn borderless_apply_rules(s: &mut State) {
 
 /// Borderless windows by exe name, full path or window title: strip (`on`)
 /// or restore (`off`). Shared by the CLI and the stdin command.
-fn borderless_by_query(query: &str, want: bool, fill_display: bool) -> Result<String, String> {
+fn borderless_by_query(query: &str, want: bool) -> Result<String, String> {
     let windows = display_core::window_style::enumerate_windows();
     let w = windows
         .into_iter()
@@ -2584,11 +2572,7 @@ fn borderless_by_query(query: &str, want: bool, fill_display: bool) -> Result<St
         .ok_or_else(|| format!("no window matching {query:?}"))?;
     let mut styles = border_styles().lock().unwrap_or_else(|e| e.into_inner());
     let msg = if want && !w.borderless {
-        let target = if fill_display {
-            border_target_rect(&monitors(), &w.display)
-        } else {
-            None
-        };
+        let target = border_fill_target(&monitors(), &w.display, w.hwnd);
         let before = display_core::window_style::strip(w.hwnd, target)?;
         styles.insert(w.hwnd, before);
         format!("borderless {}", w.title)
@@ -2629,10 +2613,9 @@ fn run_borderless_cli(args: &[String]) -> Result<(), String> {
                 let v = serde_json::json!({
                     "enabled": bl.enabled,
                     "shortcut": chord,
-                    "fillDisplay": bl.fill_display,
                     "rules": bl.rules.iter().map(|r| serde_json::json!({
                         "path": r.path, "title": r.title, "kind": r.kind,
-                        "resize": r.resize, "display": r.display,
+                        "display": r.display,
                     })).collect::<Vec<_>>(),
                     "windows": windows.iter().map(|w| serde_json::json!({
                         "hwnd": w.hwnd, "title": w.title,
@@ -2642,8 +2625,7 @@ fn run_borderless_cli(args: &[String]) -> Result<(), String> {
                 println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
             } else {
                 println!("borderless: {}", if bl.enabled { "on" } else { "off" });
-                println!("fill display: {}", bl.fill_display);
-                println!("rules ({}):", bl.rules.len());
+                    println!("rules ({}):", bl.rules.len());
                 for r in &bl.rules {
                     println!(
                         "  [{}] {}{}",
@@ -2664,7 +2646,7 @@ fn run_borderless_cli(args: &[String]) -> Result<(), String> {
             let q = args
                 .get(1)
                 .ok_or("borderless on|off needs an exe name, path or window title")?;
-            println!("{}", borderless_by_query(q, want, bl.fill_display)?);
+            println!("{}", borderless_by_query(q, want)?);
             Ok(())
         }
         Some(other) => Err(format!(
@@ -4360,13 +4342,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .iter()
             .enumerate()
             .map(|(i, r)| {
-                let fill = r.resize;
                 let label = if r.path.trim().is_empty() {
                     r.title.clone()
                 } else {
                     r.path.clone()
                 };
-                let fill_key = format!("border-rule-{i}-fill");
                 let remove_key = format!("border-rule-{i}-remove");
                 row()
                     .key(format!("border-rule-{i}"))
@@ -4381,20 +4361,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .grow(1.0)
                             .min_w(0.0),
                     )
-                    .child(toggle(
-                        &fill_key,
-                        "Fullscreen",
-                        fill,
-                        t,
-                        &k,
-                        move |s, _| {
-                            borderless_update(s, |b| {
-                                if let Some(r) = b.rules.get_mut(i) {
-                                    r.resize = !r.resize;
-                                }
-                            });
-                        },
-                    ))
                     .child(button(remove_key, "Remove", t, move |s, _| {
                         borderless_update(s, |b| {
                             if i < b.rules.len() {
@@ -4433,9 +4399,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     borderless_update(s, |b| b.enabled = !b.enabled);
                     // Chords register at startup only (same rule as Hotkeys).
                     s.border_msg = "restart Sudare to register the borderless hotkey".into();
-                }),
-                toggle("borderless-fill", "Fullscreen on toggle", bl.fill_display, t, &k, |s, _| {
-                    borderless_update(s, |b| b.fill_display = !b.fill_display);
                 }),
                 field(
                     "borderless-add",
@@ -5355,18 +5318,15 @@ const SCENES: &[(&str, fn(&mut State))] = &[
                     path: "hades.exe".into(),
                     title: String::new(),
                     kind: "name".into(),
-                    resize: true,
                     display: None,
                 },
                 settings::BorderRuleEntry {
                     path: r"C:\Games\Celeste\Celeste.exe".into(),
                     title: "Celeste".into(),
                     kind: "title".into(),
-                    resize: false,
                     display: Some(r"\.\DISPLAY1".into()),
                 },
             ],
-            fill_display: true,
         });
         s.border_msg = "rule added for hades.exe".into();
         s.border_windows = vec![display_core::window_style::WindowRef {
@@ -5495,11 +5455,7 @@ fn run_doctor() {
     println!("pinned window: {}", st.pinned_window);
     match &st.borderless {
         Some(b) => {
-            println!(
-                "borderless: on (fillDisplay={}) rules={}",
-                b.fill_display,
-                b.rules.len()
-            );
+            println!("borderless: on rules={}", b.rules.len());
             for r in &b.rules {
                 println!(
                     "  rule [{}] {} {}",
@@ -6356,12 +6312,6 @@ fn main() {
                 other if other.starts_with("borderless ") => {
                     // `borderless list`, `borderless on|off <exe|title>`.
                     let rest = other["borderless ".len()..].trim();
-                    let st = settings::load().0;
-                    let fill = st
-                        .borderless
-                        .as_ref()
-                        .map(|b| b.fill_display)
-                        .unwrap_or(false);
                     let (cmd, q) = rest.split_once(' ').unwrap_or((rest, ""));
                     match cmd {
                         "list" => {
@@ -6377,7 +6327,7 @@ fn main() {
                             }
                         }
                         "on" | "off" if !q.trim().is_empty() => {
-                            match borderless_by_query(q.trim(), cmd == "on", fill) {
+                            match borderless_by_query(q.trim(), cmd == "on") {
                                 Ok(msg) => eprintln!("sudare: {msg}"),
                                 Err(e) => eprintln!("sudare: {e}"),
                             }

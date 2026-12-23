@@ -112,8 +112,6 @@ pub struct BorderRuleEntry {
     pub title: String,
     /// `name` | `path` | `title` (see `display_core::window_style::MatchKind`).
     pub kind: String,
-    /// Fill the display instead of keeping the window's size.
-    pub resize: bool,
     /// Monitor to fill, by stable id or name; `None` = the window's own.
     pub display: Option<String>,
 }
@@ -124,7 +122,6 @@ impl BorderRuleEntry {
             path: rule.path.clone(),
             title: rule.title.clone(),
             kind: rule.kind.label().to_string(),
-            resize: rule.resize,
             display: rule.display.clone(),
         }
     }
@@ -137,14 +134,13 @@ impl BorderRuleEntry {
             path: self.path.clone(),
             title: self.title.clone(),
             kind: MatchKind::parse(&self.kind).unwrap_or(MatchKind::Name),
-            resize: self.resize,
             display: self.display.clone(),
         }
     }
 }
 
 /// Borderless windows: master switch, toggle chord and the auto-apply rules.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BorderlessSettings {
     /// Off = rules are not auto-applied and the toggle chord does nothing.
@@ -152,22 +148,6 @@ pub struct BorderlessSettings {
     /// Chord text for the reserved `borderless` hotkey; `None` = the default.
     pub shortcut: Option<String>,
     pub rules: Vec<BorderRuleEntry>,
-    /// Fill the display for the toggle (rules carry their own `resize`).
-    pub fill_display: bool,
-}
-
-impl Default for BorderlessSettings {
-    fn default() -> Self {
-        // Borderless means fullscreen borderless: a stripped frame that keeps
-        // its windowed size is the confusing half-state. The per-rule and
-        // per-toggle switches can still turn the fill off.
-        Self {
-            enabled: false,
-            shortcut: None,
-            rules: Vec::new(),
-            fill_display: true,
-        }
-    }
 }
 
 impl BorderlessSettings {
@@ -472,21 +452,6 @@ mod tests {
     }
 
     #[test]
-    fn borderless_defaults_to_fullscreen() {
-        // "Borderless" reads as fullscreen borderless; a stripped frame that
-        // keeps its windowed size is the confusing half-state.
-        assert!(BorderlessSettings::default().fill_display);
-        let w = display_core::window_style::WindowRef {
-            hwnd: 1,
-            title: "Hades".into(),
-            path: "C:\\Games\\Hades\\Hades.exe".into(),
-            display: r"\\.\DISPLAY1".into(),
-            borderless: false,
-        };
-        assert!(display_core::window_style::BorderRule::for_window(&w).resize);
-    }
-
-    #[test]
     fn borderless_roundtrips_and_old_files_stay_off() {
         let dir = std::env::temp_dir().join(format!("sudare-test-{}-bl", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -502,16 +467,13 @@ mod tests {
                 path: "hades.exe".into(),
                 title: String::new(),
                 kind: "name".into(),
-                resize: true,
                 display: Some(r"\\.\DISPLAY1".into()),
             }],
-            fill_display: true,
         };
         let st = Settings { borderless: Some(bl.clone()), ..Default::default() };
         save_to(&path, &st).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.contains("\"borderless\""), "{raw}");
-        assert!(raw.contains("\"fillDisplay\": true"), "{raw}");
         let back = load_from(Some(&path), None).0.borderless.unwrap();
         assert_eq!(back, bl);
         // The persisted entry converts to a runtime rule and back.

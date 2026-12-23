@@ -50,22 +50,18 @@ pub struct BorderRule {
     /// Window title, only compared for [`MatchKind::Title`].
     pub title: String,
     pub kind: MatchKind,
-    /// `true`: fill the display; `false`: keep the window's own size.
-    pub resize: bool,
     /// Monitor to fill, by stable id or name; `None` = the window's monitor.
+    /// Borderless is always fullscreen: the fill is not optional.
     pub display: Option<String>,
 }
 
 impl BorderRule {
-    /// A rule matching `window`'s exe by name, keeping its size.
+    /// A rule matching `window`'s exe by name.
     pub fn for_window(window: &WindowRef) -> Self {
         BorderRule {
             path: file_name(&window.path),
             title: window.title.clone(),
             kind: MatchKind::Name,
-            // Borderless means fullscreen borderless; the rule row can turn
-            // the fill back off for a window that should keep its size.
-            resize: true,
             display: None,
         }
     }
