@@ -5,7 +5,17 @@ Status: phases 1-5 implemented 2026-12-23 (0.68.0): display-core
 DesktopProbe/tick_double_click + Win32 HideIcons toggle, AppBar auto-hide,
 desktop probe; 6 unit tests), settings block `desktopChrome`, CLI/stdin/doctor
 `desktop-chrome`, poll watcher at 100 ms, Settings "Desktop" section and the
-`desktop-chrome` scene (snap-all 26 PNGs). Phase 6 hardware check remains.
+`desktop-chrome` scene (snap-all 26 PNGs).
+
+Hardware-verified on apollo 0.68.5 (2026-12-23):
+- The 0x7402 shell command to Progman did nothing on Windows 11 24H2, so the
+  toggle now hides/shows `SysListView32` under `SHELLDLL_DefView` (Progman or
+  WorkerW) and writes `HideIcons` (with live-list visibility as the read).
+- Two synthetic double-clicks on the desktop (interactive schtasks task,
+  SetCursorPos + mouse_event) flipped `HideIcons` 0 -> 1 -> 0; log shows the
+  detection and toggle.
+- `sudare desktop-chrome taskbar-autohide on/off` read back true/false from
+  SHAppBarMessage(ABM_GETSTATE); Windows owns the reveal-on-hover.
 Also fixed: `settings::save` had stopped writing `appDisplay`, so app-display
 rules are now persisted.
 Requested: AutoHotkey-style behaviours built into Sudare (no AHK dependency):

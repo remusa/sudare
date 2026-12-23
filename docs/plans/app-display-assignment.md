@@ -5,7 +5,13 @@ CLI (`sudare assign ...`), doctor lines, Settings block, the `app-display`
 scene and snap-all. Phase 4's poll watcher (`app_display_apply_rules`) landed
 in 0.68.0 (the earlier commit message claimed it but the function was never
 written; also `settings::save` had stopped writing `appDisplay`). Phase 6
-hardware check on apollo follows.
+hardware check on apollo done 2026-12-23 (0.68.x): `sudare assign notepad.exe 1
+--placement fill` persisted to settings (`appDisplay` written) and the log
+shows `app-display: moved notepad.exe ("Untitled - Notepad") to Odyssey G81SF`
+within 1 s of launching Notepad. The tray app now always re-reads the three
+watcher blocks on its 1 s tick (0.68.2) so a CLI edit starts the watcher
+without a restart, and Fill/Maximize apply once even when the window already
+opens on the target monitor (0.68.1).
 Requested as feature 4: "Assign applications to a display by monitor ID, so even
 switching main display keeps assigned apps on their monitors."
 
