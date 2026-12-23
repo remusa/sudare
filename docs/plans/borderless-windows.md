@@ -196,3 +196,10 @@ session: rules gave up after 3 attempts, so apps that re-add their frame
 (Steam, Playnite) were left framed (retries now continue every tenth tick),
 and `poll` never ran after a windowless launch until some event happened, so
 the rules never applied at all (one 1 s wake is now requested at startup).
+
+Removing a rule now undoes it too (0.61.2): rule-stripped HWNDs are tracked
+separately from toggle-stripped ones, and a window that stops matching gets its
+saved style and rect back. Measured on apollo with a temporary `notepad.exe`
+rule: the log shows `borderless rule: "Untitled - Notepad"` at 01:06:35 and
+`borderless rule gone: restored 0xf06b6` six seconds after the settings file
+was restored.
