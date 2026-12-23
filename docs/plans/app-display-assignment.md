@@ -1,8 +1,9 @@
 # Assign applications to a display (per-app monitor pinning)
 
-Status: phase 1 done 2026-12-22 (`display-core/src/window_place.rs`: Placement,
-AssignRule, rule_matches/active_rule, target_rect + Win32 work-rect/GDI-name/
-move helpers; 5 unit tests). Phases 2-6 remain.
+Status: phases 1-5 done 2026-12-23 (0.65.0-0.66.0): settings block,
+CLI (`sudare assign ...`), doctor lines, poll watcher, Settings block, the
+`app-display` scene and snap-all (24 PNGs). Phase 6 (hardware check on apollo)
+remains.
 Requested as feature 4: "Assign applications to a display by monitor ID, so even
 switching main display keeps assigned apps on their monitors."
 
