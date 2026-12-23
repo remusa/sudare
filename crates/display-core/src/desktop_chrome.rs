@@ -17,7 +17,9 @@
 pub fn is_desktop_class(class: &str) -> bool {
     matches!(
         class.to_ascii_lowercase().as_str(),
-        "progman" | "workerw" | "shelldll_defview"
+        // The desktop icon list is a SysListView32 inside SHELLDLL_DefView
+        // under Progman/WorkerW; WindowFromPoint returns the list itself.
+        "progman" | "workerw" | "shelldll_defview" | "syslistview32"
     )
 }
 
@@ -237,7 +239,23 @@ mod win {
         let _ = unsafe { GetCursorPos(&mut pt) };
         let on_desktop = {
             let hwnd = unsafe { WindowFromPoint(pt) };
-            !hwnd.is_invalid() && super::is_desktop_class(&class_of(hwnd))
+            if hwnd.is_invalid() {
+                false
+            } else {
+                // WindowFromPoint may return the icon list child; the root
+                // ancestor is the desktop host, so either class matches.
+                let class = class_of(hwnd);
+                if super::is_desktop_class(&class) {
+                    true
+                } else {
+                    let root =
+                        unsafe { windows::Win32::UI::WindowsAndMessaging::GetAncestor(
+                            hwnd,
+                            windows::Win32::UI::WindowsAndMessaging::GA_ROOT,
+                        ) };
+                    !root.is_invalid() && super::is_desktop_class(&class_of(root))
+                }
+            }
         };
         super::DesktopProbe {
             left_down,
@@ -407,6 +425,7 @@ mod tests {
         assert!(is_desktop_class("Progman"));
         assert!(is_desktop_class("WorkerW"));
         assert!(is_desktop_class("SHELLDLL_DefView"));
+        assert!(is_desktop_class("SysListView32"));
         assert!(is_desktop_class("progman"));
         assert!(!is_desktop_class("Chrome_WidgetWin_1"));
         assert!(!is_desktop_class("Shell_TrayWnd"));
