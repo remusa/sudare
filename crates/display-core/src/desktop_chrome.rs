@@ -324,9 +324,14 @@ mod win {
         Some(ss._bitfield1 & bit != 0)
     }
 
-    /// Write `fHideIcons` through the documented API (also persists the
-    /// `HideIcons` registry value the shell itself maintains).
+    /// Write `fHideIcons` through the documented API and also persist the
+    /// `HideIcons` registry value: measured on Windows 11 24H2,
+    /// SHGetSetSettings alone did not update it.
     fn set_shell_icons_hidden(hidden: bool) -> Result<(), String> {
+        use windows::Win32::System::Registry::{
+            HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, RegCloseKey, RegOpenKeyExW,
+            RegSetValueExW,
+        };
         use windows::Win32::UI::Shell::{SHGetSetSettings, SHELLSTATEA, SSF_HIDEICONS};
         let mut ss = SHELLSTATEA::default();
         let bit = SSF_HIDEICONS.0 as i32;
@@ -336,6 +341,33 @@ mod win {
             ss._bitfield1 &= !bit;
         }
         unsafe { SHGetSetSettings(Some(&mut ss), SSF_HIDEICONS, true) };
+
+        let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
+        let mut hkey = windows::Win32::System::Registry::HKEY::default();
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR::from_raw(subkey.as_ptr()),
+                None,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        }
+        .is_ok()
+        {
+            let name = wide("HideIcons");
+            let data = (if hidden { 1u32 } else { 0u32 }).to_le_bytes();
+            let _ = unsafe {
+                RegSetValueExW(
+                    hkey,
+                    PCWSTR::from_raw(name.as_ptr()),
+                    None,
+                    REG_DWORD,
+                    Some(&data),
+                )
+            };
+            unsafe { RegCloseKey(hkey) }.ok();
+        }
         Ok(())
     }
 
