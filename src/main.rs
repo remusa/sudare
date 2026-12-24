@@ -57,7 +57,7 @@ use display_core::DisplayBackend;
 use std::io::BufRead;
 use std::sync::{Arc, Mutex};
 
-use rune::tok::{self, radius, space, type_};
+use rune::tok::{self, space, type_};
 use ui::paint::Paint;
 use ui::pane::Pane;
 use rune::{
@@ -108,6 +108,8 @@ struct State {
     audio_order: Vec<String>,
     /// Drag state of the audio preference list.
     audio_sort: rune_kit::SortableState,
+    /// The audio priority order modal (`Customize…` on the Audio pane).
+    audio_priority_open: bool,
     /// Selected sidebar pane (remembered while the window hides, not persisted).
     pane: Pane,
     monitors: Vec<display_core::MonitorInfo>,
@@ -2315,6 +2317,7 @@ fn init() -> State {
         reduce_motion: settings.reduce_motion,
         audio_order: settings.audio_order,
         audio_sort: rune_kit::SortableState::default(),
+        audio_priority_open: false,
         pane: Pane::Displays,
         detached: known_monitors().into_iter().filter(|k| !k.active).collect(),
         pending_display_refresh: 0,
@@ -3582,7 +3585,7 @@ fn profile_audio_editor(
     endpoints: &[display_core::AudioEndpoint],
     sort: &rune_kit::SortableState,
     select: &rune_kit::SelectState,
-    t: tok::Theme,
+    _t: tok::Theme,
     k: &rune_kit::Kit,
     overlays: &mut Vec<El>,
 ) -> El {
@@ -5021,15 +5024,36 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .unwrap_or_else(|| "-".into());
             let theme_follows = s.theme == theme::ThemePref::Schedule;
             let theme_link = if theme_follows {
-                pad_row(
-                    text(format!(
-                        "Theme: Schedule · next flip {next_flip} · now {phase_label}"
-                    ))
+                // The schedule's theme controls live with the schedule: the
+                // readout, the light/dark times and where in the transition
+                // the theme flips. One editor — Appearance only picks the
+                // preference.
+                let (day_time, night_time) = s.nl_manual.clone();
+                col()
                     .key("nightlight-theme-link")
-                    .font(p.description())
-                    .color(p.muted())
-                    .wrap(),
-                )
+                    .child(pad_row(
+                        text(format!(
+                            "Theme: Schedule · next flip {next_flip} · now {phase_label}. Light from {day_time}, dark from {night_time}."
+                        ))
+                        .key("theme-schedule-note")
+                        .font(p.description())
+                        .color(p.muted())
+                        .wrap(),
+                    ))
+                    .child(field(p, 
+                        "Switch at",
+                        row()
+                            .gap(space::S2)
+                            .child(button("theme-switch-start", "Start", p, |s, _| {
+                                nl_update(s, |nl| nl.theme_switch_at = nightlight::ThemeSwitchAt::Start)
+                            }))
+                            .child(button("theme-switch-midpoint", "Midpoint", p, |s, _| {
+                                nl_update(s, |nl| nl.theme_switch_at = nightlight::ThemeSwitchAt::Midpoint)
+                            }))
+                            .child(button("theme-switch-end", "End", p, |s, _| {
+                                nl_update(s, |nl| nl.theme_switch_at = nightlight::ThemeSwitchAt::End)
+                            })),
+                    ))
             } else {
                 ui::controls::row_frame("nightlight-theme-link", false)
                     .gap(8.0)
@@ -5195,23 +5219,35 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
     };
 
-    let audio_section = section(
-            "audio",
-            "Audio", p,
-            vec![
-                field(p, 
-                    "Default output",
-                    text(match &s.audio_default {
-                        Some(id) => endpoint_name(&s.audio_endpoints, id),
-                        None => "unknown".to_string(),
-                    })
-                    .key("audio")
-                    .font(type_::BODY)
-                    .color(p.muted()),
-                ),
-                pad_row(audio_list),
-            ],
+    // The priority list itself lives in the `Priority order…` modal: the
+    // pane stays two rows no matter how many endpoints the machine reports.
+    let mut audio_rows: Vec<El> = vec![field(p, 
+        "Default output",
+        text(match &s.audio_default {
+            Some(id) => endpoint_name(&s.audio_endpoints, id),
+            None => "unknown".to_string(),
+        })
+        .key("audio")
+        .font(type_::BODY)
+        .color(p.muted()),
+    )];
+    if ordered_audio_endpoints().len() >= 2 {
+        audio_rows.push(
+            ui::controls::setting_row(
+                p,
+                "audio-priority-row",
+                "Priority order",
+                Some((
+                    "Used to pick an output when devices change".into(),
+                    p.muted(),
+                )),
+                ui::controls::quiet_button(p, "audio-priority-edit", "Customize…", |s: &mut State, _| {
+                    s.audio_priority_open = true;
+                }),
+            ),
         );
+    }
+    let audio_section = section("audio", "Audio", p, audio_rows);
     let profiles_section = section("profiles", "Profiles", p, profile_rows);
     // Per-app display assignment block, under Settings.
     let app_display_section = {
@@ -5677,50 +5713,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ),
             ],
         );
-    // Theme schedule controls: the schedule itself lives in Night light;
-    // this surface only explains the link and exposes the theme-specific
-    // midpoint choice. Keeping one editor avoids two sets of day/night
-    // controls that look interchangeable but edit the same block.
-    let theme_schedule_rows: Vec<El> = if s.theme == theme::ThemePref::Schedule && s.night_light.is_some() {
-        let (day_time, night_time) = s.nl_manual.clone();
-        let next_flip = nightlight::local_now()
-            .and_then(|n| {
-                s.night_light
-                    .as_ref()
-                    .and_then(|nl| nightlight::schedule_summary(nl, n))
-            })
-            .and_then(|x| x.next_edge)
-            .map(nightlight::hhmm)
-            .unwrap_or_else(|| "-".into());
-        vec![
-            pad_row(
-                text(format!(
-                    "Theme follows the Night light schedule. Light from {day_time}, dark from {night_time}. Next flip {next_flip}. Edit the times in Night light."
-                ))
-                .key("theme-schedule-note")
-                .font(p.description())
-                .color(p.muted())
-                .wrap(),
-            ),
-            field(p, 
-                "Switch at",
-                row()
-                    .gap(space::S2)
-                    .child(button("theme-switch-start", "Start", p, |s, _| {
-                        nl_update(s, |nl| nl.theme_switch_at = nightlight::ThemeSwitchAt::Start)
-                    }))
-                    .child(button("theme-switch-midpoint", "Midpoint", p, |s, _| {
-                        nl_update(s, |nl| nl.theme_switch_at = nightlight::ThemeSwitchAt::Midpoint)
-                    }))
-                    .child(button("theme-switch-end", "End", p, |s, _| {
-                        nl_update(s, |nl| nl.theme_switch_at = nightlight::ThemeSwitchAt::End)
-                    })),
-            ),
-        ]
-    } else {
-        vec![]
-    };
-
     let appearance_section = section(
             "appearance",
             "Appearance", p,
@@ -5730,7 +5722,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 motion_row,
             ]
             .into_iter()
-            .chain(theme_schedule_rows)
             .chain(if cfg!(target_os = "windows") {
                 vec![toggle(
                     "windows-theme",
@@ -5971,6 +5962,60 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .fold(rune_kit::ToastRegion::new(), |region, toast| region.toast(toast))
                 .build(&k),
         );
+    }
+    // Audio priority order: the sortable endpoint list in a Medium modal, so
+    // the Audio pane never grows with the device count. Reorders and presses
+    // write live exactly as the inline list did.
+    if s.audio_priority_open {
+        let body = col()
+            .key("audio-priority-body")
+            .px(20.0)
+            .gap(space::S2)
+            .child(
+                text("Drag to reorder. Press an output to switch to it now; the order is used when devices appear or disappear.")
+                    .key("audio-priority-note")
+                    .font(p.description())
+                    .color(p.muted())
+                    .wrap(),
+            )
+            .child(
+                col()
+                    .key("audio-priority-list")
+                    .max_h(340.0)
+                    .scroll(rune::ScrollSpec::default())
+                    .child(audio_list),
+            )
+            .child(
+                text(s.apply_msg.clone())
+                    .key("audio-priority-msg")
+                    .font(p.description())
+                    .color(p.muted())
+                    .role("status")
+                    .live_region(rune::LiveRegion::Polite)
+                    .wrap(),
+            );
+        rune_kit::Dialog::new("audio-priority-dialog", "Priority order")
+            .open(true)
+            .width(ui::tokens::ModalWidth::Medium.px())
+            .fit()
+            .child(body)
+            .child(
+                row()
+                    .key("audio-priority-footer")
+                    .px(20.0)
+                    .gap(space::S2)
+                    .justify_end()
+                    .w_full()
+                    .child(ui::controls::button(
+                        p,
+                        "audio-priority-done",
+                        "Done",
+                        ui::controls::ButtonKind::Primary,
+                        |s: &mut State, _| s.audio_priority_open = false,
+                    )),
+            )
+            .on_close(|s: &mut State| s.audio_priority_open = false)
+            .build(&k, &mut overlays);
     }
     if let Some(action) = s.pending_action.clone() {
         if let PendingAction::MonitorSettings { index } = action {
@@ -6494,8 +6539,12 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         });
         s.dc_msg = "desktop icons hidden".into();
     }),
+    ("audio-priority", |s| {
+        s.pane = Pane::Audio;
+        s.audio_priority_open = true;
+    }),
     ("theme-schedule", |s| {
-        s.pane = Pane::Appearance;
+        s.pane = Pane::NightLight;
         s.theme = theme::ThemePref::Schedule;
         let mut nl = nightlight::NightLightSettings::default();
         nl.enabled = true;
@@ -8352,6 +8401,7 @@ mod tests {
             reduce_motion: false,
             audio_order: Vec::new(),
             audio_sort: rune_kit::SortableState::default(),
+            audio_priority_open: false,
             pane: Pane::Displays,
             detached: Vec::new(),
             pending_display_refresh: 0,

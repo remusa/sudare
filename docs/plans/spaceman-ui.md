@@ -338,10 +338,17 @@ Rules, Audio, Appearance and General rows are framed. Fixture scenes now ignore
 the saved appearance (and window placement), so `--snap-all` dark PNGs are real
 dark renders.
 
-Still open in Phase 3: move the theme-schedule rows from Appearance into Night
-light; the `step`/`field` labels are sentence-cased, but a few control rows and
-the per-monitor dialog are not yet rebuilt; `Collapsible`/`details` and the
-profile audio editor can move to the Spaceman customises.
+Also landed: the theme-schedule controls moved from Appearance into Night light
+(the readout and the Start/Midpoint/End choice sit on the theme link row;
+Appearance keeps only the preference), and the audio priority list moved out of
+the Audio pane into a `Priority order…` modal (`ModalWidth::Medium`, scrollable
+list, primary `Done`; the pane is two rows: Default output + Priority order with
+a quiet `Customize…`, hidden under two endpoints). `--snap-all` is now 18 scenes
+/ 36 PNGs (`audio-priority` added; `theme-schedule` renders on Night light).
+
+Still open in Phase 3: a few control rows and the per-monitor dialog are not yet
+rebuilt; `Collapsible`/`details` and the profile audio editor can move to the
+Spaceman customises.
 
 - Displays: arrangement preview in a card (no change to the preview model),
   monitor list as pressable rows on `row_frame`, monitor detail as sections
