@@ -116,6 +116,13 @@ struct State {
     audio_sort: rune_kit::SortableState,
     /// The audio priority order modal (`Customize…` on the Audio pane).
     audio_priority_open: bool,
+    /// Whether unavailable endpoints appear in audio lists (view filter).
+    show_unavailable_audio: bool,
+    /// The audio references cleanup dialog (Audio pane `Clean up…`).
+    audio_cleanup_open: bool,
+    /// In the cleanup dialog: also purge known-but-unavailable devices.
+    /// Default off — a TV that's off is a legitimate saved reference.
+    audio_cleanup_include_unavailable: bool,
     /// Selected sidebar pane (remembered while the window hides, not persisted).
     pane: Pane,
     monitors: Vec<display_core::MonitorInfo>,
@@ -603,11 +610,157 @@ fn sort_audio_by_preference(
     });
 }
 
+/// Drop unavailable endpoints from a list when the user hid them. Pure
+/// view filter: saved references (order, profiles) are never touched here —
+/// forgetting them is the cleanup dialog's job.
+fn visible_audio(
+    list: Vec<display_core::AudioEndpoint>,
+    show_unavailable: bool,
+) -> Vec<display_core::AudioEndpoint> {
+    if show_unavailable {
+        list
+    } else {
+        list.into_iter().filter(|e| e.available).collect()
+    }
+}
+
+/// Endpoints in preference order with unavailable ones filtered per the
+/// saved setting. Used by the lists a human reads; `--json`, `doctor` and
+/// endpoint resolution keep the full enumeration.
+fn ordered_visible_audio_endpoints() -> Vec<display_core::AudioEndpoint> {
+    let show = settings::load().0.show_unavailable_audio;
+    visible_audio(ordered_audio_endpoints(), show)
+}
+
+/// Merge a reorder of the visible ids back into the full saved order:
+/// hidden ids keep their slots, visible ids fill the visible slots in
+/// their new order, anything unplaced appends (visible first). Without
+/// this, saving a reorder while a TV is hidden would silently drop its
+/// priority slot and any profile-independent ordering.
+fn merge_audio_order(
+    old_full: &[String],
+    visible_new: &[String],
+    hidden: &[String],
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push_once = |out: &mut Vec<String>, id: &str| {
+        if !out.iter().any(|o| o == id) {
+            out.push(id.to_string());
+        }
+    };
+    let mut visible = visible_new.iter().peekable();
+    for id in old_full {
+        if hidden.iter().any(|h| h == id) {
+            push_once(&mut out, id);
+        } else {
+            while let Some(v) = visible.peek() {
+                if out.iter().any(|o| o == *v) {
+                    visible.next();
+                } else {
+                    break;
+                }
+            }
+            if let Some(v) = visible.next() {
+                push_once(&mut out, v);
+            }
+        }
+    }
+    for id in visible_new.iter().chain(hidden.iter()) {
+        push_once(&mut out, id);
+    }
+    out
+}
+
+/// What a cleanup would purge: saved endpoint references (priority order
+/// and profile assignments) that Windows no longer knows (`orphans`), plus
+/// references to devices Windows knows but that are currently unavailable
+/// (`unavailable`, the Audient/TV-off class — purged only on explicit
+/// opt-in). Cleanup edits Sudare's references only; the OS entries stay.
+#[derive(Debug, Default)]
+struct AudioCleanup {
+    orphans: Vec<String>,
+    unavailable: Vec<display_core::AudioEndpoint>,
+}
+
+/// Endpoint ids referenced by the saved order or any profile, deduped in
+/// first-reference order (order first, then profiles by name).
+fn referenced_audio_ids(st: &settings::Settings) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |id: &str| {
+        if !out.iter().any(|o| o == id) {
+            out.push(id.to_string());
+        }
+    };
+    for id in &st.audio_order {
+        push(id);
+    }
+    for profile in st.profiles.values() {
+        for id in profile.audio.clone().map(settings::AudioSetting::into_vec).unwrap_or_default() {
+            push(&id);
+        }
+    }
+    out
+}
+
+fn audio_cleanup_catalog(
+    st: &settings::Settings,
+    list: &[display_core::AudioEndpoint],
+) -> AudioCleanup {
+    let mut catalog = AudioCleanup::default();
+    for id in referenced_audio_ids(st) {
+        match list.iter().find(|e| e.id == id) {
+            None => catalog.orphans.push(id),
+            Some(ep) if !ep.available => catalog.unavailable.push(ep.clone()),
+            Some(_) => {}
+        }
+    }
+    catalog
+}
+
+/// Where an endpoint id is referenced, for the cleanup catalog and CLI:
+/// `priority order`, `profile 'tv'`, …
+fn audio_ref_labels(st: &settings::Settings, id: &str) -> Vec<String> {
+    let mut labels = Vec::new();
+    if st.audio_order.iter().any(|i| i == id) {
+        labels.push("priority order".to_string());
+    }
+    for (name, profile) in &st.profiles {
+        let ids = profile.audio.clone().map(settings::AudioSetting::into_vec).unwrap_or_default();
+        if ids.iter().any(|i| i == id) {
+            labels.push(format!("profile '{name}'"));
+        }
+    }
+    labels
+}
+
+/// Remove endpoint ids from the saved order and every profile's audio
+/// list. Returns how many references were removed.
+fn profile_audio_ids(p: &settings::ProfileEntry) -> Vec<String> {
+    p.audio.clone().map(settings::AudioSetting::into_vec).unwrap_or_default()
+}
+
+fn purge_audio_refs(st: &mut settings::Settings, ids: &[String]) -> usize {
+    let count = |st: &settings::Settings| -> usize {
+        st.audio_order.len()
+            + st.profiles.values().map(|p| profile_audio_ids(p).len()).sum::<usize>()
+    };
+    let before = count(st);
+    st.audio_order.retain(|id| !ids.contains(id));
+    for profile in st.profiles.values_mut() {
+        let kept: Vec<String> = profile_audio_ids(profile)
+            .into_iter()
+            .filter(|id| !ids.contains(id))
+            .collect();
+        profile.audio = settings::AudioSetting::from_slice(&kept);
+    }
+    before - count(st)
+}
+
 /// One line per endpoint, in preference order, the default marked. A profile
 /// may still reference an unavailable endpoint (a TV that is off).
 fn audio_lines() -> Vec<String> {
     let cur = default_audio();
-    ordered_audio_endpoints()
+    ordered_visible_audio_endpoints()
         .iter()
         .map(|e| {
             format!(
@@ -1438,6 +1591,7 @@ fn save_settings(s: &State) {
     cur.accent = s.accent;
     cur.reduce_motion = s.reduce_motion;
     cur.audio_order = s.audio_order.clone();
+    cur.show_unavailable_audio = s.show_unavailable_audio;
     if let Err(e) = settings::save(&cur) {
         log_error!("saving settings: {e}");
         eprintln!("sudare: saving settings: {e}");
@@ -2387,6 +2541,9 @@ fn init() -> State {
         audio_order: settings.audio_order,
         audio_sort: rune_kit::SortableState::default(),
         audio_priority_open: false,
+        show_unavailable_audio: settings.show_unavailable_audio,
+        audio_cleanup_open: false,
+        audio_cleanup_include_unavailable: false,
         pane: Pane::Displays,
         detached: known_monitors().into_iter().filter(|k| !k.active).collect(),
         pending_display_refresh: 0,
@@ -3732,7 +3889,7 @@ fn profile_audio_editor(
         .build(k);
 
     // Endpoints not in the list yet, by name; choosing one appends it.
-    let addable: Vec<String> = ordered_audio_endpoints()
+    let addable: Vec<String> = ordered_visible_audio_endpoints()
         .into_iter()
         .filter(|e| !ids.contains(&e.id))
         .map(|e| e.name)
@@ -4971,7 +5128,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // keyboard reorder) on the grip persists it, pressing a row switches to it.
     let audio_default = s.audio_default.clone();
     let audio_muted = p.muted();
-    let audio_items: Vec<rune_kit::SortableItem> = ordered_audio_endpoints()
+    let audio_items: Vec<rune_kit::SortableItem> = ordered_visible_audio_endpoints()
         .into_iter()
         .enumerate()
         .map(|(i, endpoint)| {
@@ -5019,16 +5176,24 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             if mv.is_noop() {
                 return;
             }
-            let mut ids: Vec<String> = ordered_audio_endpoints().into_iter().map(|e| e.id).collect();
-            if mv.from_index >= ids.len() {
+            // The modal lists only visible endpoints; merge the reorder
+            // back into the full order so hidden saved ids keep their
+            // slots instead of being dropped by the save.
+            let full: Vec<String> = ordered_audio_endpoints().into_iter().map(|e| e.id).collect();
+            let mut visible: Vec<String> =
+                ordered_visible_audio_endpoints().into_iter().map(|e| e.id).collect();
+            if mv.from_index >= visible.len() {
                 return;
             }
-            let id = ids.remove(mv.from_index);
-            let to = mv.to_index.min(ids.len());
-            ids.insert(to, id);
-            s.audio_order = ids.clone();
+            let hidden: Vec<String> =
+                full.iter().filter(|id| !visible.contains(id)).cloned().collect();
+            let id = visible.remove(mv.from_index);
+            let to = mv.to_index.min(visible.len());
+            visible.insert(to, id);
+            let merged = merge_audio_order(&full, &visible, &hidden);
+            s.audio_order = merged.clone();
             let mut st = settings::load().0;
-            st.audio_order = ids;
+            st.audio_order = merged;
             if let Err(e) = settings::save(&st) {
                 log_error!("saving audio order: {e}");
             }
@@ -5354,6 +5519,34 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 )),
                 ui::controls::quiet_button(p, "audio-priority-edit", "Customize…", |s: &mut State, _| {
                     s.audio_priority_open = true;
+                }),
+            ),
+        );
+    }
+    if !s.audio_endpoints.is_empty() {
+        audio_rows.push(toggle(
+            "audio-show-unavailable",
+            "Show unavailable outputs",
+            s.show_unavailable_audio,
+            t,
+            &k,
+            |s, _| {
+                s.show_unavailable_audio = !s.show_unavailable_audio;
+                save_settings(s);
+            },
+        ));
+        audio_rows.push(
+            ui::controls::setting_row(
+                p,
+                "audio-cleanup-row",
+                "Saved references",
+                Some((
+                    "Forget outputs Windows no longer knows".into(),
+                    p.muted(),
+                )),
+                ui::controls::quiet_button(p, "audio-cleanup-edit", "Clean up…", |s: &mut State, _| {
+                    s.audio_cleanup_open = true;
+                    s.audio_cleanup_include_unavailable = false;
                 }),
             ),
         );
@@ -6138,6 +6331,126 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .on_close(|s: &mut State| s.audio_priority_open = false)
             .build(&k, &mut overlays);
     }
+    // Audio cleanup: forget saved references to devices Windows no longer
+    // knows (orphans, always offered) and, on explicit opt-in, references
+    // to known-but-unavailable devices. Cleaning edits Sudare's saved
+    // lists only — the OS entries stay, so a forgotten device that returns
+    // reappears as available at the tail of the order.
+    if s.audio_cleanup_open {
+        let st_now = settings::load().0;
+        let catalog = audio_cleanup_catalog(&st_now, &audio_endpoints());
+        let mut rows: Vec<El> = vec![
+            pad_row(
+                text("Removes saved references to these outputs from the priority order and profiles. Windows device entries are not deleted.")
+                    .key("audio-cleanup-note")
+                    .font(p.description())
+                    .color(p.muted())
+                    .wrap(),
+            ),
+        ];
+        if catalog.orphans.is_empty() && catalog.unavailable.is_empty() {
+            rows.push(pad_row(
+                text("No stale saved references — everything saved matches a device Windows knows.")
+                    .key("audio-cleanup-empty")
+                    .font(p.description())
+                    .color(p.muted())
+                    .wrap(),
+            ));
+        }
+        if !catalog.orphans.is_empty() {
+            rows.push(pad_row(
+                text("No longer known to Windows")
+                    .key("audio-cleanup-orphans-title")
+                    .font(p.description())
+                    .color(p.text())
+                    .wrap(),
+            ));
+            for (i, id) in catalog.orphans.iter().enumerate() {
+                rows.push(pad_row(
+                    text(format!("{id} — {}", audio_ref_labels(&st_now, id).join(", ")))
+                        .key(format!("audio-cleanup-orphan-{i}"))
+                        .font(p.description())
+                        .color(p.muted())
+                        .wrap(),
+                ));
+            }
+        }
+        if !catalog.unavailable.is_empty() {
+            rows.push(pad_row(
+                text("Known to Windows but unavailable right now (off, unplugged or disabled)")
+                    .key("audio-cleanup-unavailable-title")
+                    .font(p.description())
+                    .color(p.text())
+                    .wrap(),
+            ));
+            for (i, ep) in catalog.unavailable.iter().enumerate() {
+                rows.push(pad_row(
+                    text(format!("{} — {}", ep.name, audio_ref_labels(&st_now, &ep.id).join(", ")))
+                        .key(format!("audio-cleanup-unavailable-{i}"))
+                        .font(p.description())
+                        .color(p.muted())
+                        .wrap(),
+                ));
+            }
+            rows.push(toggle(
+                "audio-cleanup-include",
+                "Also remove unavailable devices",
+                s.audio_cleanup_include_unavailable,
+                t,
+                &k,
+                |s, _| {
+                    s.audio_cleanup_include_unavailable = !s.audio_cleanup_include_unavailable;
+                },
+            ));
+        }
+        let body = col()
+            .key("audio-cleanup-body")
+            .px(20.0)
+            .gap(space::S2)
+            .children(rows);
+        rune_kit::Dialog::new("audio-cleanup-dialog", "Clean up audio references")
+            .open(true)
+            .width(ui::tokens::ModalWidth::Medium.px())
+            .fit()
+            .child(body)
+            .child(
+                row()
+                    .key("audio-cleanup-footer")
+                    .px(20.0)
+                    .gap(space::S2)
+                    .justify_end()
+                    .w_full()
+                    .child(ui::controls::quiet_button(p, "audio-cleanup-cancel", "Cancel", |s: &mut State, _| {
+                        s.audio_cleanup_open = false;
+                    }))
+                    .child(ui::controls::button(
+                        p,
+                        "audio-cleanup-apply",
+                        "Remove references",
+                        ui::controls::ButtonKind::Primary,
+                        |s: &mut State, _| {
+                            let mut st = settings::load().0;
+                            let catalog = audio_cleanup_catalog(&st, &audio_endpoints());
+                            let mut ids = catalog.orphans.clone();
+                            if s.audio_cleanup_include_unavailable {
+                                ids.extend(catalog.unavailable.iter().map(|e| e.id.clone()));
+                            }
+                            let removed = purge_audio_refs(&mut st, &ids);
+                            match settings::save(&st) {
+                                Ok(()) => {
+                                    s.audio_order = st.audio_order.clone();
+                                    s.audio_endpoints = audio_endpoints();
+                                    s.apply_msg = format!("Removed {removed} saved audio reference(s)");
+                                }
+                                Err(e) => s.apply_msg = format!("cleanup failed: {e}"),
+                            }
+                            s.audio_cleanup_open = false;
+                        },
+                    )),
+            )
+            .on_close(|s: &mut State| s.audio_cleanup_open = false)
+            .build(&k, &mut overlays);
+    }
     if let Some(action) = s.pending_action.clone() {
         if let PendingAction::MonitorSettings { index } = action {
             let idx = index.min(s.monitors.len().saturating_sub(1));
@@ -6715,6 +7028,10 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.pane = Pane::Audio;
         s.audio_priority_open = true;
     }),
+    ("audio-cleanup", |s| {
+        s.pane = Pane::Audio;
+        s.audio_cleanup_open = true;
+    }),
     ("theme-schedule", |s| {
         s.pane = Pane::NightLight;
         s.theme = theme::ThemePref::Schedule;
@@ -7081,7 +7398,7 @@ usage: sudare [command] [options]
 commands:
   profile <name>|save <name>|list [--json]|rename <old> <new>
   shortcuts list [--json]|set|clear|reset|defaults on|off
-  audio [endpoint] [--json]        list playback endpoints or switch now
+  audio [endpoint|--json|cleanup [--apply] [--include-unavailable]]
   monitors [--json]                displays, modes, scale, HDR
   known [--json]                   every known display incl. detached
   positions [<id> <x> <y> ...]     read or set desktop positions
@@ -7185,6 +7502,37 @@ fn main() {
                     "{}",
                     serde_json::to_string_pretty(&audio_json()).unwrap_or_default()
                 );
+            }
+            Some(query) if query == "cleanup" => {
+                let apply = args.iter().any(|a| a == "--apply");
+                let include_unavailable = args.iter().any(|a| a == "--include-unavailable");
+                let mut st = settings::load().0;
+                let catalog = audio_cleanup_catalog(&st, &audio_endpoints());
+                let mut ids: Vec<String> = Vec::new();
+                for id in &catalog.orphans {
+                    println!("orphan        {id} — {}", audio_ref_labels(&st, id).join(", "));
+                    ids.push(id.clone());
+                }
+                for ep in &catalog.unavailable {
+                    println!("unavailable   {} — {}", ep.name, audio_ref_labels(&st, &ep.id).join(", "));
+                    if include_unavailable {
+                        ids.push(ep.id.clone());
+                    }
+                }
+                if ids.is_empty() {
+                    println!("no stale saved audio references");
+                } else if apply {
+                    let removed = purge_audio_refs(&mut st, &ids);
+                    match settings::save(&st) {
+                        Ok(()) => println!("removed {removed} saved audio reference(s)"),
+                        Err(e) => {
+                            eprintln!("sudare: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                } else {
+                    println!("dry run — pass --apply to remove (add --include-unavailable to also purge unavailable-but-known devices)");
+                }
             }
             Some(query) => match set_audio_now(query) {
                 Ok(msg) => println!("sudare: {msg}"),
@@ -8677,10 +9025,11 @@ fn apply_scale_for(m: &display_core::MonitorInfo, arg: &str) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::{
-        Pane, confirm_step, discard_arrangement, draft_error, effective_rect, hotkey_bindings,
+        settings, Pane, confirm_step, discard_arrangement, draft_error, effective_rect, hotkey_bindings,
         registered_hotkey_bindings, parse_mode,
         staged_for,
         parse_positions, preview_boxes, reorder, scale_step_for, sort_audio_by_preference, tray_menu,
+        merge_audio_order, visible_audio, audio_cleanup_catalog, audio_ref_labels, purge_audio_refs,
         tray_tooltip, State, PREVIEW_PAD,
     };
 
@@ -8713,6 +9062,9 @@ mod tests {
             audio_order: Vec::new(),
             audio_sort: rune_kit::SortableState::default(),
             audio_priority_open: false,
+            show_unavailable_audio: true,
+            audio_cleanup_open: false,
+            audio_cleanup_include_unavailable: false,
             pane: Pane::Displays,
             detached: Vec::new(),
             pending_display_refresh: 0,
@@ -8812,6 +9164,63 @@ mod tests {
         sort_audio_by_preference(&mut list, &[]);
         let ids: Vec<&str> = list.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["a", "c", "b"]);
+    }
+
+    #[test]
+    fn audio_merge_keeps_hidden_ids_in_their_slots() {
+        let v = |ids: &[&str]| ids.iter().map(|i| i.to_string()).collect::<Vec<_>>();
+        // Hidden TV at the front keeps slot 0; visible reorder fills the rest.
+        let merged = merge_audio_order(&v(&["tv", "spk", "hp"]), &v(&["hp", "spk"]), &v(&["tv"]));
+        assert_eq!(merged, v(&["tv", "hp", "spk"]));
+        // Hidden in the middle.
+        let merged = merge_audio_order(&v(&["spk", "tv", "hp"]), &v(&["hp", "spk"]), &v(&["tv"]));
+        assert_eq!(merged, v(&["hp", "tv", "spk"]));
+        // Nothing hidden: plain reorder.
+        let merged = merge_audio_order(&v(&["a", "b"]), &v(&["b", "a"]), &[]);
+        assert_eq!(merged, v(&["b", "a"]));
+        // A visible id missing from the old order appends in visible order.
+        let merged = merge_audio_order(&v(&["a"]), &v(&["a", "b"]), &[]);
+        assert_eq!(merged, v(&["a", "b"]));
+    }
+
+    #[test]
+    fn audio_filter_and_cleanup_catalogue() {
+        let ep = |id: &str, name: &str, available: bool| display_core::AudioEndpoint {
+            id: id.into(),
+            name: name.into(),
+            available,
+        };
+        let list = vec![
+            ep("tv", "TV (HDMI)", false),
+            ep("spk", "Speakers", true),
+            ep("audient-old", "USB Audio", false),
+        ];
+        // View filter: hidden drops unavailable, shown keeps all.
+        assert_eq!(visible_audio(list.clone(), false).len(), 1);
+        assert_eq!(visible_audio(list.clone(), true).len(), 3);
+
+        let mut st = settings::Settings::default();
+        st.audio_order = vec!["tv".into(), "ghost".into(), "spk".into()];
+        let mut tv = settings::ProfileEntry::default();
+        tv.audio = settings::AudioSetting::from_slice(&["audient-old".into(), "ghost".into()]);
+        st.profiles.insert("tv-night".into(), tv);
+
+        let catalog = audio_cleanup_catalog(&st, &list);
+        // `ghost` is referenced twice but is one orphan — Windows knows nothing of it.
+        assert_eq!(catalog.orphans, vec!["ghost".to_string()]);
+        let unav: Vec<&str> = catalog.unavailable.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(unav, ["tv", "audient-old"]);
+        assert_eq!(audio_ref_labels(&st, "ghost"), ["priority order", "profile 'tv-night'"]);
+
+        // Purging orphans only: the TV (off) keeps its saved references.
+        assert_eq!(purge_audio_refs(&mut st, &["ghost".to_string()]), 2);
+        assert_eq!(st.audio_order, vec!["tv".to_string(), "spk".to_string()]);
+        let kept = st.profiles["tv-night"].audio.clone().map(settings::AudioSetting::into_vec).unwrap_or_default();
+        assert_eq!(kept, vec!["audient-old".to_string()]);
+
+        // Opt-in unavailable purge drops the rest.
+        assert_eq!(purge_audio_refs(&mut st, &["tv".to_string(), "audient-old".to_string()]), 2);
+        assert!(st.profiles["tv-night"].audio.is_none());
     }
 
     #[test]

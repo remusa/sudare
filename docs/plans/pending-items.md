@@ -96,6 +96,19 @@ Risks specific to this swap:
 - Release hygiene unchanged: bump + tag + GH Release asset + scoop
   `chore(sudare): update to X` + hash-verified deploy to apollo.
 
+## P4 — Audio source hygiene (done, unreleased)
+
+Landed after the 0.76.1 draft: `show_unavailable_audio` (default shown)
+filters the priority modal, the profile add-list and `sudare audio` text
+lines; `--json`/`doctor`/resolution keep the full enumeration. Reorder
+saves merge hidden ids back into their slots (`merge_audio_order`).
+"Clean up…" (Audio pane + `sudare audio cleanup [--apply]
+[--include-unavailable]`) purges *saved references* only — orphans always
+offered, known-but-unavailable devices (the sold Audient class) opt-in,
+since a TV that's off is legitimate. OS entries are never deleted: a
+forgotten device that returns reappears as available at the tail of the
+order, without its old priority or profile assignments.
+
 ## Proposed order
 
 1. P0 rows 1, 3–6, 8–10 (one sitting; ~15 min). Row 2 already done.

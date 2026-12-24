@@ -31,6 +31,7 @@ light.
 - [x] Sleep display: tray item, reserved hotkey, `sudare sleep-display` and the stdin command
 - [x] More DDC/CI controls: volume write, input source, color temperature, power state reads (capability-gated)
 - [x] Audio output per profile (endpoint id, applied after the displays, verified with rollback)
+- [x] Audio pane: hide unavailable outputs (off/unplugged) and clean up saved references to devices Windows no longer knows (`sudare audio cleanup`)
 - [x] Confirmation timer with automatic rollback after a profile change
 - [x] "Ignore missing displays" option for profiles
 - [ ] Identify overlay, startup notification

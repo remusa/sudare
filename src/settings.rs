@@ -57,6 +57,9 @@ pub struct Inner {
     pub reduce_motion: Option<bool>,
     // Sudare-only: playback endpoints, most preferred first.
     pub audio_order: Option<Vec<String>>,
+    // Sudare-only: list unavailable (off/unplugged) audio endpoints.
+    // Absent on old files means shown (the historic behaviour).
+    pub show_unavailable_audio: Option<bool>,
     // Sudare-only: display order for the window and profile applies.
     pub display_order: Option<Vec<String>>,
     // Sudare-only: where the window was last left (size and position).
@@ -103,6 +106,10 @@ pub struct Settings {
     pub reduce_motion: bool,
     /// Playback endpoint ids, most preferred first (the audio list's order).
     pub audio_order: Vec<String>,
+    /// Whether unavailable (off/unplugged) endpoints appear in lists.
+    /// Hidden is only a view filter: saved references are kept (see the
+    /// Audio pane cleanup for actually forgetting them).
+    pub show_unavailable_audio: bool,
     /// Monitor stable ids in the order the user arranged them. Ids that are
     /// not attached (or unknown) keep their OS order after these.
     pub display_order: Vec<String>,
@@ -415,6 +422,7 @@ fn parse(text: &str) -> Option<Settings> {
         accent: file.settings.accent.unwrap_or(0),
         reduce_motion: file.settings.reduce_motion.unwrap_or(false),
         audio_order: file.settings.audio_order.unwrap_or_default(),
+        show_unavailable_audio: file.settings.show_unavailable_audio.unwrap_or(true),
         display_order: file.settings.display_order.unwrap_or_default(),
         window: file.settings.window,
         night_light: file.settings.night_light,
@@ -470,6 +478,7 @@ pub(crate) fn save_to(path: &std::path::Path, settings: &Settings) -> std::io::R
             accent: Some(settings.accent),
             reduce_motion: Some(settings.reduce_motion),
             audio_order: (!settings.audio_order.is_empty()).then(|| settings.audio_order.clone()),
+            show_unavailable_audio: Some(settings.show_unavailable_audio),
             display_order: (!settings.display_order.is_empty())
                 .then(|| settings.display_order.clone()),
             window: settings.window,
