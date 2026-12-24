@@ -854,8 +854,18 @@ pub enum ChordKey {
     PageUp,
     PageDown,
     Home,
+    End,
+    Insert,
+    Delete,
     F14,
     F15,
+    /// Letter key, uppercase ASCII byte (`b'A'`..=`b'Z'`).
+    Letter(u8),
+    /// Digit key (`b'0'`..=`b'9'`).
+    Digit(u8),
+    /// Function key F1..=F24 except F14/F15 (their own variants, kept for
+    /// the historic defaults).
+    Function(u8),
 }
 
 impl ChordKey {
@@ -866,18 +876,30 @@ impl ChordKey {
             ChordKey::PageUp => 0x21,   // VK_PRIOR
             ChordKey::PageDown => 0x22, // VK_NEXT
             ChordKey::Home => 0x24,    // VK_HOME
+            ChordKey::End => 0x23,      // VK_END
+            ChordKey::Insert => 0x2D,   // VK_INSERT
+            ChordKey::Delete => 0x2E,   // VK_DELETE
             ChordKey::F14 => 0x7D,      // VK_F14
             ChordKey::F15 => 0x7E,      // VK_F15
+            ChordKey::Letter(b) => u32::from(b),       // VK_A..VK_Z == 'A'..'Z'
+            ChordKey::Digit(b) => u32::from(b),        // VK_0..VK_9 == '0'..'9'
+            ChordKey::Function(n) => 0x70 + u32::from(n - 1), // VK_F1..VK_F24
         }
     }
 
-    fn name(self) -> &'static str {
+    fn name(self) -> String {
         match self {
-            ChordKey::PageUp => "pgup",
-            ChordKey::PageDown => "pgdn",
-            ChordKey::Home => "home",
-            ChordKey::F14 => "f14",
-            ChordKey::F15 => "f15",
+            ChordKey::PageUp => "pgup".to_string(),
+            ChordKey::PageDown => "pgdn".to_string(),
+            ChordKey::Home => "home".to_string(),
+            ChordKey::End => "end".to_string(),
+            ChordKey::Insert => "insert".to_string(),
+            ChordKey::Delete => "delete".to_string(),
+            ChordKey::F14 => "f14".to_string(),
+            ChordKey::F15 => "f15".to_string(),
+            ChordKey::Letter(b) => (b as char).to_ascii_lowercase().to_string(),
+            ChordKey::Digit(b) => (b as char).to_string(),
+            ChordKey::Function(n) => format!("f{n}"),
         }
     }
 }
@@ -904,19 +926,24 @@ impl std::fmt::Display for Chord {
                 write!(f, "{name}+")?;
             }
         }
-        f.write_str(self.key.name())
+        f.write_str(&self.key.name())
     }
 }
 
-/// Parse `ctrl+shift+alt+pgup` (case-insensitive, any modifier order).
-/// Requires exactly one key and at least one modifier.
-///
-/// Named keys only, so a chord can never be a bare printable key that would
-/// swallow typing.
+/// Parse `ctrl+shift+alt+pgup` or `ctrl+alt+l` (case-insensitive, any
+/// modifier order). Requires exactly one key and at least one modifier, so
+/// a chord can never be a bare printable key that would swallow typing.
 pub fn parse_chord(s: &str) -> Option<Chord> {
     let mut chord = Chord { ctrl: false, shift: false, alt: false, win: false, key: ChordKey::F14 };
     let mut key = None;
     for part in s.trim().to_ascii_lowercase().split('+').map(str::trim) {
+        let is_modifier = matches!(
+            part,
+            "ctrl" | "control" | "shift" | "alt" | "win" | "super" | "meta"
+        );
+        if !is_modifier && key.is_some() {
+            return None;
+        }
         match part {
             "ctrl" | "control" => chord.ctrl = true,
             "shift" => chord.shift = true,
@@ -925,9 +952,29 @@ pub fn parse_chord(s: &str) -> Option<Chord> {
             "pgup" | "pageup" => key = Some(ChordKey::PageUp),
             "pgdn" | "pagedown" => key = Some(ChordKey::PageDown),
             "home" => key = Some(ChordKey::Home),
+            "end" => key = Some(ChordKey::End),
+            "insert" | "ins" => key = Some(ChordKey::Insert),
+            "delete" | "del" => key = Some(ChordKey::Delete),
             "f14" => key = Some(ChordKey::F14),
             "f15" => key = Some(ChordKey::F15),
-            _ => return None,
+            _ => {
+                let bytes = part.as_bytes();
+                if bytes.len() == 1 && bytes[0].is_ascii_alphabetic() {
+                    key = Some(ChordKey::Letter(bytes[0].to_ascii_uppercase()));
+                } else if bytes.len() == 1 && bytes[0].is_ascii_digit() {
+                    key = Some(ChordKey::Digit(bytes[0]));
+                } else if let Some(n) = part.strip_prefix('f').and_then(|n| n.parse::<u8>().ok())
+                    && (1..=24).contains(&n)
+                {
+                    key = Some(match n {
+                        14 => ChordKey::F14,
+                        15 => ChordKey::F15,
+                        _ => ChordKey::Function(n),
+                    });
+                } else {
+                    return None;
+                }
+            }
         }
     }
     chord.key = key?;
@@ -1948,9 +1995,24 @@ mod tests {
         let w = parse_chord("ctrl+alt+win+pgup").expect("win chord");
         assert!(w.win && w.ctrl && w.alt && !w.shift);
         assert_eq!(w.to_string(), "ctrl+alt+win+pgup");
-        // Bare keys would swallow typing; named keys only.
+        // Bare keys would swallow typing: a modifier is required.
         assert!(parse_chord("pgup").is_none());
-        assert!(parse_chord("ctrl+n").is_none());
+        assert!(parse_chord("n").is_none());
+        // Letters, digits and function keys register like the named keys.
+        let l = parse_chord("ctrl+alt+l").expect("letter chord");
+        assert_eq!(l.key, ChordKey::Letter(b'L'));
+        assert_eq!(l.key.vk(), 0x4C);
+        assert_eq!(l.to_string(), "ctrl+alt+l");
+        let d = parse_chord("SHIFT+3").expect("digit chord");
+        assert_eq!(d.key, ChordKey::Digit(b'3'));
+        assert_eq!(d.to_string(), "shift+3");
+        let f = parse_chord("alt+f5").expect("function chord");
+        assert_eq!(f.key, ChordKey::Function(5));
+        assert_eq!(f.key.vk(), 0x74);
+        let e = parse_chord("ctrl+end").expect("end chord");
+        assert_eq!(e.key, ChordKey::End);
+        assert!(parse_chord("ctrl+f25").is_none());
+        assert!(parse_chord("ctrl+shift+alt+pgup+pgdn").is_none());
         assert!(parse_chord("").is_none());
         // Defaults: ^+!Home primary, ^+!F15 borderless, ^+!F14 sleep-display.
         let d = default_hotkeys();

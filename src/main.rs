@@ -1480,11 +1480,17 @@ fn registered_hotkey_bindings(st: &settings::Settings) -> Vec<(String, display_c
 fn rune_shortcut(chord: &display_core::Chord) -> Option<rune::Shortcut> {
     use display_core::ChordKey;
     let key = match chord.key {
-        ChordKey::PageUp => "pageup",
-        ChordKey::PageDown => "pagedown",
-        ChordKey::Home => "home",
-        ChordKey::F14 => "f14",
-        ChordKey::F15 => "f15",
+        ChordKey::PageUp => "pageup".to_string(),
+        ChordKey::PageDown => "pagedown".to_string(),
+        ChordKey::Home => "home".to_string(),
+        ChordKey::End => "end".to_string(),
+        ChordKey::Insert => "insert".to_string(),
+        ChordKey::Delete => "delete".to_string(),
+        ChordKey::F14 => "f14".to_string(),
+        ChordKey::F15 => "f15".to_string(),
+        ChordKey::Letter(b) => (b as char).to_ascii_lowercase().to_string(),
+        ChordKey::Digit(b) => (b as char).to_string(),
+        ChordKey::Function(n) => format!("f{n}"),
     };
     let mut text = String::new();
     for (set, name) in [
@@ -1498,7 +1504,7 @@ fn rune_shortcut(chord: &display_core::Chord) -> Option<rune::Shortcut> {
             text.push('+');
         }
     }
-    text.push_str(key);
+    text.push_str(&key);
     text.parse().ok()
 }
 
@@ -3977,6 +3983,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             },
         ),
         pad_row(
+            text("Click a recorder, then press a chord. Backspace clears it; Esc cancels.")
+                .key("shortcuts-hint")
+                .font(p.description())
+                .color(p.muted())
+                .wrap(),
+        ),
+        pad_row(
             text(format!(
                 "{} shortcut(s){}",
                 shortcut_view.registrations().len(),
@@ -4047,7 +4060,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     },
                 )
                 .label(format!("{change_label} shortcut"))
-                .width(180.0)
+                .width(220.0)
                 .disabled(!action.enabled)
                 .on_change(
                     move |s: &mut State, shortcut: Option<&rune::Shortcut>, _tx: &mut Tx| {
@@ -4082,7 +4095,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 Ok(())
                             }
                             None => Err(rune::ShortcutError::InvalidAccelerator(format!(
-                                "{text}: use ctrl/shift/alt + pgup/pgdn/home/f14/f15"
+                                "{text}: use a modifier + key, e.g. ctrl+alt+l"
                             ))),
                         }
                     },
@@ -7003,6 +7016,97 @@ fn run_snap_all(dir: &str) -> bool {
     ok
 }
 
+/// Is this CLI token a help request (`-h`, `--help`, `help`)?
+fn is_help_token(s: &str) -> bool {
+    matches!(s, "-h" | "--help" | "help")
+}
+
+/// Help text for `sudare`, or one topic (`shortcuts`, `profile`,
+/// `night-light`). Unknown topics fall back to the top-level text.
+fn cli_help(topic: Option<&str>) -> String {
+    match topic {
+        Some("shortcuts") => format!(
+            "sudare shortcuts — the one shortcut registry ({VERSION})
+
+usage:
+  sudare shortcuts list [--json]
+  sudare shortcuts set <action> <chord>
+  sudare shortcuts clear <action>
+  sudare shortcuts reset <action>
+  sudare shortcuts defaults on|off
+
+actions: window.primary, display.borderless, display.sleep,
+  nightlight.toggle|temp-up|temp-down|bright-up|bright-down|reset,
+  profile.<name>   (see `sudare shortcuts list`)
+
+chords: a modifier plus a key, e.g. ctrl+alt+l, ctrl+shift+pgup, alt+f5.
+  modifiers: ctrl, shift, alt, win. keys: a-z, 0-9, f1-f24, pgup, pgdn,
+  home, end, insert, delete. One key and at least one modifier, always.
+
+set binds (refused when another action owns the chord), clear stores an
+explicit unbind, reset drops the override so the built-in default returns.
+Edits apply live in the running tray app; no restart needed."
+        ),
+        Some("profile") => format!(
+            "sudare profile — named display setups ({VERSION})
+
+usage:
+  sudare profile <name>            apply a saved profile
+  sudare profile save <name>       save the current setup
+  sudare profile list [--json]
+  sudare profile rename <old> <new>
+  sudare profile ignore-missing <name> on|off
+  sudare profile audio <name> <endpoint|add|remove|list|clear>
+
+Bind a profile to a chord with `sudare shortcuts set profile.<name> <chord>`."
+        ),
+        Some("night-light") => format!(
+            "sudare night-light — schedule, phase and gamma status ({VERSION})
+
+usage:
+  sudare night-light [--json]
+  sudare night-light hotkey <action> <chord|clear>   (deprecated)
+
+Bind night-light actions with `sudare shortcuts set nightlight.<action> <chord>`;
+actions: toggle, temp-up, temp-down, bright-up, bright-down, reset.
+The temp/brightness actions nudge transient offsets (the running schedule
+is unchanged); reset clears them."
+        ),
+        _ => format!(
+            "sudare {VERSION} — tray display utility (resolution, refresh, scale, HDR, DDC/CI)
+
+usage: sudare [command] [options]
+       sudare --help | sudare <command> --help
+
+commands:
+  profile <name>|save <name>|list [--json]|rename <old> <new>
+  shortcuts list [--json]|set|clear|reset|defaults on|off
+  audio [endpoint] [--json]        list playback endpoints or switch now
+  monitors [--json]                displays, modes, scale, HDR
+  known [--json]                   every known display incl. detached
+  positions [<id> <x> <y> ...]     read or set desktop positions
+  detach <stable-id> | attach <stable-id>
+  scale [pct|--step n|restore|live <pct>|<mon> <pct>|choices] [--json]
+  rotate [<id|index>] <0|90|180|270|landscape|portrait|…> [--json]
+  apply WxH@Hz                     set the primary display mode
+  theme [--json]|<system|light|dark|schedule>|windows-theme on|off
+  night-light [--json]             schedule/phase/gamma status (+ hotkey, deprecated)
+  desktop-chrome [status|--json|icons on|off|toggle|taskbar-autohide on|off|toggle]
+  borderless [toggle|status|--json|on <exe>|off <exe>]
+  assign <exe> <monitor> [--placement keep|fill|maximize] | assign list | assign remove <exe>
+  sleep-display                    turn the displays off (any input wakes)
+  doctor                           full state dump for bug reports
+  --version                        print the version
+
+With no command, sudare runs as the tray app (window hidden unless
+--open). While it runs, these stdin commands also work: status, monitors,
+positions, brightness, contrast, volume, caps, vcp, scale, rotate, audio,
+apply, hdr, shortcuts, profile, primary, pin, show, hide, open, close,
+quit, help."
+        ),
+    }
+}
+
 fn main() {
     // The window subsystem owns no console; when a terminal started us,
     // reattach so the CLI paths can print. Must run before any I/O: std
@@ -7020,6 +7124,20 @@ fn main() {
     if matches!(first.as_deref(), Some("--version" | "-V")) {
         println!("sudare {VERSION}");
         return;
+    }
+    // `sudare --help`, `sudare <command> --help`: answer before anything
+    // can open a window (an unhandled `--help` used to fall through to
+    // Rune's tooling help, and a bare unknown word launched the tray).
+    {
+        let peek: Vec<String> = std::env::args().skip(1).take(2).collect();
+        if peek.first().is_some_and(|a| is_help_token(a)) {
+            println!("{}", cli_help(None));
+            return;
+        }
+        if peek.get(1).is_some_and(|a| is_help_token(a)) {
+            println!("{}", cli_help(peek.first().map(String::as_str)));
+            return;
+        }
     }
 
     // CLI paths never open a window: `profile` runs while the tray instance
@@ -7181,7 +7299,7 @@ fn main() {
                     Some(chord) => reg.set(&id, Some(chord)),
                     None => {
                         eprintln!(
-                            "sudare: bad chord {value:?} (modifier + pgup/pgdn/home/f14/f15)"
+                            "sudare: bad chord {value:?} (modifier + key, e.g. ctrl+alt+l)"
                         );
                         std::process::exit(1);
                     }
@@ -7356,6 +7474,20 @@ fn main() {
             std::process::exit(1);
         }
         return;
+    }
+
+    // A bare word that no command claimed would fall through to the tray
+    // app and hang a script; refuse it instead. Flags (Rune tooling,
+    // --open) and the stdin verbs people pass as the first argument
+    // (`sudare show`) still launch/activate as before.
+    if let Some(word) = args.first().filter(|a| !a.starts_with('-'))
+        && !matches!(
+            word.as_str(),
+            "show" | "open" | "hide" | "focus" | "close" | "quit" | "displaychange" | "status"
+        )
+    {
+        eprintln!("sudare: unknown command {word:?} (try `sudare --help`)");
+        std::process::exit(1);
     }
 
     // At logon Windows gives a console-subsystem app its own terminal window;
@@ -7885,6 +8017,9 @@ fn main() {
                         Err(_) => eprintln!("sudare: bad brightness {:?} (want 0-100)", &other[11..]),
                     }
                 }
+                "help" => {
+                    eprintln!("{}", cli_help(None));
+                }
                 other if other.starts_with("shortcuts") => {
                     let words: Vec<String> =
                         other.split_whitespace().map(str::to_string).collect();
@@ -7925,7 +8060,7 @@ fn main() {
                             }
                         }
                         None => eprintln!(
-                            "sudare: bad chord {chord_text:?} (modifier + pgup/pgdn/home/f14/f15)"
+                            "sudare: bad chord {chord_text:?} (modifier + key, e.g. ctrl+alt+l)"
                         ),
                     }
                 }
@@ -8257,7 +8392,7 @@ fn main() {
                     commands.show();
                 }
                 other => eprintln!(
-                    "sudare: unknown command {other:?} (status | monitors | positions [<id> <x> <y> ...] | brightness [pct] | contrast [pct] | volume [pct] | vcp <code> [raw now] | caps | scale [pct|--step n|restore|live <pct>|<mon> <pct>] | rotate [<mon>] <0|90|180|270|name> | audio [endpoint] | apply WxH@Hz | hdr on|off | hotkey <name> <chord> | hotkeys | shortcuts [list [--json]|set <action> <chord>|clear <action>|reset <action>|defaults on|off] | profile <name> | profile save <name> | profile ignore-missing <name> on|off | profile audio <name> <endpoint|none> | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit)"
+                    "sudare: unknown command {other:?} (status | monitors | positions [<id> <x> <y> ...] | brightness [pct] | contrast [pct] | volume [pct] | vcp <code> [raw now] | caps | scale [pct|--step n|restore|live <pct>|<mon> <pct>] | rotate [<mon>] <0|90|180|270|name> | audio [endpoint] | apply WxH@Hz | hdr on|off | hotkey <name> <chord> | hotkeys | shortcuts [list [--json]|set <action> <chord>|clear <action>|reset <action>|defaults on|off] | profile <name> | profile save <name> | profile ignore-missing <name> on|off | profile audio <name> <endpoint|none> | profile list | primary | pin [on|off] | displaychange | open | show | hide | focus | close | quit | help)"
                 ),
             }
         }
@@ -8282,6 +8417,7 @@ fn run_shortcuts_words(
     let mut reg = shortcuts::Registry::from_settings(st);
     let word = |i: usize| words.get(i).map(String::as_str);
     match word(0) {
+        Some(w) if is_help_token(w) => Ok(vec![cli_help(Some("shortcuts"))]),
         Some("list") | None => {
             let mut out = vec![format!("defaults: {}", if reg.defaults { "on" } else { "off" })];
             for action in &reg.actions {
@@ -8311,7 +8447,7 @@ fn run_shortcuts_words(
                 return Err(format!("unknown action {id:?} (see `sudare shortcuts list`)"));
             }
             let chord = display_core::parse_chord(text)
-                .ok_or_else(|| format!("bad chord {text:?} (modifier + pgup/pgdn/home/f14/f15)"))?;
+                .ok_or_else(|| format!("bad chord {text:?} (modifier + key, e.g. ctrl+alt+l)"))?;
             if let Some((other, _)) = reg
                 .registrations()
                 .into_iter()
@@ -8366,6 +8502,10 @@ fn run_shortcuts_words(
 }
 
 fn run_shortcuts_cli(args: &[String]) -> bool {
+    if args.iter().any(|a| is_help_token(a)) {
+        println!("{}", cli_help(Some("shortcuts")));
+        return true;
+    }
     if args.first().map(String::as_str) == Some("list")
         && args.get(1).map(String::as_str) == Some("--json")
     {

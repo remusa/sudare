@@ -169,12 +169,18 @@ pub fn chord_legends(chord: &display_core::Chord) -> Vec<String> {
         legends.push("Win".to_string());
     }
     legends.push(match chord.key {
-        display_core::ChordKey::PageUp => "PgUp",
-        display_core::ChordKey::PageDown => "PgDn",
-        display_core::ChordKey::Home => "Home",
-        display_core::ChordKey::F14 => "F14",
-        display_core::ChordKey::F15 => "F15",
-    }.to_string());
+        display_core::ChordKey::PageUp => "PgUp".to_string(),
+        display_core::ChordKey::PageDown => "PgDn".to_string(),
+        display_core::ChordKey::Home => "Home".to_string(),
+        display_core::ChordKey::End => "End".to_string(),
+        display_core::ChordKey::Insert => "Insert".to_string(),
+        display_core::ChordKey::Delete => "Delete".to_string(),
+        display_core::ChordKey::F14 => "F14".to_string(),
+        display_core::ChordKey::F15 => "F15".to_string(),
+        display_core::ChordKey::Letter(b) => (b as char).to_string(),
+        display_core::ChordKey::Digit(b) => (b as char).to_string(),
+        display_core::ChordKey::Function(n) => format!("F{n}"),
+    });
     legends
 }
 
