@@ -26,6 +26,7 @@ mod power;
 mod settings;
 mod shortcuts;
 mod theme;
+mod ui;
 
 // File log lines: the tray app has no console, so failures must be written
 // down. Levels are filtered by SUDARE_LOG (see src/log.rs).
@@ -7196,9 +7197,10 @@ fn main() {
         scenes: SCENES,
         on_key: Some(on_key),
         poll: Some(poll),
-        // Inter is Rune's built-in face; the mono slot prefers JetBrains Mono
-        // (installed here) and falls back to the system monospace.
-        families: ("Inter", "JetBrains Mono, ui-monospace"),
+        // Inter for UI text and IBM Plex Mono for the mono slot, both shipped
+        // by the OpenCode theme crate (the Spaceman design system's fonts).
+        fonts: rune_theme_opencode::FONTS,
+        families: rune_theme_opencode::FAMILIES,
         ..rune::AppSpec::new("Sudare", (560.0, 520.0), init, view)
     })
     // Tabular figures: numbers in readouts and sliders keep their width, so a

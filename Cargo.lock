@@ -1890,6 +1890,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-theme-opencode"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=62d28a389b5c0dda28a3720425ff5ebf5bb42b18#62d28a389b5c0dda28a3720425ff5ebf5bb42b18"
+dependencies = [
+ "rune",
+ "rune-kit-core",
+ "serde_json",
+]
+
+[[package]]
 name = "rune-transfer"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=62d28a389b5c0dda28a3720425ff5ebf5bb42b18#62d28a389b5c0dda28a3720425ff5ebf5bb42b18"
@@ -2160,6 +2170,7 @@ dependencies = [
  "embed-resource",
  "rune",
  "rune-kit",
+ "rune-theme-opencode",
  "serde",
  "serde_json",
  "windows",

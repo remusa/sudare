@@ -117,9 +117,10 @@ impl std::str::FromStr for ThemePref {
 }
 
 /// The semantic token bundle every rune-kit component reads. Built per frame:
-/// cheap, always matching the current appearance and accent.
+/// the OpenCode kit for the appearance (the Spaceman design system's theme),
+/// with Sudare's accent swatch overriding the interactive accent.
 pub fn kit(dark: bool, accent: usize) -> Kit {
-    let mut kit = Kit::neutral(dark);
+    let mut kit = rune_theme_opencode::kit(dark).clone();
     let accent = tok::accent(accent, dark);
     kit.c.bg_accent = accent;
     kit.c.border_focus = accent;
@@ -146,6 +147,24 @@ mod tests {
             assert_eq!(ThemePref::from_index(pref.index()), pref);
         }
         assert_eq!(ThemePref::from_index(99), ThemePref::System);
+    }
+
+    #[test]
+    fn kit_is_the_opencode_theme_with_the_accent_swatch() {
+        for dark in [false, true] {
+            for i in 0..ACCENTS {
+                let kit = kit(dark, i);
+                let base = rune_theme_opencode::kit(dark);
+                // Only the interactive accent is ours; everything else is the theme's.
+                assert_eq!(kit.c.page, base.c.page);
+                assert_eq!(kit.c.bg_base, base.c.bg_base);
+                assert_eq!(kit.c.text_base, base.c.text_base);
+                assert_eq!(kit.elevation.raised, base.elevation.raised);
+                assert_eq!(kit.radius.md, base.radius.md);
+                assert_eq!(kit.c.bg_accent, tok::accent(i, dark));
+                assert_eq!(kit.c.border_focus, tok::accent(i, dark));
+            }
+        }
     }
 
     #[test]

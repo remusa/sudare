@@ -80,10 +80,11 @@ Rune is pinned to a development revision; see `[patch.crates-io]` in `Cargo.toml
 
 ## Typography
 
-Inter (Rune's built-in face) for UI text, with tabular figures enabled
+Inter for UI text and IBM Plex Mono for the mono slot, both shipped by
+`rune-theme-opencode` (`rune_theme_opencode::FONTS` / `FAMILIES`, the same
+pinned rev as Rune), with tabular figures enabled
 (`App::family_features("Inter", "'tnum' 1")`) so changing numbers keep their
-width. The mono slot asks for JetBrains Mono first and falls back to the
-system monospace; native system font for tray menus.
+width. Native system font for tray menus.
 
 ## Provenance
 

@@ -1,6 +1,6 @@
 # Spaceman design system for Sudare
 
-Status: draft, 2026-12-23
+Status: in progress, 2026-12-23 (Phases 0-1 done)
 Source: `anomalyco/spaceman` (main branch, read-only reference), especially
 `docs/design-system.md`, `agent/src/controls.rs`, `agent/src/controls/tokens.rs`,
 `agent/src/controls/keycaps.rs`, `agent/src/controls/modal.rs`, `agent/src/view.rs`,
@@ -267,14 +267,24 @@ scene adds `audio-priority`.
 
 ## Phases
 
-### Phase 0 - baseline and harness
+### Phase 0 - baseline and harness (done)
 
 - Render snapshots of the existing screens at both themes into
   `docs/plans/spaceman-ui-before/` so the diff is visible.
 - Note the current 26 `SCENES` and the `--tree` output, so keys/roles that tests
   or scripts depend on are known before renames.
 
-### Phase 1 - tokens, theme and proof (no visible change yet)
+### Phase 1 - tokens, theme and proof (done)
+
+Landed: `src/ui/{tokens,paint,controls}.rs` (ported from Spaceman; `ui` is
+`#![allow(dead_code)]` until Phase 3 calls the controls), `rune-theme-opencode`
+as a git dep at the pinned rev, `theme::kit` clones the OpenCode kit and
+overrides `bg_accent`/`border_focus` with the swatch (tested), and the app now
+registers `rune_theme_opencode::FONTS` / `FAMILIES` (Inter + IBM Plex Mono,
+README updated). `Paint::new` has no scale accessor on `Cx` here, so `hair` is
+1.0 for now. Kit-drawn components (buttons, switches, sliders, tabs) already
+paint in the OpenCode palette while the old `tok::Theme` call sites remain
+until Phase 3.
 
 - Add `rune-theme-opencode` to `Cargo.toml` at the pinned rev.
 - New `src/ui/tokens.rs` (copy `METRICS`, `WINDOW`, `MODAL`, `KEYS`,
