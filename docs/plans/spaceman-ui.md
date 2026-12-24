@@ -1,6 +1,6 @@
 # Spaceman design system for Sudare
 
-Status: in progress, 2026-12-23 (Phases 0-3 mostly done)
+Status: in progress, 2026-12-23 (Phases 0-4 mostly done)
 Source: `anomalyco/spaceman` (main branch, read-only reference), especially
 `docs/design-system.md`, `agent/src/controls.rs`, `agent/src/controls/tokens.rs`,
 `agent/src/controls/keycaps.rs`, `agent/src/controls/modal.rs`, `agent/src/view.rs`,
@@ -367,20 +367,27 @@ Spaceman customises.
 - Replace the `t: tok::Theme` parameter threading with `Paint` and delete the
   wrappers once call sites move.
 
-### Phase 4 - controls that are visible in the snapshots
+### Phase 4 - controls that are visible in the snapshots (mostly done)
 
-- Shortcut rows: Spaceman keycap/tray/recorder grammar over Sudare's
-  `shortcuts` registry (`docs/plans/shortcut-registry.md`). The recorder writes
-  through `shortcuts::Registry` as it does today; conflicts refuse with the
-  action's title ("Sleep display is already bound to Ctrl+Alt+Shift+F14").
-  `Reset` becomes a `quiet_button`; drop the `custom`/`default` word beside the
-  row and instead show a "Not set"/default state on the tray (Decision: keep one
-  visible cue; Spaceman's rows show only the chord).
-- The per-monitor dialog becomes a `modal_panel` in a `modal_sheet`; the confirm
-  dialog and pending-action prompt likewise.
-- The confirm toast restyles its `Keep`/`Revert` actions on `ButtonKind` and
-  keeps the countdown bar.
-- `Use defaults` becomes a `toggle_row`.
+Decision: Sudare keeps the kit `ShortcutRecorder` (its capture is
+hardware-verified and reimplementing Spaceman's custom recorder would risk the
+state-mismatch bug of 0.73.3). The kit recorder already draws keycap chips via
+`Keybind` and refuses chords through `on_change`, so the Spaceman grammar is
+applied around it instead of replacing it.
+
+Landed: shortcut rows show a quiet `Reset` only when the binding is explicit
+(its presence is the custom cue; the `custom`/`default` word is gone) and a
+danger `conflicts with <action>` note naming the other action, with refusals
+worded the same way (`<chord> is already bound to <label>`). The per-monitor
+dialog is rebuilt as a Medium card of setting rows (Mode, Scale, Orientation
+stacked under its label, actions, message) at `ModalWidth::Medium`; the confirm
+dialog's action is the screen's primary button. The confirm toast already used
+primary Keep / secondary Revert. Scenes: `shortcuts-custom` and
+`shortcuts-conflict` (recorder states synced in the scene, since a scene
+mutation does not rebuild them) — 20 scenes / 40 PNGs.
+
+Still open: nothing structural; the listening-state face is the kit's (red
+ring + "Press shortcut"), not Spaceman's tray grammar.
 
 ### Phase 5 - copy and semantics
 

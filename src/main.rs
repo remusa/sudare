@@ -3787,6 +3787,15 @@ fn slider_w(key: &str, knob: Knob, value: Option<u32>, max: u32, k: &rune_kit::K
     slider
 }
 
+/// Display label for a shortcut action id (for conflict messages).
+fn action_label(actions: &[shortcuts::Action], id: &str) -> String {
+    actions
+        .iter()
+        .find(|a| a.id == id)
+        .map(|a| a.label.clone())
+        .unwrap_or_else(|| id.to_string())
+}
+
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     // The user's preference, on top of the OS setting Rune already reads.
     cx.reduced_motion(s.reduce_motion);
@@ -3953,83 +3962,101 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         let conflict_here = conflicts
             .iter()
             .any(|c| c.actions.iter().any(|id| id == &action.id));
-        group_rows.entry(action.group).or_default().push(field(p, 
-            &change_label,
-            row()
-                .gap(space::S2)
-                .center_y()
-                .child(
-                    rune_kit::ShortcutRecorder::new(
-                        format!("chord-edit-{i}"),
-                        recorder,
-                        move |s: &mut State| {
-                            s.chord_recorders.entry(access_name.clone()).or_default()
-                        },
-                    )
-                    .label(format!("{change_label} shortcut"))
-                    .width(180.0)
-                    .disabled(!action.enabled)
-                    .on_change(
-                        move |s: &mut State, shortcut: Option<&rune::Shortcut>, _tx: &mut Tx| {
-                            let Some(shortcut) = shortcut else {
-                                // Backspace means "no shortcut", not "fall back to the
-                                // default": an explicit null survives the defaults toggle.
-                                s.shortcuts.clear(&change_name);
-                                save_settings(s);
-                                s.hotkey_msg = format!("{msg_label}: cleared");
-                                return Ok(());
-                            };
-                            let text = shortcut.to_string();
-                            match display_core::parse_chord(&text) {
-                                Some(chord) => {
-                                    if let Some((other, _)) = taken
-                                        .iter()
-                                        .find(|(id, c)| id != &change_name && *c == chord)
-                                    {
-                                        return Err(rune::ShortcutError::InvalidAccelerator(
-                                            format!("{chord} is already bound to {other}"),
-                                        ));
-                                    }
-                                    s.shortcuts.set(&change_name, Some(chord));
-                                    save_settings(s);
-                                    s.hotkey_msg = format!(
-                                        "{msg_label}: {chord} saved; restart Sudare to re-register"
-                                    );
-                                    Ok(())
-                                }
-                                None => Err(rune::ShortcutError::InvalidAccelerator(format!(
-                                    "{text}: use ctrl/shift/alt + pgup/pgdn/home/f14/f15"
-                                ))),
-                            }
-                        },
-                    )
-                    .build(&k),
-                )
-                .child(button(
-                    format!("chord-reset-{i}"),
-                    "Reset", p,
-                    move |s, _| {
-                        s.shortcuts.reset(&reset_name);
-                        save_settings(s);
-                        s.hotkey_msg = format!("{reset_label}: back to its default");
+        let action_labels: std::collections::HashMap<String, String> = shortcut_view
+            .actions
+            .iter()
+            .map(|a| (a.id.clone(), a.label.clone()))
+            .collect();
+        // The row's control: the recorder, a quiet Reset (only when the
+        // binding differs from the built-in default — its presence is the
+        // "custom" cue, so no state word sits beside the row), and a danger
+        // note naming the action a chord conflicts with.
+        let mut control = row()
+            .gap(space::S2)
+            .center_y()
+            .child(
+                rune_kit::ShortcutRecorder::new(
+                    format!("chord-edit-{i}"),
+                    recorder,
+                    move |s: &mut State| {
+                        s.chord_recorders.entry(access_name.clone()).or_default()
                     },
-                ))
-                .child(
-                    text(match (explicit, action.enabled) {
-                        (true, true) => "custom",
-                        (false, true) => "default",
-                        (true, false) => "custom · inactive",
-                        (false, false) => "default · inactive",
-                    })
-                    .font(type_::LABEL)
-                    .color(p.muted()),
                 )
-                .child(
-                    text(if conflict_here { "conflict" } else { "" })
-                        .font(type_::LABEL)
-                        .color(p.text()),
-                ),
-        ));
+                .label(format!("{change_label} shortcut"))
+                .width(180.0)
+                .disabled(!action.enabled)
+                .on_change(
+                    move |s: &mut State, shortcut: Option<&rune::Shortcut>, _tx: &mut Tx| {
+                        let Some(shortcut) = shortcut else {
+                            // Backspace means "no shortcut", not "fall back to the
+                            // default": an explicit null survives the defaults toggle.
+                            s.shortcuts.clear(&change_name);
+                            save_settings(s);
+                            s.hotkey_msg = format!("{msg_label}: cleared");
+                            return Ok(());
+                        };
+                        let text = shortcut.to_string();
+                        match display_core::parse_chord(&text) {
+                            Some(chord) => {
+                                if let Some((other, _)) = taken
+                                    .iter()
+                                    .find(|(id, c)| id != &change_name && *c == chord)
+                                {
+                                    let other_label = action_labels
+                                        .get(other)
+                                        .cloned()
+                                        .unwrap_or_else(|| other.clone());
+                                    return Err(rune::ShortcutError::InvalidAccelerator(
+                                        format!("{chord} is already bound to {other_label}"),
+                                    ));
+                                }
+                                s.shortcuts.set(&change_name, Some(chord));
+                                save_settings(s);
+                                s.hotkey_msg = format!(
+                                    "{msg_label}: {chord} saved; restart Sudare to re-register"
+                                );
+                                Ok(())
+                            }
+                            None => Err(rune::ShortcutError::InvalidAccelerator(format!(
+                                "{text}: use ctrl/shift/alt + pgup/pgdn/home/f14/f15"
+                            ))),
+                        }
+                    },
+                )
+                .build(&k),
+            );
+        if explicit {
+            control = control.child(ui::controls::quiet_button(
+                p,
+                &format!("chord-reset-{i}"),
+                "Reset",
+                move |s: &mut State, _| {
+                    s.shortcuts.reset(&reset_name);
+                    save_settings(s);
+                    s.hotkey_msg = format!("{reset_label}: back to its default");
+                },
+            ));
+        }
+        if conflict_here {
+            let others: Vec<String> = conflicts
+                .iter()
+                .flat_map(|c| c.actions.iter())
+                .filter(|id| *id != &action.id)
+                .map(|id| action_label(&shortcut_view.actions, id))
+                .collect();
+            control = control.child(
+                text(if others.is_empty() {
+                    "conflict".to_string()
+                } else {
+                    format!("conflicts with {}", others.join(", "))
+                })
+                .key(format!("chord-conflict-{i}"))
+                .font(p.description())
+                .color(p.danger())
+                .wrap(),
+            );
+        }
+        group_rows.entry(action.group).or_default().push(field(p, &change_label, control));
     }
     let group_order = [
         shortcuts::Group::Window,
@@ -6105,6 +6132,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .build(&k);
             let body = col()
                 .key("monitor-settings-body")
+                .px(20.0)
                 .gap(space::S2)
                 .child(
                     text(format!(
@@ -6128,82 +6156,95 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         }
                     ))
                     .key("monitor-settings-summary")
-                    .font(type_::LABEL)
-                    .color(p.muted()),
+                    .font(p.description())
+                    .color(p.muted())
+                    .wrap(),
                 )
-                .child(
-                    row()
-                        .key("monitor-settings-mode")
-                        .gap(space::S2)
-                        .center_y()
-                        .child(trigger)
-                        .child(button("dlg-apply-mode", "Apply", p, |s, _| {
-                            apply_selected_mode(s)
-                        })),
-                )
-                .child(
-                    row()
-                        .key("monitor-settings-scale")
-                        .gap(space::S2)
-                        .center_y()
-                        .child(scale_trigger)
-                        .child(button("dlg-apply-scale", "Apply scale", p, |s, _| {
-                            apply_dialog_scale(s)
-                        })),
-                )
-                .child(
-                    col()
-                        .key("monitor-settings-rotation")
-                        .gap(space::S1)
-                        .child(
-                            text("Orientation")
-                                .key("dlg-rotation-label")
-                                .font(type_::LABEL)
-                                .color(p.muted()),
-                        )
-                        .child(rotation_ctl),
-                )
-                .child(
-                    row()
-                        .key("monitor-settings-actions")
-                        .gap(space::S2)
-                        .center_y()
-                        .child(button("dlg-toggle-hdr", "HDR", p, move |s, _| {
-                            if locked_by_confirm(s) {
-                                return;
-                            }
-                            let Some(m) = s.monitors.get(s.selected) else { return };
-                            s.pending_action = Some(PendingAction::Hdr {
-                                id: m.id.clone(),
-                                enable: !m.hdr.unwrap_or(false),
-                            });
-                        }))
-                        .child(button("dlg-make-primary", "Make primary", p, |s, _| {
-                            make_selected_primary(s)
-                        }))
-                        .child(button("dlg-detach", "Detach", p, move |s, _| {
-                            if locked_by_confirm(s) {
-                                return;
-                            }
-                            set_monitor_enabled(s, &sid, false);
-                            s.pending_action = None;
-                        })),
-                )
-                .child(
-                    text(s.apply_msg.clone())
-                        .key("dlg-msg")
-                        .font(type_::LABEL)
-                        .color(p.muted())
-                        .role("status")
-                        .live_region(rune::LiveRegion::Polite)
-                        .wrap(),
-                );
+                .child(ui::controls::card(
+                    p,
+                    "monitor-settings-card",
+                    vec![
+                        ui::controls::setting_row(
+                            p,
+                            "monitor-settings-mode",
+                            "Mode",
+                            None,
+                            row()
+                                .gap(space::S2)
+                                .center_y()
+                                .child(trigger)
+                                .child(button("dlg-apply-mode", "Apply", p, |s, _| {
+                                    apply_selected_mode(s)
+                                })),
+                        ),
+                        ui::controls::setting_row(
+                            p,
+                            "monitor-settings-scale",
+                            "Scale",
+                            None,
+                            row()
+                                .gap(space::S2)
+                                .center_y()
+                                .child(scale_trigger)
+                                .child(button("dlg-apply-scale", "Apply scale", p, |s, _| {
+                                    apply_dialog_scale(s)
+                                })),
+                        ),
+                        col()
+                            .key("monitor-settings-rotation")
+                            .w_full()
+                            .px(ui::tokens::METRICS.row_px)
+                            .py(8.0)
+                            .gap(6.0)
+                            .child(
+                                text("Orientation")
+                                    .key("dlg-rotation-label")
+                                    .font(p.row_title())
+                                    .color(p.text()),
+                            )
+                            .child(rotation_ctl),
+                        ui::controls::row_frame("monitor-settings-actions", false)
+                            .gap(space::S2)
+                            .center_y()
+                            .child(button("dlg-toggle-hdr", "HDR", p, move |s, _| {
+                                if locked_by_confirm(s) {
+                                    return;
+                                }
+                                let Some(m) = s.monitors.get(s.selected) else { return };
+                                s.pending_action = Some(PendingAction::Hdr {
+                                    id: m.id.clone(),
+                                    enable: !m.hdr.unwrap_or(false),
+                                });
+                            }))
+                            .child(button("dlg-make-primary", "Make primary", p, |s, _| {
+                                make_selected_primary(s)
+                            }))
+                            .child(button("dlg-detach", "Detach", p, move |s, _| {
+                                if locked_by_confirm(s) {
+                                    return;
+                                }
+                                set_monitor_enabled(s, &sid, false);
+                                s.pending_action = None;
+                            })),
+                        pad_row(
+                            text(s.apply_msg.clone())
+                                .key("dlg-msg")
+                                .font(p.description())
+                                .color(p.muted())
+                                .role("status")
+                                .live_region(rune::LiveRegion::Polite)
+                                .wrap(),
+                        ),
+                    ],
+                ));
             rune_kit::Dialog::new("monitor-settings-dialog", title)
                 .open(true)
+                .width(ui::tokens::ModalWidth::Medium.px())
                 .child(body)
                 .child(
                     row()
                         .key("monitor-settings-footer")
+                        .px(20.0)
                         .gap(space::S2)
                         .justify_end()
                         .w_full()
@@ -6280,7 +6321,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .justify_end()
                     .w_full()
                     .child(button("confirm-cancel", "Cancel", p, |s, _| s.pending_action = None))
-                    .child(button("confirm-go", &done, p, move |s, tx| {
+                    .child(ui::controls::button(
+                        p,
+                        "confirm-go",
+                        &done,
+                        ui::controls::ButtonKind::Primary,
+                        move |s: &mut State, tx| {
                         s.pending_action = None;
                         match confirm_action.clone() {
                             PendingAction::Hdr { id, enable } => match set_hdr(&id, enable) {
@@ -6318,7 +6364,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 }
                             }
                         }
-                    })),
+                        },
+                    )),
             )
             .on_close(|s: &mut State| s.pending_action = None)
             // Hug the content instead of filling the window.
@@ -6459,6 +6506,29 @@ const SCENES: &[(&str, fn(&mut State))] = &[
     }),
     ("rules", |s| s.pane = Pane::Rules),
     ("shortcuts", |s| s.pane = Pane::Shortcuts),
+    ("shortcuts-custom", |s| {
+        s.pane = Pane::Shortcuts;
+        let chord = display_core::parse_chord("ctrl+alt+shift+pgup");
+        s.shortcuts.set("window.primary", chord);
+        s.chord_recorders.insert(
+            "window.primary".into(),
+            rune_kit::ShortcutRecorderState::new(chord.and_then(|c| rune_shortcut(&c))),
+        );
+        s.shortcuts.clear("display.sleep");
+        s.chord_recorders.insert(
+            "display.sleep".into(),
+            rune_kit::ShortcutRecorderState::new(None),
+        );
+    }),
+    ("shortcuts-conflict", |s| {
+        s.pane = Pane::Shortcuts;
+        let chord = display_core::parse_chord("ctrl+alt+shift+home");
+        s.shortcuts.set("window.primary", chord);
+        s.shortcuts.set("display.sleep", chord);
+        let state = || rune_kit::ShortcutRecorderState::new(chord.and_then(|c| rune_shortcut(&c)));
+        s.chord_recorders.insert("window.primary".into(), state());
+        s.chord_recorders.insert("display.sleep".into(), state());
+    }),
     ("night-light", |s| {
         s.pane = Pane::NightLight;
         let mut nl = nightlight::NightLightSettings::default();
