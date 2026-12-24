@@ -954,25 +954,104 @@ pub fn default_hotkeys() -> Vec<(String, Chord)> {
 /// Per-binding registration result: Err carries the reason to surface.
 pub type HotkeyResults = Vec<(String, Result<(), String>)>;
 
-/// Spawn the hotkey listener thread. Returns registration results
-/// immediately (registration happens on the new thread, so this blocks
-/// until it has answered). `on_hotkey` runs on the listener thread.
+/// Spawn the hotkey listener thread. Returns the listener handle and the
+/// initial registration results (registration happens on the new thread, so
+/// this blocks until it has answered). `on_hotkey` runs on the listener
+/// thread. The handle re-registers live via [`HotkeyListener::replace`].
 pub fn spawn_hotkey_listener(
     bindings: Vec<(String, Chord)>,
     on_hotkey: Arc<dyn Fn(&str) + Send + Sync + 'static>,
-) -> HotkeyResults {
+) -> (HotkeyListener, HotkeyResults) {
     #[cfg(windows)]
     {
-        windows::spawn_hotkeys(bindings, on_hotkey)
+        let (handle, results) = windows::spawn_hotkeys(bindings, on_hotkey);
+        (HotkeyListener::from_windows(handle), results)
     }
     #[cfg(not(windows))]
     {
         let _ = on_hotkey;
+        let results = bindings
+            .iter()
+            .map(|(name, _)| (name.clone(), Err("hotkeys are not supported on this platform yet".to_string())))
+            .collect();
+        (HotkeyListener::unsupported(), results)
+    }
+}
+
+/// Handle to the listener thread: replace the whole binding set live, with
+/// the same per-binding results startup reports. Unchanged bindings (same
+/// name, same chord) keep their registration — see [`plan_replace`].
+pub struct HotkeyListener {
+    inner: HotkeyListenerInner,
+}
+
+enum HotkeyListenerInner {
+    #[cfg(windows)]
+    Win(windows::HotkeyHandle),
+    Unsupported,
+}
+
+impl HotkeyListener {
+    #[cfg(windows)]
+    fn from_windows(handle: windows::HotkeyHandle) -> Self {
+        Self { inner: HotkeyListenerInner::Win(handle) }
+    }
+
+    fn unsupported() -> Self {
+        Self { inner: HotkeyListenerInner::Unsupported }
+    }
+
+    /// Replace the registered set and report each binding's result. Blocks
+    /// until the listener thread has applied the change.
+    pub fn replace(&self, bindings: Vec<(String, Chord)>) -> HotkeyResults {
+        #[cfg(windows)]
+        if let HotkeyListenerInner::Win(h) = &self.inner {
+            return h.replace(bindings);
+        }
         bindings
             .into_iter()
             .map(|(name, _)| (name, Err("hotkeys are not supported on this platform yet".to_string())))
             .collect()
     }
+}
+
+/// What a live replacement must do: unregister these ids, register these
+/// (name, chord) pairs under fresh ids starting at `next_id`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReplacePlan {
+    pub unregister: Vec<i32>,
+    pub register: Vec<(i32, String, Chord)>,
+    pub next_id: i32,
+}
+
+/// Diff a live binding set against the registered one. A binding whose name
+/// and chord are unchanged keeps its id and registration (no dead window
+/// where the chord does nothing); changed or new bindings get fresh ids
+/// from `next_id` upward; removed or changed ones are unregistered. Pure.
+pub fn plan_replace(
+    registered: &[(i32, String, Chord)],
+    next: &[(String, Chord)],
+    mut next_id: i32,
+) -> ReplacePlan {
+    let mut unregister = Vec::new();
+    let mut register = Vec::new();
+    let mut consumed: Vec<i32> = Vec::new();
+    for (name, chord) in next {
+        if let Some((id, _, _)) = registered.iter().find(|(_, n, c)| n == name && c == chord) {
+            consumed.push(*id);
+        } else {
+            register.push((next_id, name.clone(), *chord));
+            next_id += 1;
+        }
+    }
+    for (id, name, chord) in registered {
+        let kept = consumed.contains(id);
+        let changed = next.iter().any(|(n, c)| n == name && c != chord);
+        if !kept || changed {
+            unregister.push(*id);
+        }
+    }
+    ReplacePlan { unregister, register, next_id }
 }
 
 /// Dedupe + sort modes: largest first, then highest refresh. Pure; the
@@ -2125,6 +2204,45 @@ mod tests {
         // Current scale can sit off the recommended step without changing the range.
         let reply = DpiScaleReply { min_scale_rel: -1, cur_scale_rel: 1, max_scale_rel: 2 };
         assert_eq!(scale_choices_for(reply), vec![100, 125, 150, 175]);
+    }
+
+    #[test]
+    fn replace_plan_keeps_unchanged_and_replaces_changed() {
+        let c = |key| Chord { ctrl: true, shift: true, alt: true, win: false, key };
+        let registered = vec![
+            (1, "keep".to_string(), c(ChordKey::F14)),
+            (2, "change".to_string(), c(ChordKey::F15)),
+            (3, "gone".to_string(), c(ChordKey::Home)),
+        ];
+        let next = vec![
+            ("keep".to_string(), c(ChordKey::F14)),
+            ("change".to_string(), c(ChordKey::Home)),
+            ("new".to_string(), c(ChordKey::PageUp)),
+        ];
+        let plan = plan_replace(&registered, &next, 4);
+        // "keep" untouched; "change" and "gone" unregistered; changed + new
+        // registered under fresh ids.
+        assert_eq!(plan.unregister, vec![2, 3]);
+        assert_eq!(
+            plan.register,
+            vec![
+                (4, "change".to_string(), c(ChordKey::Home)),
+                (5, "new".to_string(), c(ChordKey::PageUp)),
+            ]
+        );
+        assert_eq!(plan.next_id, 6);
+        // Empty to some and some to empty.
+        let plan = plan_replace(&[], &next, 1);
+        assert!(plan.unregister.is_empty());
+        assert_eq!(plan.register.len(), 3);
+        let plan = plan_replace(&registered, &[], 4);
+        assert_eq!(plan.unregister, vec![1, 2, 3]);
+        assert!(plan.register.is_empty());
+        // Identical set: nothing to do.
+        let same: Vec<(String, Chord)> =
+            registered.iter().map(|(_, n, c)| (n.clone(), *c)).collect();
+        let plan = plan_replace(&registered, &same, 4);
+        assert!(plan.unregister.is_empty() && plan.register.is_empty());
     }
 
 }

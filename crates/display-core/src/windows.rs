@@ -1281,12 +1281,68 @@ fn enumerate_modes(device: &str) -> Vec<Mode> {
 // Same message-loop pattern as the watcher, but the thread's queue receives
 // WM_HOTKEY (RegisterHotKey with a NULL window posts to the thread).
 
+/// Wake message for the listener loop: posted by `HotkeyHandle::replace`
+/// so a blocked `GetMessageW` returns and drains the command channel.
+const WM_HOTKEY_CMD: u32 = 0x8000 + 0x4711;
+
+/// A command to the listener thread. `Replace` swaps the binding set live
+/// and answers on its channel; `Shutdown` unregisters everything and ends
+/// the loop.
+pub enum HotkeyCmd {
+    Replace(Vec<(String, Chord)>, std::sync::mpsc::Sender<HotkeyResults>),
+    Shutdown,
+}
+
+/// Caller-side handle: send a command, then wake the loop with a posted
+/// message (registering/unregistering must happen on the thread that owns
+/// the message queue).
+pub struct HotkeyHandle {
+    tx: std::sync::mpsc::Sender<HotkeyCmd>,
+    thread_id: u32,
+}
+
+impl HotkeyHandle {
+    fn wake(&self) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+        // Best effort: if the post fails the thread is gone and the reply
+        // channel will report it.
+        let _ = unsafe {
+            PostThreadMessageW(
+                self.thread_id,
+                WM_HOTKEY_CMD,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
+    }
+
+    pub fn replace(&self, bindings: Vec<(String, Chord)>) -> HotkeyResults {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        if self.tx.send(HotkeyCmd::Replace(bindings.clone(), reply_tx)).is_err() {
+            return bindings
+                .into_iter()
+                .map(|(name, _)| (name, Err("hotkey listener is not running".to_string())))
+                .collect();
+        }
+        self.wake();
+        reply_rx.recv().unwrap_or_else(|_| {
+            bindings
+                .into_iter()
+                .map(|(name, _)| (name, Err("hotkey listener stopped".to_string())))
+                .collect()
+        })
+    }
+}
+
 pub fn spawn_hotkeys(
     bindings: Vec<(String, Chord)>,
     on_hotkey: std::sync::Arc<dyn Fn(&str) + Send + Sync + 'static>,
-) -> HotkeyResults {
-    let (tx, rx) = std::sync::mpsc::channel();
+) -> (HotkeyHandle, HotkeyResults) {
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<HotkeyCmd>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<(u32, HotkeyResults)>();
     std::thread::spawn(move || {
+        use windows::Win32::System::Threading::GetCurrentThreadId;
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
             UnregisterHotKey,
@@ -1294,58 +1350,108 @@ pub fn spawn_hotkeys(
         use windows::Win32::UI::WindowsAndMessaging::{
             DispatchMessageW, GetMessageW, MSG, TranslateMessage, WM_HOTKEY,
         };
-        let mut by_id: std::collections::HashMap<i32, String> = std::collections::HashMap::new();
-        let mut results: HotkeyResults = Vec::new();
-        for (i, (name, chord)) in bindings.iter().enumerate() {
-            // Ids start at 1: 0 is reserved by RegisterHotKey for "swap with hwnd".
-            let id = i as i32 + 1;
-            let mut mods: HOT_KEY_MODIFIERS = MOD_NOREPEAT;
-            if chord.ctrl {
-                mods |= MOD_CONTROL;
+        // (id, name, chord) per live registration; ids start at 1 (0 is
+        // reserved by RegisterHotKey for "swap with hwnd").
+        let mut registered: Vec<(i32, String, Chord)> = Vec::new();
+        let mut next_id: i32 = 1;
+        let mut register_set = |want: &[(String, Chord)],
+                                registered: &mut Vec<(i32, String, Chord)>,
+                                next_id: &mut i32|
+         -> HotkeyResults {
+            let plan = crate::plan_replace(registered, want, *next_id);
+            *next_id = plan.next_id;
+            for id in &plan.unregister {
+                // SAFETY: None hwnd matches how the id was registered.
+                let _ = unsafe { UnregisterHotKey(None, *id) };
+                registered.retain(|(r, _, _)| r != id);
             }
-            if chord.shift {
-                mods |= MOD_SHIFT;
-            }
-            if chord.alt {
-                mods |= MOD_ALT;
-            }
-            if chord.win {
-                mods |= MOD_WIN;
-            }
-            // SAFETY: None hwnd = post WM_HOTKEY to this thread's queue.
-            let res = unsafe { RegisterHotKey(None, id, mods, chord.key.vk()) };
-            match res {
-                Ok(()) => {
-                    by_id.insert(id, name.clone());
-                    results.push((name.clone(), Ok(())));
+            let mut results: HotkeyResults = Vec::new();
+            let mut fresh: std::collections::HashMap<i32, Result<(), String>> =
+                std::collections::HashMap::new();
+            for (id, name, chord) in &plan.register {
+                let mut mods: HOT_KEY_MODIFIERS = MOD_NOREPEAT;
+                if chord.ctrl {
+                    mods |= MOD_CONTROL;
                 }
-                Err(e) => results.push((
-                    name.clone(),
-                    Err(format!("{chord} could not be registered ({e}) — another app may hold it")),
-                )),
+                if chord.shift {
+                    mods |= MOD_SHIFT;
+                }
+                if chord.alt {
+                    mods |= MOD_ALT;
+                }
+                if chord.win {
+                    mods |= MOD_WIN;
+                }
+                // SAFETY: None hwnd = post WM_HOTKEY to this thread's queue.
+                match unsafe { RegisterHotKey(None, *id, mods, chord.key.vk()) } {
+                    Ok(()) => {
+                        registered.push((*id, name.clone(), *chord));
+                        fresh.insert(*id, Ok(()));
+                    }
+                    Err(e) => {
+                        fresh.insert(
+                            *id,
+                            Err(format!(
+                                "{chord} could not be registered ({e}) — another app may hold it"
+                            )),
+                        );
+                    }
+                }
             }
-        }
+            for (name, chord) in want {
+                if registered.iter().any(|(_, n, c)| n == name && c == chord) {
+                    results.push((name.clone(), Ok(())));
+                } else {
+                    let res = plan
+                        .register
+                        .iter()
+                        .find(|(_, n, _)| n == name)
+                        .and_then(|(id, _, _)| fresh.get(id).cloned())
+                        .unwrap_or_else(|| Err("hotkey not registered".to_string()));
+                    results.push((name.clone(), res));
+                }
+            }
+            results
+        };
+        let initial = register_set(&bindings, &mut registered, &mut next_id);
         // The caller blocks on this: registration is done, results are final.
-        let _ = tx.send(results);
+        let _ = ready_tx.send((unsafe { GetCurrentThreadId() }, initial));
         let mut msg = MSG::default();
         // SAFETY: message loop owns the registrations for this thread.
         unsafe {
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let mut running = true;
+            while running && GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 if msg.message == WM_HOTKEY {
                     let id = msg.wParam.0 as i32;
-                    if let Some(name) = by_id.get(&id) {
+                    if let Some((_, name, _)) = registered.iter().find(|(r, _, _)| *r == id) {
                         on_hotkey(name);
+                    }
+                } else if msg.message == WM_HOTKEY_CMD {
+                    // Drain every queued command before the next wait.
+                    loop {
+                        match cmd_rx.try_recv() {
+                            Ok(HotkeyCmd::Replace(want, reply)) => {
+                                let results = register_set(&want, &mut registered, &mut next_id);
+                                let _ = reply.send(results);
+                            }
+                            Ok(HotkeyCmd::Shutdown) => {
+                                running = false;
+                                break;
+                            }
+                            Err(_) => break,
+                        }
                     }
                 }
                 let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                let _ = DispatchMessageW(&msg);
             }
-            for id in by_id.keys() {
+            for (id, _, _) in &registered {
                 let _ = UnregisterHotKey(None, *id);
             }
         }
     });
-    rx.recv().unwrap_or_default()
+    let (thread_id, results) = ready_rx.recv().unwrap_or((0, Vec::new()));
+    (HotkeyHandle { tx: cmd_tx, thread_id }, results)
 }
 // Message-only pattern: a dedicated thread with its own window + message
 // loop. The callback must marshal back to the app thread itself.

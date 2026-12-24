@@ -77,6 +77,10 @@ static WINDOW: Mutex<Option<rune::WindowHandle>> = Mutex::new(None);
 /// call site. Set once before `app.run()`; unset in headless/fixture modes.
 static APP: std::sync::OnceLock<rune::AppHandle<State>> = std::sync::OnceLock::new();
 
+/// The live hotkey listener (set once at startup), so chord edits can
+/// re-register without a restart.
+static HOTKEY_LISTENER: Mutex<Option<display_core::HotkeyListener>> = Mutex::new(None);
+
 fn window_handle() -> Option<rune::WindowHandle> {
     WINDOW.lock().ok().and_then(|g| g.clone())
 }
@@ -1358,6 +1362,70 @@ fn parse_positions(text: &str, ms: &[display_core::MonitorInfo]) -> Result<Vec<(
 
 /// Persist the settings the app currently owns. Load-modify-write so fields
 /// this UI does not edit (profiles, hotkeys) are never dropped.
+/// Fresh recorder states from a registry: each row starts from the
+/// effective binding so the UI never shows a chord that is not in force.
+fn recorder_states(
+    reg: &shortcuts::Registry,
+) -> std::collections::BTreeMap<String, rune_kit::ShortcutRecorderState> {
+    reg.actions
+        .iter()
+        .map(|action| {
+            let shortcut = reg.chord(&action.id).and_then(|c| rune_shortcut(&c));
+            (
+                action.id.clone(),
+                rune_kit::ShortcutRecorderState::new(shortcut),
+            )
+        })
+        .collect()
+}
+
+/// Re-register every chord from the saved settings, live. Returns the
+/// per-binding results and refreshes the status line; failures are logged
+/// like startup's. A no-op before the listener exists (fixture/headless).
+fn reregister_hotkeys(s: &mut State) -> display_core::HotkeyResults {
+    let bindings = registered_hotkey_bindings(&settings::load().0);
+    let chords: std::collections::HashMap<String, String> = bindings
+        .iter()
+        .map(|(name, chord)| (name.clone(), chord.to_string()))
+        .collect();
+    let results = {
+        let guard = HOTKEY_LISTENER.lock().ok();
+        match guard.as_ref().and_then(|o| o.as_ref()) {
+            Some(listener) => listener.replace(bindings),
+            None => Vec::new(),
+        }
+    };
+    for (name, r) in &results {
+        if let Err(e) = r {
+            log_warn!("hotkey {name}: {e}");
+            eprintln!("sudare: hotkey {name}: {e}");
+        }
+    }
+    s.hotkey_status = results
+        .iter()
+        .map(|(name, r)| match r {
+            Ok(()) => format!("{name}={}=ok", chords[name]),
+            Err(e) => format!("{name}=FAIL({e})"),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    results
+}
+
+/// Adopt the on-disk shortcut registry into the window (CLI edits, hand
+/// edits): refresh the registry and recorder states, then re-register.
+/// Returns true when anything changed.
+fn adopt_disk_shortcuts(s: &mut State) -> bool {
+    let reg = shortcuts::Registry::from_settings(&settings::load().0);
+    if reg.settings() == s.shortcuts.settings() {
+        return false;
+    }
+    s.shortcuts = reg;
+    s.chord_recorders = recorder_states(&s.shortcuts);
+    reregister_hotkeys(s);
+    true
+}
+
 fn save_settings(s: &State) {
     let mut cur = settings::load().0;
     cur.show_ui_on_monitor_change = s.show_on_change;
@@ -1712,12 +1780,16 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // between events). Fixture scenes set the blocks themselves and are left
     // alone.
     let live_poll = !fixture_enabled();
+    let mut shortcuts_adopted = false;
     if live_poll || matches!(s.pane, Pane::Rules | Pane::General) {
         if live_poll {
             let disk = settings::load().0;
             s.borderless = disk.borderless;
             s.desktop_chrome = disk.desktop_chrome;
             s.app_display = disk.app_display;
+            // CLI / hand edits to the shortcut registry land on disk; adopt
+            // and re-register live so they take effect without a restart.
+            shortcuts_adopted = adopt_disk_shortcuts(s);
             // Read the real shell/taskbar state every tick (read-only): the
             // Settings toggles, doctor and CLI status mirror external changes
             // (desktop context menu, Windows Settings), and the persisted
@@ -1752,7 +1824,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         tx.wake_after(std::time::Duration::from_secs(1));
     }
     // Toast expiry first: it runs whether or not a profile apply is pending.
-    let mut redraw = ddc_redraw;
+    let mut redraw = ddc_redraw || shortcuts_adopted;
     if s.pending_display_refresh > 0 {
         s.pending_display_refresh -= 1;
         // One delayed reload, not one per tick: Windows needs a few seconds
@@ -2280,18 +2352,7 @@ fn init() -> State {
     // Chord rows start from the effective binding (saved text if it parses,
     // else the default) so the UI never shows a chord that is not in force.
     let shortcut_registry = shortcuts::Registry::from_settings(&settings);
-    let chord_recorders: std::collections::BTreeMap<String, rune_kit::ShortcutRecorderState> =
-        shortcut_registry
-            .actions
-            .iter()
-            .map(|action| {
-                let shortcut = shortcut_registry.chord(&action.id).and_then(|c| rune_shortcut(&c));
-                (
-                    action.id.clone(),
-                    rune_kit::ShortcutRecorderState::new(shortcut),
-                )
-            })
-            .collect();
+    let chord_recorders = recorder_states(&shortcut_registry);
     // Schedule editor memory: whichever mode is active supplies its side,
     // the other keeps its defaults until it is edited.
     let (nl_manual, nl_location) = match settings.night_light.as_ref().map(|nl| &nl.schedule) {
@@ -3908,6 +3969,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             |s, _| {
                 s.shortcuts.defaults = !s.shortcuts.defaults;
                 save_settings(s);
+                reregister_hotkeys(s);
                 s.hotkey_msg = format!(
                     "defaults {}",
                     if s.shortcuts.defaults { "on" } else { "off" }
@@ -3994,6 +4056,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             // default": an explicit null survives the defaults toggle.
                             s.shortcuts.clear(&change_name);
                             save_settings(s);
+                            reregister_hotkeys(s);
                             s.hotkey_msg = format!("{msg_label}: cleared");
                             return Ok(());
                         };
@@ -4014,9 +4077,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 }
                                 s.shortcuts.set(&change_name, Some(chord));
                                 save_settings(s);
-                                s.hotkey_msg = format!(
-                                    "{msg_label}: {chord} saved; restart Sudare to re-register"
-                                );
+                                reregister_hotkeys(s);
+                                s.hotkey_msg = format!("{msg_label}: {chord} saved");
                                 Ok(())
                             }
                             None => Err(rune::ShortcutError::InvalidAccelerator(format!(
@@ -4035,6 +4097,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 move |s: &mut State, _| {
                     s.shortcuts.reset(&reset_name);
                     save_settings(s);
+                    reregister_hotkeys(s);
                     s.hotkey_msg = format!("{reset_label}: back to its default");
                 },
             ));
@@ -5644,8 +5707,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             vec![
                 toggle("borderless-enabled", "Enabled", bl.enabled, t, &k, |s, _| {
                     borderless_update(s, |b| b.enabled = !b.enabled);
-                    // Chords register at startup only (same rule as Hotkeys).
-                    s.border_msg = "restart Sudare to register the borderless hotkey".into();
+                    let results = reregister_hotkeys(s);
+                    s.border_msg = match results.iter().find(|(n, _)| n == "display.borderless") {
+                        Some((_, Err(e))) => format!("borderless hotkey: {e}"),
+                        _ => format!(
+                            "borderless rules {}",
+                            if s.borderless.as_ref().map(|b| b.enabled).unwrap_or(false) {
+                                "on"
+                            } else {
+                                "off"
+                            }
+                        ),
+                    };
                 }),
                 field(p, 
                     "Add from window",
@@ -7118,7 +7191,7 @@ fn main() {
                 eprintln!("sudare: saving settings: {e}");
                 std::process::exit(1);
             }
-            println!("night-light {action}: {value} (restart to re-register)");
+            println!("night-light {action}: {value} saved");
             return;
         }
         if args.iter().any(|a| a == "--json") {
@@ -7739,7 +7812,10 @@ fn main() {
             .iter()
             .map(|(name, chord)| (name.clone(), chord.to_string()))
             .collect();
-        let results = display_core::spawn_hotkey_listener(bindings, on_hotkey);
+        let (listener, results) = display_core::spawn_hotkey_listener(bindings, on_hotkey);
+        if let Ok(mut g) = HOTKEY_LISTENER.lock() {
+            *g = Some(listener);
+        }
         let status = results
             .iter()
             .map(|(name, r)| match r {
@@ -7817,6 +7893,9 @@ fn main() {
                             for line in lines {
                                 eprintln!("sudare: {line}");
                             }
+                            commands.update(|s, _| {
+                                adopt_disk_shortcuts(s);
+                            });
                         }
                         Err(e) => eprintln!("sudare: {e}"),
                     }
@@ -7834,9 +7913,12 @@ fn main() {
                             reg.set(&shortcuts::legacy_id(name), Some(chord));
                             reg.apply_to_settings(&mut cur);
                             match settings::save(&cur) {
-                                Ok(()) => eprintln!(
-                                    "sudare: hotkey {name}={chord} saved (restart to re-register)"
-                                ),
+                                Ok(()) => {
+                                    eprintln!("sudare: hotkey {name}={chord} saved");
+                                    commands.update(|s, _| {
+                                        adopt_disk_shortcuts(s);
+                                    });
+                                }
                                 Err(e) => eprintln!("sudare: saving settings: {e}"),
                             }
                         }
@@ -8237,7 +8319,7 @@ fn run_shortcuts_words(
             reg.set(id, Some(chord));
             reg.apply_to_settings(st);
             settings::save(st).map_err(|e| format!("saving settings: {e}"))?;
-            Ok(vec![format!("{id}: {chord} saved (restart Sudare to re-register)")])
+            Ok(vec![format!("{id}: {chord} saved")])
         }
         Some("clear") => {
             let Some(id) = word(1) else {
