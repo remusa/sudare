@@ -2254,9 +2254,9 @@ fn run_profile_cli(args: &[String]) -> bool {
                 return false;
             }
             st.profiles.insert(new.clone(), entry);
-            if let Some(chord) = st.hotkeys.remove(old) {
-                st.hotkeys.insert(new.clone(), chord);
-            }
+            let mut reg = shortcuts::Registry::from_settings(&st);
+            reg.rename_profile(old, new);
+            reg.apply_to_settings(&mut st);
             match settings::save(&st) {
                 Ok(()) => {
                     println!("sudare: profile {old} renamed to {new}");
@@ -7162,14 +7162,15 @@ fn main() {
     // `sudare night-light [--json]`: read-only schedule/phase/gamma status.
     if args.first().map(String::as_str) == Some("night-light") {
         if args.get(1).map(String::as_str) == Some("hotkey") {
+            eprintln!("sudare: deprecated: `night-light hotkey` — use `shortcuts set nightlight.<action> <chord>`");
             let action = args.get(2).map(String::as_str).unwrap_or("");
             let value = args.get(3).map(String::as_str).unwrap_or("");
             if action.is_empty() || value.is_empty() {
                 eprintln!("sudare: night-light hotkey <action> <chord|clear>");
                 std::process::exit(1);
             }
-            // Routed through the registry so the canonical block and the
-            // legacy nightLight.hotkeys mirror stay in step.
+            // Routed through the registry: the canonical block is the only
+            // place chords are written now.
             let mut st = settings::load().0;
             let mut reg = shortcuts::Registry::from_settings(&st);
             let id = format!("nightlight.{action}");
@@ -7901,6 +7902,7 @@ fn main() {
                     }
                 }
                 other if other.starts_with("hotkey ") => {
+                    eprintln!("sudare: deprecated: `hotkey` — use `shortcuts set <action> <chord>`");
                     // `hotkey <name> <chord>`: same validation as the UI Save.
                     // The legacy name maps to its registry id, so the canonical
                     // block is the thing that changes.
@@ -8190,6 +8192,7 @@ fn main() {
                 }
                 "status" => eprintln!("sudare: visible={}", commands.is_visible()),
                 "hotkeys" => {
+                    eprintln!("sudare: deprecated: `hotkeys` — use `shortcuts list`");
                     // Round-trip the app-thread status back out (same Arc pattern
                     // as the pin command).
                     let out = Arc::new(Mutex::new(String::new()));

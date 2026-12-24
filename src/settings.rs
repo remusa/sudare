@@ -86,7 +86,8 @@ pub struct Settings {
     /// Named display profiles, persisted as text so the JSON stays readable.
     pub profiles: BTreeMap<String, ProfileEntry>,
     /// Profile name (or "primary") -> chord text like `ctrl+shift+alt+pgup`.
-    /// Legacy mirror; the registry in [`crate::shortcuts`] is authoritative.
+    /// Legacy read-only migration input; never written. The registry in
+    /// [`crate::shortcuts`] is authoritative.
     pub hotkeys: BTreeMap<String, String>,
     /// Canonical shortcut registry: defaults toggle plus namespaced bindings.
     pub shortcuts: ShortcutsSettings,
@@ -459,7 +460,9 @@ pub(crate) fn save_to(path: &std::path::Path, settings: &Settings) -> std::io::R
             show_ui_on_monitor_change: Some(settings.show_ui_on_monitor_change),
             pinned_window: Some(settings.pinned_window),
             profiles: (!settings.profiles.is_empty()).then(|| settings.profiles.clone()),
-            hotkeys: (!settings.hotkeys.is_empty()).then(|| settings.hotkeys.clone()),
+            // Legacy mirror dropped in 0.76: the block is read on load for
+            // migration only and never written (see `parse`).
+            hotkeys: None,
             // Always written: the legacy Tauri app understands the string.
             theme: Some(settings.theme.to_string()),
             windows_theme: Some(settings.windows_theme),
@@ -470,7 +473,12 @@ pub(crate) fn save_to(path: &std::path::Path, settings: &Settings) -> std::io::R
             display_order: (!settings.display_order.is_empty())
                 .then(|| settings.display_order.clone()),
             window: settings.window,
-            night_light: settings.night_light.clone(),
+            // Same: the legacy per-action hotkeys inside the block are
+            // migration input only; the registry owns nightlight.* chords.
+            night_light: settings.night_light.clone().map(|mut nl| {
+                nl.hotkeys.clear();
+                nl
+            }),
             borderless: settings.borderless.clone(),
             app_display: settings.app_display.clone(),
             desktop_chrome: settings.desktop_chrome.clone(),
@@ -645,13 +653,20 @@ mod tests {
             }],
         };
         st.profiles.insert("gaming".into(), profile_to_entry(&profile));
-        st.hotkeys.insert("gaming".into(), "ctrl+shift+alt+pgup".into());
+        st.shortcuts.bindings.insert(
+            "profile.gaming".into(),
+            Some("ctrl+shift+alt+pgup".into()),
+        );
         save_to(&path, &st).unwrap();
 
         let (back, src) = load_from(Some(&path), None);
         assert_eq!(src, Source::New);
         assert_eq!(entry_to_profile("gaming", &back.profiles["gaming"]), profile);
-        assert_eq!(back.hotkeys["gaming"], "ctrl+shift+alt+pgup");
+        assert_eq!(
+            back.shortcuts.bindings["profile.gaming"].as_deref(),
+            Some("ctrl+shift+alt+pgup")
+        );
+        assert!(!back.hotkeys.contains_key("gaming"), "legacy mirror is not written");
 
         std::fs::remove_dir_all(&dir).ok();
     }

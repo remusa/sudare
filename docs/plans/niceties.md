@@ -1,12 +1,12 @@
 # Niceties after the Spaceman port
 
-Status: draft, 2026-12-24. Follows `spaceman-ui.md` (done, shipped in 0.75.0)
+Status: in progress, 2026-12-24 (N1 and N2 done; N3 needs physical verification). Follows `spaceman-ui.md` (done, shipped in 0.75.0)
 and `shortcut-registry.md` phases 4-5.
 Scope: no display/DDC/profile/night-light logic changes. Order is deliberate:
 agent-driven items first (N1, N2), the custom recorder last (N3) because its
 verification needs a physical keypress, and a physical checklist at the end.
 
-## N1 — Live hotkey re-registration (no restart)
+## N1 — Live hotkey re-registration (no restart) (done)
 
 Today every chord edit ends with "restart Sudare to re-register"
 (`src/main.rs` recorder `on_change`, stdin `hotkey`/`shortcuts`, borderless
@@ -46,7 +46,7 @@ Tests: `plan_replace` unit tests (empty→some, some→empty, chord change,
 rename, order-only). Hardware check deferred to the checklist (physical chord
 press after a rebind, no restart).
 
-## N2 — Drop the legacy hotkey mirrors
+## N2 — Drop the legacy hotkey mirrors (done)
 
 Since 0.74.0 the `settings.shortcuts` block is authoritative; `save_to` also
 mirrors into legacy `hotkeys` / `nightLight.hotkeys`
@@ -107,3 +107,10 @@ capture is hardware-verified and the kit already draws `Keybind` chips.
 ## Order of work
 
 N1 → tests → N2 → tests → release → N3 (needs the checklist) → N4 if wanted.
+
+Landed: N1 in `09e979f`, N2 after it. `apply_to_settings` writes only the
+canonical block; `save_to` writes `hotkeys: None` and clears
+`nightLight.hotkeys`; `migrate_legacy` reads remain for pre-0.74 files.
+Legacy aliases (`hotkey`, `hotkeys`, `night-light hotkey`) print a
+deprecation line and still work through the registry. Note the version
+comment in `save_to` says "0.76" for the next release.

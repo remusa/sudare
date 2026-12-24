@@ -60,7 +60,8 @@ pub struct NightLightSettings {
     pub fullscreen_pause: bool,
     /// Process names (`xyz.exe`) that suspend the filter while foreground.
     pub whitelist: Vec<String>,
-    /// Optional global hotkeys (toggle, brightness/temperature up/down).
+    /// Legacy read-only migration input (pre-registry chords); never
+    /// written — the shortcut registry owns `nightlight.*`.
     pub hotkeys: BTreeMap<String, String>,
 }
 

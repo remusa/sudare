@@ -233,64 +233,11 @@ impl Registry {
         ShortcutsSettings { defaults: self.defaults, bindings: self.bindings.clone() }
     }
 
-    /// Write the canonical block and mirror the known actions into the legacy
-    /// maps, so a build without the registry keeps seeing the same chords.
+    /// Write the canonical block. The legacy maps are read-only migration
+    /// input (see `migrate_legacy`); nothing mirrors into them any more, so
+    /// a saved file carries chords only in `shortcuts`.
     pub fn apply_to_settings(&self, st: &mut Settings) {
         st.shortcuts = self.settings();
-        // Every id we know about: the action list and the explicit bindings
-        // (which can outlive their action, e.g. a renamed profile).
-        let mut ids: std::collections::BTreeSet<String> =
-            self.bindings.keys().cloned().collect();
-        ids.extend(self.actions.iter().map(|a| a.id.clone()));
-        for id in ids {
-            let text = self.bindings.get(&id).and_then(|v| v.clone());
-            match legacy_target(&id) {
-                Some(LegacyTarget::Top(name)) => update(&mut st.hotkeys, name, text),
-                Some(LegacyTarget::Profile(name)) => update(&mut st.hotkeys, &name, text),
-                Some(LegacyTarget::NightLight(action)) => {
-                    if let Some(nl) = st.night_light.as_mut() {
-                        update(&mut nl.hotkeys, &action, text);
-                        st.hotkeys.remove(&format!("night-light-{action}"));
-                    } else {
-                        update(&mut st.hotkeys, &format!("night-light-{action}"), text);
-                    }
-                }
-                None => {}
-            }
-        }
-    }
-}
-
-fn update(map: &mut BTreeMap<String, String>, key: impl AsRef<str>, value: Option<String>) {
-    match value {
-        Some(text) => {
-            map.insert(key.as_ref().to_string(), text);
-        }
-        None => {
-            map.remove(key.as_ref());
-        }
-    }
-}
-
-enum LegacyTarget {
-    Top(String),
-    Profile(String),
-    NightLight(String),
-}
-
-fn legacy_target(id: &str) -> Option<LegacyTarget> {
-    match id {
-        "window.primary" => Some(LegacyTarget::Top("primary".into())),
-        "display.borderless" => Some(LegacyTarget::Top("borderless".into())),
-        "display.sleep" => Some(LegacyTarget::Top("sleep-display".into())),
-        _ => {
-            if let Some(action) = id.strip_prefix("nightlight.") {
-                Some(LegacyTarget::NightLight(action.to_string()))
-            } else {
-                id.strip_prefix("profile.")
-                    .map(|name| LegacyTarget::Profile(name.to_string()))
-            }
-        }
     }
 }
 
@@ -445,12 +392,12 @@ mod tests {
         crate::settings::save_to(&path, &st).unwrap();
         let (back, _) = crate::settings::load_from(Some(&path), None);
         assert_eq!(back.shortcuts.bindings["profile.gaming"].as_deref(), Some("ctrl+shift+alt+pgdn"));
-        assert_eq!(back.hotkeys["gaming"], "ctrl+shift+alt+pgdn");
+        assert!(!back.hotkeys.contains_key("gaming"), "no legacy mirror written");
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn apply_writes_the_block_and_mirrors_known_actions() {
+    fn apply_writes_the_block_only() {
         let mut st = settings();
         st.profiles.insert("gaming".into(), Default::default());
         st.night_light = Some(NightLightSettings::default());
@@ -459,10 +406,10 @@ mod tests {
         reg.set("nightlight.toggle", parse_chord("ctrl+shift+alt+pgdn"));
         reg.apply_to_settings(&mut st);
         assert_eq!(st.shortcuts.bindings["profile.gaming"].as_deref(), Some("ctrl+shift+alt+pgup"));
-        assert_eq!(st.hotkeys["gaming"], "ctrl+shift+alt+pgup");
-        assert_eq!(
-            st.night_light.as_ref().unwrap().hotkeys["toggle"],
-            "ctrl+shift+alt+pgdn"
+        assert!(st.hotkeys.is_empty(), "legacy top-level mirror is not written");
+        assert!(
+            st.night_light.as_ref().unwrap().hotkeys.is_empty(),
+            "legacy night-light mirror is not written"
         );
     }
 }
