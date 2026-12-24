@@ -1,6 +1,6 @@
 # Spaceman design system for Sudare
 
-Status: in progress, 2026-12-23 (Phases 0-1 done)
+Status: in progress, 2026-12-23 (Phases 0-2 done)
 Source: `anomalyco/spaceman` (main branch, read-only reference), especially
 `docs/design-system.md`, `agent/src/controls.rs`, `agent/src/controls/tokens.rs`,
 `agent/src/controls/keycaps.rs`, `agent/src/controls/modal.rs`, `agent/src/view.rs`,
@@ -297,7 +297,19 @@ until Phase 3.
 - Keep old helper names as thin wrappers so the rest compiles untouched during
   migration.
 
-### Phase 2 - shell and navigation
+### Phase 2 - shell and navigation (done)
+
+Landed: `src/ui/pane.rs` (8-pane enum with keys, titles, 16 pt icons: the
+OpenCode set plus one moon for Night light) and `src/ui/shell.rs` (sidebar,
+raised panel, pane header with level-1 heading, `scroll_body` with clip fade and
+the `content_max` column). `State.section` is now `State.pane: Pane`; the
+window is `WINDOW.size` / `min_size` (920x660 / 860x580) and a saved placement
+smaller than the new minimum opens at the minimum. `Simulate display change` is
+a quiet button in the Displays pane; `Quit` and the version sit in the sidebar
+foot; the display count is the Displays pane header accessory. Scenes are now:
+main, profiles, rules, shortcuts, night-light, audio, appearance, general,
+borderless, app-display, desktop-chrome, theme-schedule, confirm, toast, dialog,
+monitor-settings, monitor-settings-scale (17 scenes, 34 PNGs).
 
 - Window: `bg_deep` fill; 220 sidebar + raised rounded panel with `panel_inset`;
   pane header 52 with the pane title as a level-1 heading on the text rail; body

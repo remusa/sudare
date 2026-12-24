@@ -58,6 +58,8 @@ use std::io::BufRead;
 use std::sync::{Arc, Mutex};
 
 use rune::tok::{self, radius, space, type_};
+use ui::paint::Paint;
+use ui::pane::Pane;
 use rune::{
     App, Cx, El, Key, KeyEvent, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, col, el, row, text,
 };
@@ -106,8 +108,8 @@ struct State {
     audio_order: Vec<String>,
     /// Drag state of the audio preference list.
     audio_sort: rune_kit::SortableState,
-    /// Selected section tab (remembered while the window hides, not persisted).
-    section: usize,
+    /// Selected sidebar pane (remembered while the window hides, not persisted).
+    pane: Pane,
     monitors: Vec<display_core::MonitorInfo>,
     /// Known displays that were detached (not attached ones).
     detached: Vec<display_core::KnownMonitor>,
@@ -1706,7 +1708,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     // between events). Fixture scenes set the blocks themselves and are left
     // alone.
     let live_poll = !fixture_enabled();
-    if live_poll || s.section == 2 {
+    if live_poll || matches!(s.pane, Pane::Rules | Pane::General) {
         if live_poll {
             let disk = settings::load().0;
             s.borderless = disk.borderless;
@@ -2305,7 +2307,7 @@ fn init() -> State {
         reduce_motion: settings.reduce_motion,
         audio_order: settings.audio_order,
         audio_sort: rune_kit::SortableState::default(),
-        section: 0,
+        pane: Pane::Displays,
         detached: known_monitors().into_iter().filter(|k| !k.active).collect(),
         pending_display_refresh: 0,
         night_light,
@@ -3775,6 +3777,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let t = tok::theme(dark);
     let k = theme::kit(dark, s.accent);
+    let p = Paint::new(&k);
     // Kit overlays (select popups, dialogs, toasts) mount here.
     let mut overlays: Vec<El> = Vec::new();
     // A slider shows the in-flight drag value, else the live one.
@@ -5843,134 +5846,113 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             )
         })
         .unwrap_or_default();
-    // Only the selected tab's groups are mounted; the rest keep their state
-    // in `State` and rebuild when the tab comes back.
+    // Only the selected pane's content is mounted; the rest keep their state
+    // in `State` and rebuild when the pane comes back.
     let mut shown: Vec<El> = Vec::new();
-    match s.section.min(SECTIONS.len() - 1) {
-        // Displays: the monitor list beside everything that acts on the
-        // selected monitor - mode and picture controls. The row wraps, so a
-        // narrow window stacks them exactly as before and a wide one splits
-        // them into two columns, with no width query needed.
-        0 => shown.push(
-            row()
-                .key("displays-split")
-                .gap(space::S3)
-                .flex_wrap()
-                .child(
-                    col()
-                        .key("displays-column")
-                        .gap(space::S3)
-                        .flex_basis(300.0)
-                        .min_w(260.0)
-                        .grow(1.0)
-                        .child(displays_section),
-                )
-                .child(
-                    col()
-                        .key("monitor-detail")
-                        .gap(space::S3)
-                        .flex_basis(320.0)
-                        .min_w(280.0)
-                        .grow(1.0)
-                        .child(
-                            text(detail_title)
-                                .key("monitor-detail-title")
-                                .font(type_::BODY)
-                                .color(t.text),
-                        )
-                        .children([mode_section, scale_section, picture_section]),
+    let mut accessory: Option<El> = None;
+    match s.pane {
+        Pane::Displays => {
+            // The display count now rides on the pane header as its accessory.
+            accessory = Some(ui::controls::caption(
+                p,
+                &format!(
+                    "{} display{}",
+                    s.monitors.len(),
+                    if s.monitors.len() == 1 { "" } else { "s" }
                 ),
-        ),
-        1 => shown.push(profiles_section),
-        // Settings: every preference, grouped by its own section heading.
-        _ => shown.extend([
-            hotkeys_section,
-            app_display_section,
-            borderless_section,
-            desktop_section,
-            sleep_section,
-            audio_section,
-            appearance_section,
-            nightlight_section,
-            app_section,
-            about_section,
-        ]),
+            ));
+            // Displays: the monitor list beside everything that acts on the
+            // selected monitor - mode and picture controls. The row wraps, so a
+            // narrow window stacks them exactly as before and a wide one splits
+            // them into two columns, with no width query needed.
+            shown.push(
+                row()
+                    .key("displays-split")
+                    .gap(space::S3)
+                    .flex_wrap()
+                    .child(
+                        col()
+                            .key("displays-column")
+                            .gap(space::S3)
+                            .flex_basis(300.0)
+                            .min_w(260.0)
+                            .grow(1.0)
+                            .child(displays_section),
+                    )
+                    .child(
+                        col()
+                            .key("monitor-detail")
+                            .gap(space::S3)
+                            .flex_basis(320.0)
+                            .min_w(280.0)
+                            .grow(1.0)
+                            .child(
+                                text(detail_title)
+                                    .key("monitor-detail-title")
+                                    .font(type_::BODY)
+                                    .color(t.text),
+                            )
+                            .children([mode_section, scale_section, picture_section]),
+                    ),
+            );
+            // The simulation affordance lives with the arrangement it drives,
+            // not in a window-wide footer.
+            shown.push(
+                row()
+                    .key("displays-actions")
+                    .gap(space::S2)
+                    .child(ui::controls::quiet_button(
+                        p,
+                        "sim-displaychange",
+                        "Simulate display change",
+                        |s: &mut State, _| {
+                            // Same bookkeeping as the watcher path. No show() here:
+                            // this button already holds focus by being clicked.
+                            note_display_change(s);
+                        },
+                    )),
+            );
+        }
+        Pane::Profiles => shown.push(profiles_section),
+        Pane::Rules => shown.extend([app_display_section, borderless_section]),
+        Pane::Shortcuts => shown.push(hotkeys_section),
+        Pane::NightLight => shown.push(nightlight_section),
+        Pane::Audio => shown.push(audio_section),
+        Pane::Appearance => shown.push(appearance_section),
+        Pane::General => shown.extend([app_section, desktop_section, sleep_section, about_section]),
     }
-    let section_nav =
-        rune_kit::SegmentedControl::new(&SECTIONS, Some(s.section.min(SECTIONS.len() - 1)))
-            .key("section-nav")
-            .label("Section")
-            .fit()
-            .as_tabs()
-            .on_pick(|s: &mut State, index: usize, _tx: &mut Tx| s.section = index)
-            .build(&k);
-    let content = rune_kit::scroll_bar(
-        &k,
-        "content-area",
-        "content",
-        col()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(rune::ScrollSpec::default())
-            .gap(space::S3)
-            .children(shown),
-    )
-    .grow(1.0)
-    .min_h(0.0);
-
-    let window = col()
+    let content = ui::controls::page("pane-content", shown);
+    let body = ui::shell::scroll_body("pane-body", content);
+    let panel = ui::shell::panel(p, s.pane.title(), accessory, body);
+    let foot = vec![
+        text(format!("v{VERSION}"))
+            .key("version")
+            .font(p.tabular(p.meta()))
+            .color(p.faint())
+            .pl(8.0),
+        // A pending revert is lost by quitting: ask before dropping it.
+        ui::controls::quiet_button(p, "quit", "Quit", |s: &mut State, tx| {
+            if s.confirm.is_some() {
+                s.pending_action = Some(PendingAction::QuitWithConfirm);
+            } else {
+                tx.quit();
+            }
+        }),
+    ];
+    let sidebar = ui::shell::sidebar(
+        p,
+        s.pane,
+        |s: &mut State, pane: Pane| s.pane = pane,
+        foot,
+    );
+    let window = row()
         .key("window")
-        .fill(t.bg)
-        .px(space::S6)
-        .py(space::S6)
-        .gap(space::S3)
+        .role("window")
+        .fill(p.k.c.bg_deep)
+        .w_full()
         .h_full()
-        .child(
-            row()
-                .key("title-row")
-                .gap(space::S2)
-                .center_y()
-                .child(text("Sudare").key("title").font(type_::TITLE).color(t.text))
-                .child(
-                    text(format!("v{VERSION}"))
-                        .key("version")
-                        .font(type_::LABEL)
-                        .color(t.text_secondary),
-                )
-                .child(rune::spacer())
-                .child(
-                    text(format!(
-                        "{} display{}",
-                        s.monitors.len(),
-                        if s.monitors.len() == 1 { "" } else { "s" }
-                    ))
-                        .key("display-count")
-                        .font(type_::LABEL)
-                        .color(t.text_secondary),
-                ),
-        )
-        .child(section_nav)
-        .child(content)
-        .child(
-            // Footer: always reachable, outside the scroll area.
-            row()
-                .key("actions")
-                .gap(space::S2)
-                .child(button("sim-displaychange", "Simulate display change", t, |s, _| {
-                    // Same bookkeeping as the watcher path. No show() here:
-                    // this button already holds focus by being clicked.
-                    note_display_change(s);
-                }))
-                .child(rune::spacer())
-                // A pending revert is lost by quitting: ask before dropping it.
-                .child(button("quit", "Quit", t, |s, tx| {
-                    if s.confirm.is_some() {
-                        s.pending_action = Some(PendingAction::QuitWithConfirm);
-                    } else {
-                        tx.quit();
-                    }
-                })),
-        );
+        .child(sidebar)
+        .child(panel);
 
     // The revert countdown rides in a toast (progress bar = fraction left),
     // with keep/revert right there; a plain message toast sits under it.
@@ -6429,7 +6411,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SCENES: &[(&str, fn(&mut State))] = &[
     ("main", scene_main),
     ("profiles", |s| {
-        s.section = 1;
+        s.pane = Pane::Profiles;
         // Two saved profiles so the list and the detail panel both render.
         s.profiles = ["gaming", "office"]
             .iter()
@@ -6445,16 +6427,20 @@ const SCENES: &[(&str, fn(&mut State))] = &[
             })
             .collect();
     }),
-    ("settings", |s| s.section = 2),
+    ("rules", |s| s.pane = Pane::Rules),
+    ("shortcuts", |s| s.pane = Pane::Shortcuts),
     ("night-light", |s| {
-        s.section = 2;
+        s.pane = Pane::NightLight;
         let mut nl = nightlight::NightLightSettings::default();
         nl.enabled = true;
         nl.whitelist = vec!["photoshop.exe".into(), "davinci resolve.exe".into()];
         s.night_light = Some(nl);
     }),
+    ("audio", |s| s.pane = Pane::Audio),
+    ("appearance", |s| s.pane = Pane::Appearance),
+    ("general", |s| s.pane = Pane::General),
     ("borderless", |s| {
-        s.section = 2;
+        s.pane = Pane::Rules;
         s.borderless = Some(settings::BorderlessSettings {
             enabled: true,
             shortcut: None,
@@ -6483,7 +6469,7 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         }];
     }),
     ("app-display", |s| {
-        s.section = 2;
+        s.pane = Pane::Rules;
         s.app_display = Some(settings::AppDisplaySettings {
             enabled: true,
             rules: vec![
@@ -6514,7 +6500,7 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         }];
     }),
     ("desktop-chrome", |s| {
-        s.section = 2;
+        s.pane = Pane::General;
         s.desktop_chrome = Some(settings::DesktopChromeSettings {
             enabled: true,
             double_click_icons: true,
@@ -6524,7 +6510,7 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.dc_msg = "desktop icons hidden".into();
     }),
     ("theme-schedule", |s| {
-        s.section = 2;
+        s.pane = Pane::Appearance;
         s.theme = theme::ThemePref::Schedule;
         let mut nl = nightlight::NightLightSettings::default();
         nl.enabled = true;
@@ -6532,7 +6518,7 @@ const SCENES: &[(&str, fn(&mut State))] = &[
     }),
     // Feedback states: a revert countdown, a message toast, a risky-action dialog.
     ("confirm", |s| {
-        s.section = 1;
+        s.pane = Pane::Profiles;
         // One saved profile so the locked buttons show next to the countdown.
         s.profiles = vec![display_core::Profile {
             name: "gaming".into(),
@@ -6561,17 +6547,17 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         });
     }),
     ("dialog", |s| {
-        s.section = 0;
+        s.pane = Pane::Displays;
         s.pending_action = Some(PendingAction::Hdr { id: "\\.\\DISPLAY1".into(), enable: true });
     }),
     ("monitor-settings", |s| {
-        s.section = 0;
+        s.pane = Pane::Displays;
         s.pending_action = Some(PendingAction::MonitorSettings { index: 0 });
     }),
     // Scale + orientation rows in the per-monitor dialog, staged on a rotated
     // 175% pick so both new controls show a non-default state.
     ("monitor-settings-scale", |s| {
-        s.section = 0;
+        s.pane = Pane::Displays;
         if let Some(m) = s.monitors.get_mut(0) {
             m.rotation = Some(display_core::Rotation::Portrait);
         }
@@ -6584,9 +6570,6 @@ const SCENES: &[(&str, fn(&mut State))] = &[
 fn scene_main(s: &mut State) {
     s.mode = mode_summary();
 }
-
-/// Tabs over the content column; the index is `State.section`.
-const SECTIONS: [&str; 3] = ["Displays", "Profiles", "Settings"];
 
 /// `sudare doctor`: the state a bug report or an agent would otherwise
 /// collect by hand, as plain text lines. Read-only: DDC reads and settings
@@ -7201,7 +7184,10 @@ fn main() {
         // by the OpenCode theme crate (the Spaceman design system's fonts).
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
-        ..rune::AppSpec::new("Sudare", (560.0, 520.0), init, view)
+        // The Spaceman window: wide enough for a 220 pt sidebar and a card
+        // column; the shell never wraps below its minimum.
+        min_size: Some(ui::tokens::WINDOW.min),
+        ..rune::AppSpec::new("Sudare", ui::tokens::WINDOW.size, init, view)
     })
     // Tabular figures: numbers in readouts and sliders keep their width, so a
     // changing value does not shift the text around it.
@@ -7218,6 +7204,17 @@ fn main() {
         }
     });
     if let Some(g) = saved.window {
+        let mut g = g;
+        // A placement saved before the shell grew to WINDOW.min keeps its
+        // position but opens at the new minimum, in the same physical unit.
+        let scale = if g.scale > 0.0 { g.scale } else { 1.0 } as f32;
+        let (w, h) = (g.content_size.0 as f32 / scale, g.content_size.1 as f32 / scale);
+        if w < ui::tokens::WINDOW.min.0 || h < ui::tokens::WINDOW.min.1 {
+            g.content_size = (
+                (ui::tokens::WINDOW.min.0 * scale).round().max(1.0) as u32,
+                (ui::tokens::WINDOW.min.1 * scale).round().max(1.0) as u32,
+            );
+        }
         app = app.window_placement(placement_of(&g));
     }
     if !open_at_start {
@@ -8335,7 +8332,7 @@ fn apply_scale_for(m: &display_core::MonitorInfo, arg: &str) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::{
-        confirm_step, discard_arrangement, draft_error, effective_rect, hotkey_bindings,
+        Pane, confirm_step, discard_arrangement, draft_error, effective_rect, hotkey_bindings,
         registered_hotkey_bindings, parse_mode,
         staged_for,
         parse_positions, preview_boxes, reorder, scale_step_for, sort_audio_by_preference, tray_menu,
@@ -8370,7 +8367,7 @@ mod tests {
             reduce_motion: false,
             audio_order: Vec::new(),
             audio_sort: rune_kit::SortableState::default(),
-            section: 0,
+            pane: Pane::Displays,
             detached: Vec::new(),
             pending_display_refresh: 0,
             night_light: None,

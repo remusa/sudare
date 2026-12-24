@@ -12,4 +12,6 @@
 
 pub mod controls;
 pub mod paint;
+pub mod pane;
+pub mod shell;
 pub mod tokens;
