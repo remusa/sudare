@@ -2230,7 +2230,15 @@ fn run_profile_cli(args: &[String]) -> bool {
 }
 
 fn init() -> State {
-    let (settings, source) = settings::load();
+    let (mut settings, source) = settings::load();
+    // Fixture scenes are deterministic: the user's saved appearance must not
+    // leak into a headless render, so `--theme light|dark` drives the look
+    // through the System preference instead.
+    if fixture_enabled() {
+        settings.theme = theme::ThemePref::System;
+        settings.accent = 0;
+        settings.reduce_motion = false;
+    }
     let monitors = ordered_monitors();
     // Start the mode selector on the monitor's current mode when possible.
     let mode_idx = monitors
@@ -3288,23 +3296,11 @@ fn note_display_change(s: &mut State) -> bool {
 fn button(
     key: impl Into<String>,
     label: &str,
-    t: tok::Theme,
+    p: Paint<'_>,
     f: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    row()
-        .key(key.into())
-        .role("button")
-        .label(label.to_string())
-        .h(28.0)
-        .px(space::S3)
-        .center()
-        .radius(radius::MD)
-        .fill(t.card)
-        .border(1.0, t.card_border)
-        .hover(t.hover)
-        .press(t.press)
-        .on_press(f)
-        .child(text(label).font(type_::LABEL).color(t.text))
+    let key = key.into();
+    ui::controls::button(p, &key, label, ui::controls::ButtonKind::Secondary, f)
 }
 
 /// A staged pick (scale, in the dialog and on the Displays screen) counts
@@ -3325,25 +3321,64 @@ fn staged_for(staged: Option<u32>, staged_monitor: Option<&str>, monitor_id: &st
 /// the look itself.
 fn button_disabled(el: El, disabled: bool) -> El {
     if disabled {
-        el.disabled(true).layer_opacity(0.5)
+        el.disabled(true).opacity(0.35)
     } else {
         el
     }
 }
 
-/// One titled block: a header line with a rule, then the rows.
-fn section(key: &str, title: &str, t: &tok::Theme, rows: Vec<El>) -> El {
+/// One titled card of rows on the Spaceman rails: a level-2 section label
+/// above a raised card of rows, separated by hairlines.
+fn section(key: &str, title: &str, p: Paint<'_>, rows: Vec<El>) -> El {
+    ui::controls::section(p, &format!("section-{key}"), title, rows)
+}
+
+/// A card row holding arbitrary content (a preview, a list, a note) on the
+/// card's text rail.
+fn pad_row(child: El) -> El {
     col()
-        .key(format!("section-{key}"))
-        .gap(space::S2)
+        .w_full()
+        .px(ui::tokens::METRICS.row_px)
+        .py(8.0)
+        .child(child)
+}
+
+/// A card row holding one action (a button) at the text rail; `col()` would
+/// stretch the button to the card's width.
+fn action_row(child: El) -> El {
+    row()
+        .w_full()
+        .px(ui::tokens::METRICS.row_px)
+        .py(8.0)
+        .child(child)
+}
+
+/// A Picture row: the control's title and live value on the left, its slider
+/// and steppers at the trailing rail (a described `setting_row` with a custom
+/// value element).
+fn ddc_row(p: Paint<'_>, key: &str, title: &str, value: El, dec: El, slider: El, inc: El) -> El {
+    col()
+        .key(key)
+        .label(title)
+        .w_full()
+        .px(ui::tokens::METRICS.row_px)
+        .py(8.0)
+        .gap(6.0)
         .child(
             row()
-                .gap(space::S2)
+                .key("copy")
+                .gap(8.0)
                 .center_y()
-                .child(text(title).font(type_::LABEL).color(t.text_secondary))
-                .child(rune::rule(0.5, t.separator).grow(1.0)),
+                .child(
+                    text(title)
+                        .font(p.row_title())
+                        .color(p.text())
+                        .grow(1.0)
+                        .shrink(),
+                )
+                .child(value),
         )
-        .children(rows)
+        .child(row().gap(8.0).center_y().child(dec).child(slider).child(inc))
 }
 
 /// A row whose label sits in a fixed-width column, so controls line up down
@@ -3493,13 +3528,8 @@ fn nl_step(nl: &mut nightlight::NightLightSettings, key: &str, sign: i32) {
     }
 }
 
-fn field(label: &str, t: &tok::Theme, control: El) -> El {
-    row()
-        .w_full()
-        .gap(space::S2)
-        .center_y()
-        .child(text(label).w(104.0).font(type_::LABEL).color(t.text_secondary))
-        .child(col().grow(1.0).min_w(0.0).child(control))
+fn field(p: Paint<'_>, label: &str, control: El) -> El {
+    ui::controls::setting_row(p, &format!("field-{label}"), label, None, control)
 }
 
 /// An on/off switch: the whole row is the hit target, the track shows state.
@@ -3507,26 +3537,13 @@ fn toggle(
     key: &str,
     label: &str,
     on: bool,
-    t: tok::Theme,
+    _t: tok::Theme,
     k: &rune_kit::Kit,
     f: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    row()
-        .key(key)
-        .gap(space::S2)
-        .center_y()
-        // A long label wraps inside its column instead of running under the
-        // switch (measured: "Keep assigned apps on their displays" overlapped).
-        .child(text(label).w(104.0).wrap().font(type_::LABEL).color(t.text))
-        .child(
-            rune_kit::Switch::new(on)
-                // The visible label is the row's text; the switch keeps the
-                // name for assistive technology.
-                .label(label)
-                .hide_label()
-                .on_toggle_tx(f)
-                .build(k),
-        )
+    // Whole-row switch: the row presses and carries role="toggle", the kit
+    // Switch inside shows the state (the Spaceman toggle_row).
+    ui::controls::toggle_row(ui::paint::Paint::new(k), key, label, None, on, f)
 }
 
 /// Move `from` to `to` in place; false when `from` is out of range.
@@ -3569,6 +3586,9 @@ fn profile_audio_editor(
     k: &rune_kit::Kit,
     overlays: &mut Vec<El>,
 ) -> El {
+    let p = Paint::new(k);
+    let muted = p.muted();
+    let text_color = p.text();
     let items: Vec<rune_kit::SortableItem> = ids
         .iter()
         .enumerate()
@@ -3578,8 +3598,7 @@ fn profile_audio_editor(
             let remove_id = id.clone();
             let remove = button(
                 format!("profile-audio-remove-{i}"),
-                "remove",
-                t,
+                "remove", p,
                 move |s, _| {
                     if locked_by_confirm(s) {
                         return;
@@ -3607,10 +3626,10 @@ fn profile_audio_editor(
                     .child(handle.bind(
                         text("\u{283f}")
                             .font(type_::LABEL)
-                            .color(t.text_secondary)
+                            .color(muted)
                             .px(space::S1),
                     ))
-                    .child(text(label.clone()).font(type_::BODY).color(t.text).grow(1.0))
+                    .child(text(label.clone()).font(type_::BODY).color(text_color).grow(1.0))
                     .child(remove)
             })
         })
@@ -3681,7 +3700,7 @@ fn profile_audio_editor(
             .build(k, overlays)
     };
     let clear_name = name.to_string();
-    let clear = button("profile-audio-clear", "clear", t, move |s, _| {
+    let clear = button("profile-audio-clear", "clear", p, move |s, _| {
         if locked_by_confirm(s) {
             return;
         }
@@ -3701,7 +3720,7 @@ fn profile_audio_editor(
             text("Audio priority (top wins)")
                 .key("profile-audio-title")
                 .font(type_::LABEL)
-                .color(t.text_secondary),
+                .color(p.muted()),
         )
         .child(list)
         .child(
@@ -3814,7 +3833,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     refresh_selected_monitor(s);
                 })
                 .build(&k);
-            let settings = button(format!("mon-settings-{i}"), "Settings", t, move |s, _| {
+            let handle_color = p.muted();
+            let settings = button(format!("mon-settings-{i}"), "Settings", p, move |s, _| {
                 s.selected = i;
                 s.apply_msg.clear();
                 refresh_selected_monitor(s);
@@ -3823,7 +3843,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             rune_kit::SortableItem::with_handle(m.stable_id.clone(), label, move |handle| {
                 row().w_full().gap(space::S1).center_y()
                     .child(handle.bind(
-                        text("\u{283f}").font(type_::LABEL).color(t.text_secondary).px(space::S1),
+                        text("\u{283f}").font(type_::LABEL).color(handle_color).px(space::S1),
                     ))
                     .child(col().key("mon-row-label").grow(1.0).min_w(0.0).child(list_row))
                     .child(settings)
@@ -3880,27 +3900,29 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 );
             },
         ),
-        text(format!(
-            "{} shortcut(s){}",
-            shortcut_view.registrations().len(),
-            if conflicts.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " - {} conflict(s): {}",
-                    conflicts.len(),
-                    conflicts
-                        .iter()
-                        .map(|c| format!("{} on {}", c.actions.join(" + "), c.chord))
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                )
-            }
-        ))
-        .key("shortcuts-summary")
-        .font(type_::LABEL)
-        .color(if conflicts.is_empty() { t.text_secondary } else { t.text })
-        .wrap(),
+        pad_row(
+            text(format!(
+                "{} shortcut(s){}",
+                shortcut_view.registrations().len(),
+                if conflicts.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " - {} conflict(s): {}",
+                        conflicts.len(),
+                        conflicts
+                            .iter()
+                            .map(|c| format!("{} on {}", c.actions.join(" + "), c.chord))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    )
+                }
+            ))
+            .key("shortcuts-summary")
+            .font(type_::LABEL)
+            .color(if conflicts.is_empty() { p.muted() } else { p.text() })
+            .wrap(),
+        ),
     ];
     // One collapsible per group: Window/Displays open (they are the reserved
     // chords people actually use), Night light and Profiles closed until
@@ -3928,9 +3950,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         let conflict_here = conflicts
             .iter()
             .any(|c| c.actions.iter().any(|id| id == &action.id));
-        group_rows.entry(action.group).or_default().push(field(
+        group_rows.entry(action.group).or_default().push(field(p, 
             &change_label,
-            &t,
             row()
                 .gap(space::S2)
                 .center_y()
@@ -3983,8 +4004,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 )
                 .child(button(
                     format!("chord-reset-{i}"),
-                    "Reset",
-                    t,
+                    "Reset", p,
                     move |s, _| {
                         s.shortcuts.reset(&reset_name);
                         save_settings(s);
@@ -3999,12 +4019,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         (false, false) => "default · inactive",
                     })
                     .font(type_::LABEL)
-                    .color(t.text_secondary),
+                    .color(p.muted()),
                 )
                 .child(
                     text(if conflict_here { "conflict" } else { "" })
                         .font(type_::LABEL)
-                        .color(t.text),
+                        .color(p.text()),
                 ),
         ));
     }
@@ -4023,7 +4043,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             shortcuts::Group::Window | shortcuts::Group::Displays
         ));
         let count = rows.len();
-        chord_rows.push(
+        chord_rows.push(pad_row(
             rune_kit::Collapsible::new(format!("{} ({count})", group.label()), open)
                 .key(format!("shortcuts-group-{}", group.label()))
                 .arrow_always()
@@ -4036,7 +4056,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 })
                 .child(col().gap(space::S2).children(rows))
                 .build(&k),
-        );
+        ));
     }
 
     // Profiles: a selectable list on top, the selected one's actions and
@@ -4050,7 +4070,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             text("no saved profiles yet - arrange the displays, then save the setup below")
                 .key("profiles-empty")
                 .font(type_::LABEL)
-                .color(t.text_secondary)
+                .color(p.muted())
                 .wrap(),
         ]
     } else {
@@ -4068,26 +4088,25 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let profile_detail: Vec<El> = match s.profiles.get(profile_sel) {
         None => Vec::new(),
-        Some(p) => {
-            let name = p.name.clone();
-            let ignore = p.ignore_missing;
+        Some(prof) => {
+            let name = prof.name.clone();
+            let ignore = prof.ignore_missing;
             let apply_name = name.clone();
             let delete_name = name.clone();
             let ignore_name = name.clone();
             vec![
-                row()
-                    .key("profile-detail")
-                    .gap(space::S2)
+                ui::controls::row_frame("profile-detail", false)
+                    .gap(8.0)
                     .center_y()
                     .child(
                         text(name.clone())
                             .key("profile-name")
                             .font(type_::BODY)
-                            .color(t.text),
+                            .color(p.text()),
                     )
                     .child(rune::spacer())
                     .child(button_disabled(
-                        button("profile-apply", "Apply", t, move |s, tx| {
+                        button("profile-apply", "Apply", p, move |s, tx| {
                             if locked_by_confirm(s) {
                                 return;
                             }
@@ -4099,7 +4118,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         locked,
                     ))
                     .child(button_disabled(
-                        button("profile-delete", "Delete", t, move |s, _| {
+                        button("profile-delete", "Delete", p, move |s, _| {
                             if locked_by_confirm(s) {
                                 return;
                             }
@@ -4124,84 +4143,81 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         Err(e) => s.apply_msg = e,
                     }
                 }),
-                profile_audio_editor(
+                pad_row(profile_audio_editor(
                     &name,
-                    &p.audio,
+                    &prof.audio,
                     &s.audio_endpoints,
                     &s.profile_audio_sort,
                     &s.profile_audio_select,
                     t,
                     &k,
                     &mut overlays,
+                )),
+                pad_row(
+                    text(format!(
+                        "Shortcut: profile.{} - edit it in Shortcuts.",
+                        name
+                    ))
+                    .key("profile-shortcut-link")
+                    .font(type_::LABEL)
+                    .color(p.muted())
+                    .wrap(),
                 ),
-                text(format!(
-                    "Shortcut: profile.{} - edit it in Settings > Shortcuts.",
-                    name
-                ))
-                .key("profile-shortcut-link")
-                .font(type_::LABEL)
-                .color(t.text_secondary)
-                .wrap(),
             ]
         }
     };
-    let profile_rows: Vec<El> = vec![
-        col()
-            .key("profiles-panel")
-            .gap(space::S2)
+    let mut profile_rows: Vec<El> = Vec::new();
+    profile_rows.push(pad_row(
+        text(format!("{} saved", s.profiles.len()))
+            .key("profiles-count")
+            .font(p.description())
+            .color(p.muted()),
+    ));
+    profile_rows.extend(profile_list.into_iter().map(pad_row));
+    profile_rows.extend(profile_detail);
+    profile_rows.push(ui::controls::setting_row(
+        p,
+        "profile-save-row",
+        "New profile name",
+        None,
+        row()
+            .gap(8.0)
+            .center_y()
             .child(
-                text(format!(
-                    "{} saved",
-                    s.profiles.len()
-                ))
-                .key("profiles-count")
-                .font(type_::LABEL)
-                .color(t.text_secondary),
+                rune_kit::TextInput::new(&s.new_profile)
+                    .label("New profile name")
+                    .placeholder("new profile name")
+                    .on_edit(|s: &mut State| &mut s.new_profile)
+                    .build(&k),
             )
-            .children(profile_list)
-            .children(profile_detail)
-            .child(
-                row()
-                    .key("profile-save-row")
-                    .gap(space::S2)
-                    .center_y()
-                    .child(
-                        rune_kit::TextInput::new(&s.new_profile)
-                            .label("New profile name")
-                            .placeholder("new profile name")
-                            .on_edit(|s: &mut State| &mut s.new_profile)
-                            .build(&k),
-                    )
-                    .child(button("profile-save", "Save current setup", t, |s, _| {
-                        if locked_by_confirm(s) {
-                            return;
-                        }
-                        let name = s.new_profile.text.trim().to_string();
-                        if name.is_empty() {
-                            s.apply_msg = "type a profile name first".to_string();
-                            return;
-                        }
-                        match save_named_profile(&name) {
-                            Ok(()) => {
-                                s.new_profile = rune::TextEdit::new("");
-                                reload_profiles(s);
-                                s.apply_msg = format!("saved profile {name}");
-                            }
-                            Err(e) => s.apply_msg = e,
-                        }
-                    })),
-            )
-            .child(
-                text(match &s.confirm {
-                    // The countdown itself lives in the confirm toast.
-                    Some(c) => format!("keeping {}? see the countdown below", c.name),
-                    None => String::new(),
-                })
+            .child(button("profile-save", "Save current setup", p, |s, _| {
+                if locked_by_confirm(s) {
+                    return;
+                }
+                let name = s.new_profile.text.trim().to_string();
+                if name.is_empty() {
+                    s.apply_msg = "type a profile name first".to_string();
+                    return;
+                }
+                match save_named_profile(&name) {
+                    Ok(()) => {
+                        s.new_profile = rune::TextEdit::new("");
+                        reload_profiles(s);
+                        s.apply_msg = format!("saved profile {name}");
+                    }
+                    Err(e) => s.apply_msg = e,
+                }
+            })),
+    ));
+    // The countdown itself lives in the confirm toast.
+    if let Some(c) = &s.confirm {
+        profile_rows.push(pad_row(
+            text(format!("keeping {}? see the countdown below", c.name))
                 .key("profiles")
-                .font(type_::LABEL)
-                .color(t.text_secondary),
-            ),
-    ];
+                .font(p.description())
+                .color(p.muted()),
+        ));
+    }
 
     // Diagnostics: hidden unless asked for.
     let detail_rows: Vec<El> = if s.details_open {
@@ -4209,7 +4225,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             text(format!("mode: {}", s.mode))
                 .key("mode")
                 .font(type_::BODY)
-                .color(t.text_secondary)
+                .color(p.muted())
                 .wrap(),
             text(format!(
                 "display changes: {} (revealed without focus: {})",
@@ -4217,7 +4233,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             ))
             .key("changes")
             .font(type_::BODY)
-            .color(t.text_secondary)
+            .color(p.muted())
             .wrap(),
             text(format!(
                 "settings: source={} showUIOnMonitorChange={} shortcut={} autostart={} pinned={}",
@@ -4225,7 +4241,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             ))
             .key("settings")
             .font(type_::BODY)
-            .color(t.text_secondary)
+            .color(p.muted())
             .wrap(),
             text(if s.hotkey_status.is_empty() {
                 "hotkeys: off (fixture/headless) or none registered".to_string()
@@ -4234,7 +4250,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             })
             .key("hotkeys")
             .font(type_::BODY)
-            .color(t.text_secondary)
+            .color(p.muted())
             .wrap(),
         ]
     } else {
@@ -4255,31 +4271,29 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .build(&k);
     // Appearance: the preference drives both the content and the native
     // chrome; the accent row only tints the tokens we own.
-    let theme_row = row()
-        .key("theme-row")
-        .gap(space::S2)
-        .center_y()
-        .flex_wrap()
-        .child(text("Theme").font(type_::LABEL).color(t.text))
-        .child(
-            rune_kit::SegmentedControl::new(
-                &theme::APPEARANCES.map(theme::ThemePref::label),
-                Some(s.theme.index()),
-            )
-            .key("theme-seg")
-            .label("Theme")
-            .fit()
-            .on_pick(|s: &mut State, index: usize, tx: &mut Tx| {
-                s.theme = theme::ThemePref::from_index(index);
-                save_settings(s);
-                let scheme = s.theme.color_scheme_resolved(false, s.night_light.as_ref());
-                tx.set_color_scheme(scheme);
-                if let Some(window) = window_handle() {
-                    window.set_color_scheme(scheme);
-                }
-            })
-            .build(&k),
-        );
+    let theme_row = ui::controls::setting_row(
+        p,
+        "theme-row",
+        "Theme",
+        None,
+        rune_kit::SegmentedControl::new(
+            &theme::APPEARANCES.map(theme::ThemePref::label),
+            Some(s.theme.index()),
+        )
+        .key("theme-seg")
+        .label("Theme")
+        .fit()
+        .on_pick(|s: &mut State, index: usize, tx: &mut Tx| {
+            s.theme = theme::ThemePref::from_index(index);
+            save_settings(s);
+            let scheme = s.theme.color_scheme_resolved(false, s.night_light.as_ref());
+            tx.set_color_scheme(scheme);
+            if let Some(window) = window_handle() {
+                window.set_color_scheme(scheme);
+            }
+        })
+        .build(&k),
+    );
     let motion_row = toggle(
         "reduce-motion",
         "Reduce motion",
@@ -4291,13 +4305,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             save_settings(s);
         },
     );
-    let accent_row = row()
-        .key("accent-row")
+    let accent_row = ui::controls::row_frame("accent-row", false)
         .role("radiogroup")
         .label("Accent colour")
-        .gap(space::S2)
+        .gap(8.0)
         .center_y()
-        .child(text("Accent").font(type_::LABEL).color(t.text))
+        .child(text("Accent").font(p.row_title()).color(p.text()).grow(1.0))
         .children((0..theme::ACCENTS).map(|i| {
             el()
                 .key(format!("accent-{i}"))
@@ -4307,7 +4320,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .size(18.0, 18.0)
                 .radius(9.0)
                 .fill(tok::accent(i, dark))
-                .border(if i == s.accent { 2.0 } else { 0.0 }, t.text)
+                .border(if i == s.accent { 2.0 } else { 0.0 }, p.text())
                 .focusable(true)
                 .on_press(move |s: &mut State, _tx: &mut Tx| {
                     s.accent = i;
@@ -4353,10 +4366,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .justify_center()
                     .gap(2.0)
                     .radius(3.0)
-                    .fill(if active { t.indicator } else { t.card })
-                    .border(if active { 1.5 } else { 1.0 }, t.card_border)
-                    .hover(t.hover)
-                    .press(t.press)
+                    .fill(if active { p.k.c.layer_03 } else { p.k.c.bg_base })
+                    .border(
+                        if active { 1.5 } else { p.hair },
+                        if active { p.k.c.border_strong } else { p.k.c.border_weak },
+                    )
+                    .hover(p.k.c.hover)
+                    .press(p.k.c.pressed)
                     .focusable(true)
                     .on_press({
                         let i = i;
@@ -4491,13 +4507,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .child(
                         text(if m.primary { format!("{}*", i + 1) } else { format!("{}", i + 1) })
                             .font(type_::LABEL)
-                            .color(if active { t.text } else { t.text_secondary }),
+                            .color(if active { p.text() } else { p.muted() }),
                     )
                     .child(
                         text(m.id.clone())
                             .key(format!("arrange-mon-{i}-id"))
                             .font(type_::LABEL)
-                            .color(if active { t.text } else { t.text_secondary })
+                            .color(if active { p.text() } else { p.muted() })
                             .wrap(),
                     ),
             );
@@ -4507,7 +4523,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 text("no monitor geometry")
                     .key("arrange-empty")
                     .font(type_::LABEL)
-                    .color(t.text_secondary),
+                    .color(p.muted()),
             );
         }
         col()
@@ -4523,9 +4539,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     // the container to the canvas is what keeps the aspect
                     // ratio honest.
                     .size(ARR_CANVAS_W, ARR_CANVAS_H)
-                    .radius(radius::MD)
-                    .fill(t.bg)
-                    .border(1.0, t.separator)
+                    .radius(p.k.radius.md)
+                    .fill(p.k.c.layer_01)
+                    .border(p.hair, p.k.c.border_muted)
                     .children(kids),
             )
             .child(
@@ -4533,8 +4549,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .key("arrangement-actions")
                     .gap(space::S2)
                     .center_y()
-                    .child(button("arrange-save", "Save layout", t, |s, _| save_arrangement(s)))
-                    .child(button("arrange-discard", "Discard", t, |s, _| {
+                    .child(button("arrange-save", "Save layout", p, |s, _| save_arrangement(s)))
+                    .child(button("arrange-discard", "Discard", p, |s, _| {
                         if s.confirm.is_some() {
                             s.arrange_msg =
                                 "a profile change is waiting: keep or revert it first".to_string();
@@ -4550,7 +4566,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         })
                         .key("arrange-msg")
                         .font(type_::LABEL)
-                        .color(t.text_secondary)
+                        .color(p.muted())
                         .role("status")
                         .live_region(rune::LiveRegion::Polite)
                         .wrap(),
@@ -4567,7 +4583,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             text("Detached displays")
                 .key("detached-title")
                 .font(type_::LABEL)
-                .color(t.text_secondary),
+                .color(p.muted()),
         ];
         for (i, k) in s.detached.iter().enumerate() {
             let sid = k.stable_id.clone();
@@ -4581,29 +4597,45 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         text(label)
                             .key(format!("detached-name-{i}"))
                             .font(type_::BODY)
-                            .color(t.text)
+                            .color(p.text())
                             .grow(1.0),
                     )
-                    .child(button(format!("attach-{i}"), "Attach", t, move |s, _| {
+                    .child(button(format!("attach-{i}"), "Attach", p, move |s, _| {
                         set_monitor_enabled(s, &sid, true)
                     })),
             );
         }
         col().key("detached-panel").gap(space::S1).children(rows)
     };
-    let displays_section = section(
-        "displays",
-        "Displays",
-        &t,
-        vec![arrangement_preview, display_list, detached_panel],
-    );
+    // Arrangement on its own card, the monitor list (and any detached
+    // displays, with the way back) on a second one.
+    let displays_section = col()
+        .key("displays-sections")
+        .gap(ui::tokens::METRICS.section_gap)
+        .child(ui::controls::section_with(
+            p,
+            "section-arrangement",
+            "Arrangement",
+            ui::controls::quiet_button(p, "sim-displaychange", "Simulate display change", |s: &mut State, _| {
+                // Same bookkeeping as the watcher path. No show() here: this
+                // button already holds focus by being clicked.
+                note_display_change(s);
+            }),
+            vec![pad_row(arrangement_preview)],
+        ))
+        .child(section(
+            "monitors",
+            "Monitors",
+            p,
+            std::iter::once(pad_row(display_list))
+                .chain((!s.detached.is_empty()).then(|| pad_row(detached_panel)))
+                .collect(),
+        ));
     let mode_section = section(
             "mode",
-            "Mode",
-            &t,
+            "Mode", p,
             vec![
-                row()
-                    .key("mode-row")
+                ui::controls::row_frame("mode-row", false)
                     .gap(space::S2)
                     .center_y()
                     .flex_wrap()
@@ -4626,9 +4658,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             })
                             .build(&k, &mut overlays)
                     })
-                    .child(button("apply-mode", "Apply", t, |s, _| apply_selected_mode(s)))
+                    .child(button("apply-mode", "Apply", p, |s, _| apply_selected_mode(s)))
                     // HDR can blank the screen on some panels: ask in a dialog.
-                    .child(button("toggle-hdr", "HDR", t, |s, _| {
+                    .child(button("toggle-hdr", "HDR", p, |s, _| {
                         if locked_by_confirm(s) {
                             return;
                         }
@@ -4641,7 +4673,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .child(
                         // Already primary: nothing to switch to.
                         button_disabled(
-                            button("make-primary", "Make primary", t, |s, _| {
+                            button("make-primary", "Make primary", p, |s, _| {
                                 make_selected_primary(s)
                             }),
                             locked || s.monitors.get(s.selected).map(|m| m.primary).unwrap_or(true),
@@ -4651,7 +4683,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     // bring it back from the detached list below the monitors.
                     // The last attached display cannot be detached.
                     .child(button_disabled(
-                        button("detach", "Detach", t, |s, _| {
+                        button("detach", "Detach", p, |s, _| {
                             if locked_by_confirm(s) {
                                 return;
                             }
@@ -4663,15 +4695,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     )),
             ]
             .into_iter()
-            .chain([text(s.apply_msg.clone())
-                .key("apply-msg")
-                .font(type_::LABEL)
-                .color(t.text_secondary)
-                // Announced when it changes: it is the only feedback for
-                // many actions (errors included).
-                .role("status")
-                .live_region(rune::LiveRegion::Polite)
-                .wrap()])
+            .chain([pad_row(
+                text(s.apply_msg.clone())
+                    .key("apply-msg")
+                    .font(type_::LABEL)
+                    .color(p.muted())
+                    // Announced when it changes: it is the only feedback for
+                    // many actions (errors included).
+                    .role("status")
+                    .live_region(rune::LiveRegion::Polite)
+                    .wrap(),
+            )])
             .collect(),
         );
     // Scale: what the selected monitor currently runs at, a dropdown of the
@@ -4696,11 +4730,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .unwrap_or_else(|| "no scale reported".into());
         section(
             "scale",
-            "Scale",
-            &t,
+            "Scale", p,
             vec![
-                row()
-                    .key("scale-row")
+                ui::controls::row_frame("scale-row", false)
                     .gap(space::S2)
                     .center_y()
                     .child(
@@ -4717,12 +4749,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             })
                             .build(&k, &mut overlays),
                     )
-                    .child(button("apply-scale", "Apply", t, |s, _| apply_main_scale(s)))
+                    .child(button("apply-scale", "Apply", p, |s, _| apply_main_scale(s)))
                     .child(
                         text(live_txt)
                             .key("scale-now")
                             .font(type_::LABEL)
-                            .color(t.text_secondary),
+                            .color(p.muted()),
                     ),
             ],
         )
@@ -4730,122 +4762,101 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // A monitor with none of the three controls gets one explanation instead
     // of three bare sliders.
     let no_ddc = s.brightness.is_none() && s.contrast.is_none() && s.volume.is_none();
-    let picture_section = section(
-            "picture",
-            "Picture (DDC/CI)",
-            &t,
-            vec![
-                s.controls_loading
-                    .then(|| {
-                        text("Reading monitor controls...")
-                            .key("controls-loading")
-                            .font(type_::LABEL)
-                            .color(t.text_secondary)
-                    })
-                    .unwrap_or_else(|| el().h(0.0)),
-                (no_ddc && !s.controls_loading)
-                    .then(|| {
-                        rune_kit::Callout::warning()
-                            .title("No DDC/CI controls")
-                            .description(
-                                "This monitor reports none of brightness, contrast or volume. \
-                                 Some panels need DDC/CI enabled in their own menu.",
-                            )
-                            .build(&k)
-                    })
-                    .unwrap_or_else(|| el().h(0.0)),
-                field(
-                    "brightness",
-                    &t,
-                    row()
-                        .gap(space::S2)
-                        .child(
-                            // RollingText: a changed number rolls to its new value.
-                            rune_kit::RollingText::new(
-                                "brightness",
-                                match s.brightness {
-                                    Some(b) => format!("{b}%"),
-                                    None => "no DDC control".to_string(),
-                                },
-                            )
-                            .font(type_::BODY)
-                            .color(t.text_secondary)
-                            .reduced_motion(s.reduce_motion)
-                            .build(&k),
-                        )
-                        .child(button("brightness-dec", "-10", t, |s, _| adjust_brightness(s, -10)))
-                        .child(slider("brightness", Knob::Brightness, shown(Knob::Brightness, s.brightness), 100, &k))
-                        .child(button("brightness-inc", "+10", t, |s, _| adjust_brightness(s, 10))),
-                ),
-                field(
-                    "contrast",
-                    &t,
-                    row()
-                        .gap(space::S2)
-                        .child(
-                            rune_kit::RollingText::new(
-                                "contrast",
-                                match s.contrast {
-                                    Some(c) => format!("{c}%"),
-                                    None => "no DDC control".to_string(),
-                                },
-                            )
-                            .font(type_::BODY)
-                            .color(t.text_secondary)
-                            .reduced_motion(s.reduce_motion)
-                            .build(&k),
-                        )
-                        .child(button("contrast-dec", "-10", t, |s, _| adjust_contrast(s, -10)))
-                        .child(slider("contrast", Knob::Contrast, shown(Knob::Contrast, s.contrast), 100, &k))
-                        .child(button("contrast-inc", "+10", t, |s, _| adjust_contrast(s, 10))),
-                ),
-                field(
-                    "volume",
-                    &t,
-                    row()
-                        .gap(space::S2)
-                        .child(
-                            rune_kit::RollingText::new(
-                                "volume",
-                                match s.volume {
-                                    Some((cur, max)) => {
-                                        format!("{}%", display_core::vcp_percent(cur, max))
-                                    }
-                                    None => "no DDC control".to_string(),
-                                },
-                            )
-                            .font(type_::BODY)
-                            .color(t.text_secondary)
-                            .reduced_motion(s.reduce_motion)
-                            .build(&k),
-                        )
-                        .child(button("volume-dec", "-10", t, |s, _| adjust_volume(s, -10)))
-                        .child(slider(
-                            "volume",
-                            Knob::Volume,
-                            shown(Knob::Volume, s.volume.map(|(c, m)| display_core::vcp_percent(c, m))),
-                            100,
-                            &k,
-                        ))
-                        .child(button("volume-inc", "+10", t, |s, _| adjust_volume(s, 10))),
-                ),
-                // Read-only here: an input switch can blank the screen, so those
-                // writes stay behind the stdin confirmation (`vcp <code> <raw> now`).
-                text(format!(
-                    "input: {}  color temp: {}  power: {}",
-                    s.input_src.map(|(c, _)| format!("0x{c:02x}")).unwrap_or_else(|| "n/a".into()),
-                    s.color_temp.map(|(c, _)| format!("0x{c:02x}")).unwrap_or_else(|| "n/a".into()),
-                    s.power_state.map(|(c, _)| format!("0x{c:02x}")).unwrap_or_else(|| "n/a".into()),
-                ))
-                .key("vcp-readouts")
-                .font(type_::BODY)
-                .color(t.text_secondary)
-                .wrap(),
-            ],
-        );
+    let picture_section = {
+        let mut rows: Vec<El> = Vec::new();
+        if s.controls_loading {
+            rows.push(pad_row(
+                text("Reading monitor controls...")
+                    .key("controls-loading")
+                    .font(type_::LABEL)
+                    .color(p.muted()),
+            ));
+        } else if no_ddc {
+            rows.push(pad_row(
+                rune_kit::Callout::warning()
+                    .title("No DDC/CI controls")
+                    .description(
+                        "This monitor reports none of brightness, contrast or volume. \
+                         Some panels need DDC/CI enabled in their own menu.",
+                    )
+                    .build(&k),
+            ));
+        }
+        // RollingText: a changed number rolls to its new value. The value sits
+        // under the row's title, the slider and its steppers at the trailing
+        // rail.
+        let value = |key: &str, text: String| {
+            rune_kit::RollingText::new(key, text)
+                .font(type_::LABEL)
+                .color(p.muted())
+                .reduced_motion(s.reduce_motion)
+                .build(&k)
+        };
+        rows.push(ddc_row(
+            p,
+            "brightness",
+            "Brightness",
+            value(
+                "brightness",
+                match s.brightness {
+                    Some(b) => format!("{b}%"),
+                    None => "No DDC control".to_string(),
+                },
+            ),
+            button("brightness-dec", "-10", p, |s, _| adjust_brightness(s, -10)),
+            slider("brightness", Knob::Brightness, shown(Knob::Brightness, s.brightness), 100, &k),
+            button("brightness-inc", "+10", p, |s, _| adjust_brightness(s, 10)),
+        ));
+        rows.push(ddc_row(
+            p,
+            "contrast",
+            "Contrast",
+            value(
+                "contrast",
+                match s.contrast {
+                    Some(c) => format!("{c}%"),
+                    None => "No DDC control".to_string(),
+                },
+            ),
+            button("contrast-dec", "-10", p, |s, _| adjust_contrast(s, -10)),
+            slider("contrast", Knob::Contrast, shown(Knob::Contrast, s.contrast), 100, &k),
+            button("contrast-inc", "+10", p, |s, _| adjust_contrast(s, 10)),
+        ));
+        rows.push(ddc_row(
+            p,
+            "volume",
+            "Volume",
+            value(
+                "volume",
+                match s.volume {
+                    Some((cur, max)) => format!("{}%", display_core::vcp_percent(cur, max)),
+                    None => "No DDC control".to_string(),
+                },
+            ),
+            button("volume-dec", "-10", p, |s, _| adjust_volume(s, -10)),
+            slider("volume", Knob::Volume, shown(Knob::Volume, s.volume.map(|(c, m)| display_core::vcp_percent(c, m))), 100, &k),
+            button("volume-inc", "+10", p, |s, _| adjust_volume(s, 10)),
+        ));
+        // Read-only here: an input switch can blank the screen, so those
+        // writes stay behind the stdin confirmation (`vcp <code> <raw> now`).
+        rows.push(pad_row(
+            text(format!(
+                "input: {}  color temp: {}  power: {}",
+                s.input_src.map(|(c, _)| format!("0x{c:02x}")).unwrap_or_else(|| "n/a".into()),
+                s.color_temp.map(|(c, _)| format!("0x{c:02x}")).unwrap_or_else(|| "n/a".into()),
+                s.power_state.map(|(c, _)| format!("0x{c:02x}")).unwrap_or_else(|| "n/a".into()),
+            ))
+            .key("vcp-readouts")
+            .font(type_::LABEL)
+            .color(p.muted())
+            .wrap(),
+        ));
+        section("picture", "Picture (DDC/CI)", p, rows)
+    };
     // Every playback endpoint, in the user's preference order: drag (or
     // keyboard reorder) on the grip persists it, pressing a row switches to it.
     let audio_default = s.audio_default.clone();
+    let audio_muted = p.muted();
     let audio_items: Vec<rune_kit::SortableItem> = ordered_audio_endpoints()
         .into_iter()
         .enumerate()
@@ -4880,7 +4891,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             rune_kit::SortableItem::with_handle(endpoint.id, label, move |handle| {
                 row().gap(space::S1).center_y()
                     .child(handle.bind(
-                        text("\u{283f}").font(type_::LABEL).color(t.text_secondary).px(space::S1),
+                        text("\u{283f}").font(type_::LABEL).color(audio_muted).px(space::S1),
                     ))
                     .child(list_row)
             })
@@ -4913,38 +4924,38 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let nightlight_section = match nl {
         None => section(
             "nightlight",
-            "Night light",
-            &t,
+            "Night light", p,
             vec![
-                text("Gamma colour-temperature filter with a day/night schedule. Not set up yet.")
-                    .key("nightlight-none")
-                    .font(type_::LABEL)
-                    .color(t.text_secondary)
-                    .wrap(),
-                button("nightlight-init", "Enable night light", t, |s, _| {
+                pad_row(
+                    text("Gamma colour-temperature filter with a day/night schedule. Not set up yet.")
+                        .key("nightlight-none")
+                        .font(p.description())
+                        .color(p.muted())
+                        .wrap(),
+                ),
+                action_row(button("nightlight-init", "Enable night light", p, |s, _| {
                     let mut d = nightlight::NightLightSettings::default();
                     d.enabled = true;
                     nl_save(s, d);
-                }),
+                })),
             ],
         ),
         Some(nl) => {
             let step = |key: &'static str, label: &'static str, shown: String, dec: &'static str, inc: &'static str| {
-                field(
+                field(p, 
                     label,
-                    &t,
                     row()
                         .gap(space::S2)
                         .center_y()
-                        .child(button(format!("nightlight-{key}-dec"), dec, t, move |s, _| {
+                        .child(button(format!("nightlight-{key}-dec"), dec, p, move |s, _| {
                             if key == "day-time" || key == "night-time" {
                                 nl_step_manual(s, key, -1)
                             } else {
                                 nl_update(s, |nl| nl_step(nl, key, -1))
                             }
                         }))
-                        .child(text(shown).key(format!("nightlight-{key}")).font(type_::BODY).color(t.text))
-                        .child(button(format!("nightlight-{key}-inc"), inc, t, move |s, _| {
+                        .child(text(shown).key(format!("nightlight-{key}")).font(type_::BODY).color(p.text()))
+                        .child(button(format!("nightlight-{key}-inc"), inc, p, move |s, _| {
                             if key == "day-time" || key == "night-time" {
                                 nl_step_manual(s, key, 1)
                             } else {
@@ -4956,27 +4967,25 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             // The time rows are the manual schedule's editor: they show the
             // remembered pair even while Location is active, and a step
             // selects Manual so the edit always applies.
-            let mode_row = field(
-                "schedule",
-                &t,
+            let mode_row = field(p, 
+                "Schedule",
                 row()
                     .gap(space::S2)
-                    .child(button("nightlight-sched-manual", "Manual", t, |s, _| {
+                    .child(button("nightlight-sched-manual", "Manual", p, |s, _| {
                         nl_apply_manual_text(s)
                     }))
-                    .child(button("nightlight-sched-location", "Location", t, |s, _| {
+                    .child(button("nightlight-sched-location", "Location", p, |s, _| {
                         nl_apply_location_text(s)
                     })),
             );
-            let mode_bits = field(
-                "brightness",
-                &t,
+            let mode_bits = field(p, 
+                "Brightness mode",
                 row()
                     .gap(space::S2)
-                    .child(button("nightlight-mode-gamma", "Gamma %", t, |s, _| {
+                    .child(button("nightlight-mode-gamma", "Gamma %", p, |s, _| {
                         nl_update(s, |nl| nl.brightness_mode = nightlight::BrightnessMode::Gamma)
                     }))
-                    .child(button("nightlight-mode-nits", "Perceptual %", t, |s, _| {
+                    .child(button("nightlight-mode-nits", "Perceptual %", p, |s, _| {
                         nl_update(s, |nl| nl.brightness_mode = nightlight::BrightnessMode::Nits)
                     })),
             );
@@ -4985,19 +4994,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .iter()
                 .enumerate()
                 .map(|(i, name)| {
-                    row()
-                        .gap(space::S2)
+                    ui::controls::row_frame(&format!("nightlight-whitelist-{i}"), false)
+                        .gap(8.0)
                         .center_y()
                         .child(
                             text(name.clone())
                                 .font(type_::BODY)
-                                .color(t.text)
+                                .color(p.text())
                                 .grow(1.0),
                         )
                         .child(button(
                             format!("nightlight-whitelist-remove-{i}"),
-                            "×",
-                            t,
+                            "×", p,
                             move |s, _| nl_remove_whitelist(s, i),
                         ))
                 })
@@ -5013,27 +5021,28 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .unwrap_or_else(|| "-".into());
             let theme_follows = s.theme == theme::ThemePref::Schedule;
             let theme_link = if theme_follows {
-                text(format!(
-                    "Theme: Schedule · next flip {next_flip} · now {phase_label}"
-                ))
-                .key("nightlight-theme-link")
-                .font(type_::LABEL)
-                .color(t.text_secondary)
-                .wrap()
-            } else {
-                row()
+                pad_row(
+                    text(format!(
+                        "Theme: Schedule · next flip {next_flip} · now {phase_label}"
+                    ))
                     .key("nightlight-theme-link")
-                    .gap(space::S2)
+                    .font(p.description())
+                    .color(p.muted())
+                    .wrap(),
+                )
+            } else {
+                ui::controls::row_frame("nightlight-theme-link", false)
+                    .gap(8.0)
                     .center_y()
                     .child(
                         text("Theme: not following this schedule")
-                            .font(type_::LABEL)
-                            .color(t.text_secondary),
+                            .font(p.description())
+                            .color(p.muted())
+                            .grow(1.0),
                     )
                     .child(button(
                         "nightlight-follow-theme",
-                        "Follow this schedule",
-                        t,
+                        "Follow this schedule", p,
                         |s, tx| {
                             s.theme = theme::ThemePref::Schedule;
                             s.theme_resolved_dark = None;
@@ -5046,18 +5055,19 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             let status = nightlight::status_lines().join("\n");
             section(
                 "nightlight",
-                "Night light",
-                &t,
+                "Night light", p,
                 vec![
                     toggle("nightlight-enabled", "Enable", nl.enabled, t, &k, |s, _| {
                         nl_update(s, |nl| nl.enabled = !nl.enabled)
                     }),
                     mode_bits,
-                    text("Hotkeys: edit nightlight.* in Settings > Shortcuts.")
-                        .key("nightlight-shortcut-link")
-                        .font(type_::LABEL)
-                        .color(t.text_secondary)
-                        .wrap(),
+                    pad_row(
+                        text("Hotkeys: edit nightlight.* in Shortcuts.")
+                            .key("nightlight-shortcut-link")
+                            .font(p.description())
+                            .color(p.muted())
+                            .wrap(),
+                    ),
                     step("day-k", "Day temp", format!("{} K", nl.day_temperature_k), "-", "+"),
                     step("night-k", "Night temp", format!("{} K", nl.night_temperature_k), "-", "+"),
                     step("day-pct", "Day bright", format!("{}%", nl.day_brightness), "-", "+"),
@@ -5066,9 +5076,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     step("offset", "Offset", format!("{} min", nl.transition_offset_minutes), "-15", "+15"),
                     mode_row,
                     theme_link,
-                    field(
+                    field(p, 
                         "Location",
-                        &t,
                         row()
                             .gap(space::S2)
                             .child(
@@ -5085,13 +5094,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                     .width(Some(90.0))
                                     .build(&k),
                             )
-                            .child(button("nightlight-location-apply", "Apply", t, |s, _| {
+                            .child(button("nightlight-location-apply", "Apply", p, |s, _| {
                                 nl_apply_location_text(s)
                             })),
                     ),
-                    field(
+                    field(p, 
                         "Light from",
-                        &t,
                         row()
                             .gap(space::S2)
                             .child(
@@ -5101,13 +5109,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                     .width(Some(90.0))
                                     .build(&k),
                             )
-                            .child(button("nightlight-day-time-apply", "Apply", t, |s, _| {
+                            .child(button("nightlight-day-time-apply", "Apply", p, |s, _| {
                                 nl_apply_manual_text(s)
                             })),
                     ),
-                    field(
+                    field(p, 
                         "Dark from",
-                        &t,
                         row()
                             .gap(space::S2)
                             .child(
@@ -5117,21 +5124,22 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                     .width(Some(90.0))
                                     .build(&k),
                             )
-                            .child(button("nightlight-night-time-apply", "Apply", t, |s, _| {
+                            .child(button("nightlight-night-time-apply", "Apply", p, |s, _| {
                                 nl_apply_manual_text(s)
                             })),
                     ),
-                    text(format!(
-                        "Theme flips at the midpoint of the {}-minute transition unless changed in Appearance.",
-                        nl.transition_minutes
-                    ))
-                    .key("nightlight-flip-note")
-                    .font(type_::LABEL)
-                    .color(t.text_secondary)
-                    .wrap(),
-                    row()
-                        .key("nightlight-offsets")
-                        .gap(space::S2)
+                    pad_row(
+                        text(format!(
+                            "Theme flips at the midpoint of the {}-minute transition unless changed in Appearance.",
+                            nl.transition_minutes
+                        ))
+                        .key("nightlight-flip-note")
+                        .font(p.description())
+                        .color(p.muted())
+                        .wrap(),
+                    ),
+                    ui::controls::row_frame("nightlight-offsets", false)
+                        .gap(8.0)
                         .center_y()
                         .child(
                             text(format!(
@@ -5140,12 +5148,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 nightlight::offsets().brightness
                             ))
                             .font(type_::LABEL)
-                            .color(t.text_secondary),
+                            .color(p.muted()),
                         )
                         .child(button(
                             "nightlight-reset-offsets",
-                            "Reset offset",
-                            t,
+                            "Reset offset", p,
                             |s, _| {
                                 nightlight::reset_offsets();
                                 s.apply_msg = "night light offsets reset".into();
@@ -5158,9 +5165,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         nl_update(s, |nl| nl.fullscreen_pause = !nl.fullscreen_pause)
                     }),
                     step("poll", "Poll", format!("{} ms", nl.gamma_poll_ms), "-500", "+500"),
-                    field(
-                        "whitelist",
-                        &t,
+                    field(p, 
+                        "Add app",
                         row()
                             .gap(space::S2)
                             .child(
@@ -5170,7 +5176,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                     .width(Some(180.0))
                                     .build(&k),
                             )
-                            .child(button("nightlight-whitelist-add", "Add", t, |s, _| {
+                            .child(button("nightlight-whitelist-add", "Add", p, |s, _| {
                                 nl_add_whitelist(s)
                             })),
                     ),
@@ -5180,8 +5186,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(
                 text(status)
                     .key("nightlight-status")
-                    .font(type_::LABEL)
-                    .color(t.text_secondary)
+                    .font(p.description())
+                    .color(p.muted())
                     .role("status")
                     .live_region(rune::LiveRegion::Polite)
                     .wrap(),
@@ -5191,24 +5197,22 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     let audio_section = section(
             "audio",
-            "Audio",
-            &t,
+            "Audio", p,
             vec![
-                field(
-                    "output",
-                    &t,
+                field(p, 
+                    "Default output",
                     text(match &s.audio_default {
                         Some(id) => endpoint_name(&s.audio_endpoints, id),
                         None => "unknown".to_string(),
                     })
                     .key("audio")
                     .font(type_::BODY)
-                    .color(t.text_secondary),
+                    .color(p.muted()),
                 ),
-                audio_list,
+                pad_row(audio_list),
             ],
         );
-    let profiles_section = section("profiles", "Profiles", &t, profile_rows);
+    let profiles_section = section("profiles", "Profiles", p, profile_rows);
     // Per-app display assignment block, under Settings.
     let app_display_section = {
         let ad = s.app_display.clone().unwrap_or_default();
@@ -5222,22 +5226,21 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 } else {
                     r.monitor_name.clone()
                 };
-                row()
-                    .key(format!("assign-rule-{i}"))
-                    .gap(space::S2)
+                ui::controls::row_frame(&format!("assign-rule-{i}"), false)
+                    .gap(8.0)
                     .center_y()
                     .child(
                         text(format!("{}{}", r.exe, if r.title_contains.is_empty() { String::new() } else { format!(" [{}]", r.title_contains) }))
                             .key(format!("assign-rule-{i}-name"))
                             .font(type_::BODY)
-                            .color(t.text)
+                            .color(p.text())
                             .wrap()
                             .grow(1.0)
                             .min_w(0.0),
                     )
-                    .child(text(name).key(format!("assign-rule-{i}-mon")).font(type_::LABEL).color(t.text_secondary))
-                    .child(text(r.placement.clone()).key(format!("assign-rule-{i}-place")).font(type_::LABEL).color(t.text_secondary))
-                    .child(button(format!("assign-rule-{i}-remove"), "Remove", t, move |s, _| {
+                    .child(text(name).key(format!("assign-rule-{i}-mon")).font(type_::LABEL).color(p.muted()))
+                    .child(text(r.placement.clone()).key(format!("assign-rule-{i}-place")).font(type_::LABEL).color(p.muted()))
+                    .child(button(format!("assign-rule-{i}-remove"), "Remove", p, move |s, _| {
                         let mut st = settings::load().0;
                         let mut ad = st.app_display.take().unwrap_or_default();
                         if i < ad.rules.len() {
@@ -5276,8 +5279,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .collect();
         section(
             "app-display",
-            "Per-app displays",
-            &t,
+            "Per-app displays", p,
             vec![
                 toggle("app-display-enabled", "Keep assigned apps on their displays", ad.enabled, t, &k, |s, _| {
                     let mut st = settings::load().0;
@@ -5287,14 +5289,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     let _ = settings::save(&st);
                     s.app_display = settings::load().0.app_display;
                 }),
-                text("Windows has no native app-to-monitor assignment; Sudare moves the window when the app opens.")
-                    .key("app-display-note")
-                    .font(type_::LABEL)
-                    .color(t.text_secondary)
-                    .wrap(),
-                field(
-                    "assign-add",
-                    &t,
+                pad_row(
+                    text("Windows has no native app-to-monitor assignment; Sudare moves the window when the app opens.")
+                        .key("app-display-note")
+                        .font(p.description())
+                        .color(p.muted())
+                        .wrap(),
+                ),
+                field(p, 
+                    "Assign from window",
                     rune_kit::Select::new("assign-add-select", &picker_options)
                         .placeholder("add a rule from a window...")
                         .width(280.0)
@@ -5325,25 +5328,26 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         })
                         .build(&k, &mut overlays),
                 ),
-                field(
-                    "assign-monitors",
-                    &t,
+                field(p, 
+                    "Monitors",
                     text(if mon_options.is_empty() { "no monitors".into() } else { mon_options.join(", ") })
                         .key("assign-monitors")
                         .font(type_::BODY)
-                        .color(t.text_secondary)
+                        .color(p.muted())
                         .wrap(),
                 ),
             ]
             .into_iter()
             .chain(rule_rows)
-            .chain([text(s.border_msg.clone())
-                .key("assign-msg")
-                .font(type_::LABEL)
-                .color(t.text_secondary)
-                .role("status")
-                .live_region(rune::LiveRegion::Polite)
-                .wrap()])
+            .chain([pad_row(
+                text(s.border_msg.clone())
+                    .key("assign-msg")
+                    .font(p.description())
+                    .color(p.muted())
+                    .role("status")
+                    .live_region(rune::LiveRegion::Polite)
+                    .wrap(),
+            )])
             .collect(),
         )
     };
@@ -5357,8 +5361,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         let taskbar_now = s.dc_live_taskbar.unwrap_or(dc.taskbar_autohide);
         section(
             "desktop-chrome",
-            "Desktop",
-            &t,
+            "Desktop", p,
             vec![
                 toggle(
                     "dc-doubleclick",
@@ -5423,14 +5426,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         }
                     },
                 ),
-                button(
+                action_row(button(
                     "dc-both",
                     if icons_hidden && taskbar_now {
                         "Show icons + restore taskbar"
                     } else {
                         "Hide icons + auto-hide taskbar"
-                    },
-                    t,
+                    }, p,
                     move |s, _| {
                         // Flip the pair from the state the button label shows.
                         let want = !(icons_hidden && taskbar_now);
@@ -5471,42 +5473,46 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             Err(e) => s.dc_msg = format!("icons: {e}"),
                         }
                     },
+                )),
+                pad_row(
+                    text(format!(
+                        "Desktop icons: {}",
+                        if icons_hidden { "hidden" } else { "shown" }
+                    ))
+                    .key("dc-icons-state")
+                    .font(p.description())
+                    .color(p.muted()),
                 ),
-                text(format!(
-                    "desktop icons: {}",
-                    if icons_hidden { "hidden" } else { "shown" }
-                ))
-                .key("dc-icons-state")
-                .font(type_::LABEL)
-                .color(t.text_secondary),
-                text(format!(
-                    "taskbar: {}",
-                    if taskbar_now { "auto-hide" } else { "always visible" }
-                ))
-                .key("dc-taskbar-state")
-                .font(type_::LABEL)
-                .color(t.text_secondary),
-                text(s.dc_msg.clone())
-                    .key("dc-msg")
-                    .font(type_::LABEL)
-                    .color(t.text_secondary)
-                    .role("status")
-                    .live_region(rune::LiveRegion::Polite)
-                    .wrap(),
-            ],
-        )
-    };
-    let hotkeys_section = 
-            section("hotkeys", "Hotkeys", &t, chord_rows)
-                .child(
-                    text(s.hotkey_msg.clone())
-                        .key("hotkey-msg")
-                        .font(type_::LABEL)
-                        .color(t.text_secondary)
+                pad_row(
+                    text(format!(
+                        "Taskbar: {}",
+                        if taskbar_now { "auto-hide" } else { "always visible" }
+                    ))
+                    .key("dc-taskbar-state")
+                    .font(p.description())
+                    .color(p.muted()),
+                ),
+                pad_row(
+                    text(s.dc_msg.clone())
+                        .key("dc-msg")
+                        .font(p.description())
+                        .color(p.muted())
                         .role("status")
                         .live_region(rune::LiveRegion::Polite)
                         .wrap(),
-                );
+                ),
+            ],
+        )
+    };
+    let hotkeys_section = section("shortcuts", "Shortcuts", p, chord_rows).child(
+        text(s.hotkey_msg.clone())
+            .key("hotkey-msg")
+            .font(p.description())
+            .color(p.muted())
+            .role("status")
+            .live_region(rune::LiveRegion::Polite)
+            .wrap(),
+    );
     let borderless_section = {
         let bl = s.borderless.clone().unwrap_or_default();
         let rule_rows: Vec<El> = bl
@@ -5520,20 +5526,19 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     r.path.clone()
                 };
                 let remove_key = format!("border-rule-{i}-remove");
-                row()
-                    .key(format!("border-rule-{i}"))
-                    .gap(space::S2)
+                ui::controls::row_frame(&format!("border-rule-{i}"), false)
+                    .gap(8.0)
                     .center_y()
                     .child(
                         text(format!("[{}] {label}", r.kind))
                             .key(format!("border-rule-{i}-name"))
                             .font(type_::BODY)
-                            .color(t.text)
+                            .color(p.text())
                             .wrap()
                             .grow(1.0)
                             .min_w(0.0),
                     )
-                    .child(button(remove_key, "Remove", t, move |s, _| {
+                    .child(button(remove_key, "Remove", p, move |s, _| {
                         borderless_update(s, |b| {
                             if i < b.rules.len() {
                                 b.rules.remove(i);
@@ -5564,17 +5569,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .collect();
         section(
             "borderless",
-            "Borderless",
-            &t,
+            "Borderless", p,
             vec![
                 toggle("borderless-enabled", "Enabled", bl.enabled, t, &k, |s, _| {
                     borderless_update(s, |b| b.enabled = !b.enabled);
                     // Chords register at startup only (same rule as Hotkeys).
                     s.border_msg = "restart Sudare to register the borderless hotkey".into();
                 }),
-                field(
-                    "borderless-add",
-                    &t,
+                field(p, 
+                    "Add from window",
                     rune_kit::Select::new("borderless-add-select", &picker_options)
                         .placeholder("add a rule from a window...")
                         .width(280.0)
@@ -5606,28 +5609,28 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             ]
             .into_iter()
             .chain(rule_rows)
-            .chain([text(s.border_msg.clone())
-                .key("borderless-msg")
-                .font(type_::LABEL)
-                .color(t.text_secondary)
-                .role("status")
-                .live_region(rune::LiveRegion::Polite)
-                .wrap()])
+            .chain([pad_row(
+                text(s.border_msg.clone())
+                    .key("borderless-msg")
+                    .font(p.description())
+                    .color(p.muted())
+                    .role("status")
+                    .live_region(rune::LiveRegion::Polite)
+                    .wrap(),
+            )])
             .collect(),
         )
     };
     let sleep_section = section(
             "sleep",
-            "Sleep (AC)",
-            &t,
+            "Sleep (AC)", p,
             vec![
                 // Current values first; a change is armed then confirmed, and
                 // the startup value stays one Restore away (#893).
                 // Two lines: the readout, then the controls - a slider plus
                 // four buttons does not fit beside a long value text.
-                field(
-                    "standby",
-                    &t,
+                field(p, 
+                    "Standby timeout",
                     col()
                         .gap(space::S1)
                         .child(
@@ -5640,13 +5643,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             })
                             .key("sleep")
                             .font(type_::BODY)
-                            .color(t.text_secondary),
+                            .color(p.muted()),
                         )
                         .child(
                             row()
                                 .flex_wrap()
                                 .gap(space::S2)
-                                .child(button("sleep-dec", "-15", t, |s, _| arm_sleep(s, -15)))
+                                .child(button("sleep-dec", "-15", p, |s, _| arm_sleep(s, -15)))
                                 .child(slider_w(
                                     "sleep",
                                     Knob::Standby,
@@ -5658,18 +5661,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                     &k,
                                     120.0,
                                 ))
-                                .child(button("sleep-inc", "+15", t, |s, _| arm_sleep(s, 15)))
-                                .child(button("sleep-apply", "Confirm", t, |s, _| confirm_sleep(s)))
-                                .child(button("sleep-restore", "Restore", t, |s, _| restore_sleep(s))),
+                                .child(button("sleep-inc", "+15", p, |s, _| arm_sleep(s, 15)))
+                                .child(button("sleep-apply", "Confirm", p, |s, _| confirm_sleep(s)))
+                                .child(button("sleep-restore", "Restore", p, |s, _| restore_sleep(s))),
                         ),
                 ),
-                text(s.sleep_msg.clone())
-                    .key("sleep-msg")
-                    .font(type_::LABEL)
-                    .color(t.text_secondary)
-                    .role("status")
-                    .live_region(rune::LiveRegion::Polite)
-                    .wrap(),
+                pad_row(
+                    text(s.sleep_msg.clone())
+                        .key("sleep-msg")
+                        .font(p.description())
+                        .color(p.muted())
+                        .role("status")
+                        .live_region(rune::LiveRegion::Polite)
+                        .wrap(),
+                ),
             ],
         );
     // Theme schedule controls: the schedule itself lives in Night light;
@@ -5688,25 +5693,26 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .map(nightlight::hhmm)
             .unwrap_or_else(|| "-".into());
         vec![
-            text(format!(
-                "Theme follows the Night light schedule. Light from {day_time}, dark from {night_time}. Next flip {next_flip}. Edit the times in Night light."
-            ))
-            .key("theme-schedule-note")
-            .font(type_::LABEL)
-            .color(t.text_secondary)
-            .wrap(),
-            field(
-                "theme-switch-at",
-                &t,
+            pad_row(
+                text(format!(
+                    "Theme follows the Night light schedule. Light from {day_time}, dark from {night_time}. Next flip {next_flip}. Edit the times in Night light."
+                ))
+                .key("theme-schedule-note")
+                .font(p.description())
+                .color(p.muted())
+                .wrap(),
+            ),
+            field(p, 
+                "Switch at",
                 row()
                     .gap(space::S2)
-                    .child(button("theme-switch-start", "Start", t, |s, _| {
+                    .child(button("theme-switch-start", "Start", p, |s, _| {
                         nl_update(s, |nl| nl.theme_switch_at = nightlight::ThemeSwitchAt::Start)
                     }))
-                    .child(button("theme-switch-midpoint", "Midpoint", t, |s, _| {
+                    .child(button("theme-switch-midpoint", "Midpoint", p, |s, _| {
                         nl_update(s, |nl| nl.theme_switch_at = nightlight::ThemeSwitchAt::Midpoint)
                     }))
-                    .child(button("theme-switch-end", "End", t, |s, _| {
+                    .child(button("theme-switch-end", "End", p, |s, _| {
                         nl_update(s, |nl| nl.theme_switch_at = nightlight::ThemeSwitchAt::End)
                     })),
             ),
@@ -5717,8 +5723,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     let appearance_section = section(
             "appearance",
-            "Appearance",
-            &t,
+            "Appearance", p,
             vec![
                 theme_row,
                 accent_row,
@@ -5759,8 +5764,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     let app_section = section(
             "app",
-            "App",
-            &t,
+            "App", p,
             vec![
                 toggle("autostart", "Start at login", s.login_on, t, &k, |s, _| {
                     let next = !s.login_on;
@@ -5788,20 +5792,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // live, and the one command that dumps the rest.
     let about_section = section(
         "about",
-        "About",
-        &t,
+        "About", p,
         vec![
-            field(
-                "version",
-                &t,
+            field(p, 
+                "Version",
                 text(format!("{VERSION} ({}-{})", std::env::consts::OS, std::env::consts::ARCH))
                     .key("about-version")
                     .font(type_::BODY)
-                    .color(t.text_secondary),
+                    .color(p.muted()),
             ),
-            field(
-                "settings",
-                &t,
+            field(p, 
+                "Settings file",
                 text(format!(
                     "{} (from {})",
                     settings::new_settings_path()
@@ -5811,12 +5812,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ))
                 .key("about-settings")
                 .font(type_::LABEL)
-                .color(t.text_secondary)
+                .color(p.muted())
                 .wrap(),
             ),
-            field(
-                "log",
-                &t,
+            field(p, 
+                "Log file",
                 text(
                     log::path()
                         .map(|p| p.display().to_string())
@@ -5824,14 +5824,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 )
                 .key("about-log")
                 .font(type_::LABEL)
-                .color(t.text_secondary)
+                .color(p.muted())
                 .wrap(),
             ),
-            text("Run `sudare doctor` in a terminal for a full dump; `sudare --json` readouts are on `audio`, `monitors`, `scale` and `profile list`.")
-                .key("about-hint")
-                .font(type_::LABEL)
-                .color(t.text_secondary)
-                .wrap(),
+            pad_row(
+                text("Run `sudare doctor` in a terminal for a full dump; `sudare --json` readouts are on `audio`, `monitors`, `scale` and `profile list`.")
+                    .key("about-hint")
+                    .font(p.description())
+                    .color(p.muted())
+                    .wrap(),
+            ),
         ],
     );
     let detail_title = s
@@ -5890,27 +5892,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 text(detail_title)
                                     .key("monitor-detail-title")
                                     .font(type_::BODY)
-                                    .color(t.text),
+                                    .color(p.text()),
                             )
                             .children([mode_section, scale_section, picture_section]),
                     ),
-            );
-            // The simulation affordance lives with the arrangement it drives,
-            // not in a window-wide footer.
-            shown.push(
-                row()
-                    .key("displays-actions")
-                    .gap(space::S2)
-                    .child(ui::controls::quiet_button(
-                        p,
-                        "sim-displaychange",
-                        "Simulate display change",
-                        |s: &mut State, _| {
-                            // Same bookkeeping as the watcher path. No show() here:
-                            // this button already holds focus by being clicked.
-                            note_display_change(s);
-                        },
-                    )),
             );
         }
         Pane::Profiles => shown.push(profiles_section),
@@ -5964,7 +5949,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             rune_kit::Toast::new("confirm-toast", format!("Keep {}?", c.name))
                 .description(format!("reverts in {}s", c.left))
                 .progress(1.0 - (c.left as f64 / CONFIRM_SECS as f64) as f32)
-                .progress_color(t.indicator)
+                .progress_color(p.k.c.bg_accent)
                 .action(&k, "keep", true, |s, tx| keep_profile(s, tx))
                 .action(&k, "revert", false, |s, tx| revert_profile(s, tx))
                 .build(&k),
@@ -6099,7 +6084,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     ))
                     .key("monitor-settings-summary")
                     .font(type_::LABEL)
-                    .color(t.text_secondary),
+                    .color(p.muted()),
                 )
                 .child(
                     row()
@@ -6107,7 +6092,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .gap(space::S2)
                         .center_y()
                         .child(trigger)
-                        .child(button("dlg-apply-mode", "Apply", t, |s, _| {
+                        .child(button("dlg-apply-mode", "Apply", p, |s, _| {
                             apply_selected_mode(s)
                         })),
                 )
@@ -6117,7 +6102,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .gap(space::S2)
                         .center_y()
                         .child(scale_trigger)
-                        .child(button("dlg-apply-scale", "Apply scale", t, |s, _| {
+                        .child(button("dlg-apply-scale", "Apply scale", p, |s, _| {
                             apply_dialog_scale(s)
                         })),
                 )
@@ -6129,7 +6114,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             text("Orientation")
                                 .key("dlg-rotation-label")
                                 .font(type_::LABEL)
-                                .color(t.text_secondary),
+                                .color(p.muted()),
                         )
                         .child(rotation_ctl),
                 )
@@ -6138,7 +6123,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .key("monitor-settings-actions")
                         .gap(space::S2)
                         .center_y()
-                        .child(button("dlg-toggle-hdr", "HDR", t, move |s, _| {
+                        .child(button("dlg-toggle-hdr", "HDR", p, move |s, _| {
                             if locked_by_confirm(s) {
                                 return;
                             }
@@ -6148,10 +6133,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 enable: !m.hdr.unwrap_or(false),
                             });
                         }))
-                        .child(button("dlg-make-primary", "Make primary", t, |s, _| {
+                        .child(button("dlg-make-primary", "Make primary", p, |s, _| {
                             make_selected_primary(s)
                         }))
-                        .child(button("dlg-detach", "Detach", t, move |s, _| {
+                        .child(button("dlg-detach", "Detach", p, move |s, _| {
                             if locked_by_confirm(s) {
                                 return;
                             }
@@ -6163,7 +6148,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     text(s.apply_msg.clone())
                         .key("dlg-msg")
                         .font(type_::LABEL)
-                        .color(t.text_secondary)
+                        .color(p.muted())
                         .role("status")
                         .live_region(rune::LiveRegion::Polite)
                         .wrap(),
@@ -6177,7 +6162,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .gap(space::S2)
                         .justify_end()
                         .w_full()
-                        .child(button("dlg-close", "Close", t, |s, _| s.pending_action = None)),
+                        .child(button("dlg-close", "Close", p, |s, _| s.pending_action = None)),
                 )
                 .on_close(|s: &mut State| s.pending_action = None)
                 .fit()
@@ -6249,8 +6234,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .gap(space::S2)
                     .justify_end()
                     .w_full()
-                    .child(button("confirm-cancel", "Cancel", t, |s, _| s.pending_action = None))
-                    .child(button("confirm-go", &done, t, move |s, tx| {
+                    .child(button("confirm-cancel", "Cancel", p, |s, _| s.pending_action = None))
+                    .child(button("confirm-go", &done, p, move |s, tx| {
                         s.pending_action = None;
                         match confirm_action.clone() {
                             PendingAction::Hdr { id, enable } => match set_hdr(&id, enable) {
@@ -7203,7 +7188,7 @@ fn main() {
             *g = Some(w.clone());
         }
     });
-    if let Some(g) = saved.window {
+    if let Some(g) = saved.window.filter(|_| !fixture_enabled()) {
         let mut g = g;
         // A placement saved before the shell grew to WINDOW.min keeps its
         // position but opens at the new minimum, in the same physical unit.
@@ -8642,11 +8627,13 @@ mod tests {
     #[test]
     fn arrangement_text_meets_wcag_contrast() {
         for dark in [false, true] {
-            let t = rune::tok::theme(dark);
-            // Selected rectangle: text on the indicator fill.
-            let active = contrast_ratio(t.text, t.indicator);
-            // Unselected rectangle: secondary text on the card fill.
-            let inactive = contrast_ratio(t.text_secondary, t.card);
+            // The arrangement boxes draw with the Spaceman roles (view()): the
+            // selected one is `layer_03` with body text, the others `bg_base`
+            // with muted text.
+            let kit = crate::theme::kit(dark, 0);
+            let p = crate::ui::paint::Paint::new(&kit);
+            let active = contrast_ratio(p.text(), p.k.c.layer_03);
+            let inactive = contrast_ratio(p.muted(), p.k.c.bg_base);
             println!("dark={dark} active={active:.2} inactive={inactive:.2}");
             assert!(
                 active >= 4.5,

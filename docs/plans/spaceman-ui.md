@@ -1,6 +1,6 @@
 # Spaceman design system for Sudare
 
-Status: in progress, 2026-12-23 (Phases 0-2 done)
+Status: in progress, 2026-12-23 (Phases 0-3 mostly done)
 Source: `anomalyco/spaceman` (main branch, read-only reference), especially
 `docs/design-system.md`, `agent/src/controls.rs`, `agent/src/controls/tokens.rs`,
 `agent/src/controls/keycaps.rs`, `agent/src/controls/modal.rs`, `agent/src/view.rs`,
@@ -324,7 +324,24 @@ monitor-settings, monitor-settings-scale (17 scenes, 34 PNGs).
 - Window size per Decision 3; verify `settings.window` placement restore still
   works.
 
-### Phase 3 - rebuild the eight panes on cards
+### Phase 3 - rebuild the eight panes on cards (in progress)
+
+Landed so far: `section` is a Spaceman card (level-2 label, raised card, hairline
+separators); `field` is `setting_row`; `toggle` is `toggle_row` (whole-row
+switch, `role="toggle"`); `button` is `ui::controls::button`; the old
+`t.*` colours are replaced by `Paint` roles in every pane; the arrangement boxes
+use `layer_03`/`bg_base` with body/muted text and the WCAG test was updated to
+those roles (still >= 4.5:1). Displays splits into Arrangement (with the
+Simulate action as its header accessory) and Monitors cards; Picture uses a
+stacked slider row; Profiles is one card of rows; Night light, Shortcuts,
+Rules, Audio, Appearance and General rows are framed. Fixture scenes now ignore
+the saved appearance (and window placement), so `--snap-all` dark PNGs are real
+dark renders.
+
+Still open in Phase 3: move the theme-schedule rows from Appearance into Night
+light; the `step`/`field` labels are sentence-cased, but a few control rows and
+the per-monitor dialog are not yet rebuilt; `Collapsible`/`details` and the
+profile audio editor can move to the Spaceman customises.
 
 - Displays: arrangement preview in a card (no change to the preview model),
   monitor list as pressable rows on `row_frame`, monitor detail as sections
