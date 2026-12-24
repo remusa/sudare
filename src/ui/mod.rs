@@ -11,6 +11,7 @@
 #![allow(dead_code)]
 
 pub mod controls;
+pub mod keycaps;
 pub mod paint;
 pub mod pane;
 pub mod shell;

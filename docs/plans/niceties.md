@@ -1,6 +1,6 @@
 # Niceties after the Spaceman port
 
-Status: in progress, 2026-12-24 (N1 and N2 done; N3 needs physical verification). Follows `spaceman-ui.md` (done, shipped in 0.75.0)
+Status: in progress, 2026-12-24 (N1, N2 done; N3 drawing ported, capture swap needs physical verification). Follows `spaceman-ui.md` (done, shipped in 0.75.0)
 and `shortcut-registry.md` phases 4-5.
 Scope: no display/DDC/profile/night-light logic changes. Order is deliberate:
 agent-driven items first (N1, N2), the custom recorder last (N3) because its
@@ -68,7 +68,7 @@ has soaked with the mirror written.
   asserts mirrors); assert the saved JSON has no legacy keys and reloads
   identically. Migration test (legacy-only file → registry) stays.
 
-## N3 — Spaceman custom recorder face (last)
+## N3 — Spaceman custom recorder face (last; drawing ported)
 
 Spaceman records with a custom capture (`panes/shortcuts/recorder.rs` +
 `controls/keycaps.rs`): the tray is the button, held modifiers sink into
@@ -79,7 +79,12 @@ capture is hardware-verified and the kit already draws `Keybind` chips.
 - Port `keycaps.rs` drawing (tray/keycap/materials) into `src/ui/keycaps.rs`
   behind the same `KEYS` tokens; fetch Spaceman's `recorder.rs` for the
   capture semantics (begin/held/refused/saved/cancel, backspace clears,
-  escape cancels, unchanged chord is a no-op).
+  escape cancels, unchanged chord is a no-op). **Drawing ported** (tray,
+  keycap with press travel, `chords()` read-only face, `chord_legends`;
+  build/construction tests in both themes) but not yet wired into a pane —
+  the kit recorder still owns capture, and its `build` has no custom-visual
+  slot, so wiring means replacing capture, which is the part that needs a
+  physical keypress on apollo to verify.
 - Replace the kit recorder in the shortcut rows only; registry writes go
   through the same `shortcuts::Registry::set/clear` + conflict refusal as now.
 - This is the one nicety that is **not** agent-verifiable end to end:
