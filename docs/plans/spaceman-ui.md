@@ -123,6 +123,17 @@ rhythm `MODAL.{top,bottom,gap,margin}` 20/16/16/24; reuses the page's rails.
 
 ## Decisions to settle before Phase 1
 
+API facts checked against the pinned checkout at `62d28a3`:
+- `themes/opencode` is a workspace member (`rune-theme-opencode`), so it can be
+  added as a git dep at the same rev. It exports `kit(dark) -> &'static Kit`,
+  `FONTS`, `FAMILIES = ("Inter", "IBM Plex Mono")`, `scale()`/`ember()` and the
+  `icons`/`provider_icons` packs. `Kit` is `Clone`; the accent fields on
+  `Palette` are `bg_accent`, `text_accent`, `icon_accent`, `border_focus` and the
+  `submit_*` set.
+- `AppSpec` has `min_size: Option<(f32, f32)>` (default 420x400) and
+  `fonts: &'static [&'static [u8]]`, so the window size and bundled fonts are a
+  one-line change each.
+
 1. **Theme crate.** Add `rune-theme-opencode` (same repo, same rev) and build
    `Kit` from `rune_theme_opencode::kit(dark)` instead of `Kit::neutral(dark)`.
    That crate also supplies `FONTS` (Inter + IBM Plex Mono), `icons` and
