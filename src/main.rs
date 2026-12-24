@@ -19,6 +19,8 @@
 
 // Platform display calls go through display-core (crates/display-core); unsafe stays there.
 
+#[cfg(test)]
+mod design_tokens;
 mod icon;
 mod log;
 mod nightlight;
@@ -3601,7 +3603,7 @@ fn profile_audio_editor(
             let remove_id = id.clone();
             let remove = button(
                 format!("profile-audio-remove-{i}"),
-                "remove", p,
+                "Remove", p,
                 move |s, _| {
                     if locked_by_confirm(s) {
                         return;
@@ -3673,7 +3675,7 @@ fn profile_audio_editor(
         el().h(0.0)
     } else {
         rune_kit::Select::new("profile-audio-add", &addable)
-            .placeholder("add output")
+            .placeholder("Add output")
             .width(220.0)
             .open_state(select, |s: &mut State| &mut s.profile_audio_select)
             .on_choose(move |s: &mut State, label: &str, _tx: &mut Tx| {
@@ -3703,7 +3705,7 @@ fn profile_audio_editor(
             .build(k, overlays)
     };
     let clear_name = name.to_string();
-    let clear = button("profile-audio-clear", "clear", p, move |s, _| {
+    let clear = button("profile-audio-clear", "Clear", p, move |s, _| {
         if locked_by_confirm(s) {
             return;
         }
@@ -4097,7 +4099,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let locked = s.confirm.is_some() || s.profile_busy;
     let profile_list: Vec<El> = if s.profiles.is_empty() {
         vec![
-            text("no saved profiles yet - arrange the displays, then save the setup below")
+            text("No saved profiles yet — arrange the displays, then save the setup below")
                 .key("profiles-empty")
                 .font(type_::LABEL)
                 .color(p.muted())
@@ -4216,7 +4218,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(
                 rune_kit::TextInput::new(&s.new_profile)
                     .label("New profile name")
-                    .placeholder("new profile name")
+                    .placeholder("New profile name")
                     .on_edit(|s: &mut State| &mut s.new_profile)
                     .build(&k),
             )
@@ -4550,7 +4552,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
         if kids.is_empty() {
             kids.push(
-                text("no monitor geometry")
+                text("No monitor geometry")
                     .key("arrange-empty")
                     .font(type_::LABEL)
                     .color(p.muted()),
@@ -4579,7 +4581,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .key("arrangement-actions")
                     .gap(space::S2)
                     .center_y()
-                    .child(button("arrange-save", "Save layout", p, |s, _| save_arrangement(s)))
+                    .child(ui::controls::button(
+                        p,
+                        "arrange-save",
+                        "Save layout",
+                        ui::controls::ButtonKind::Primary,
+                        |s: &mut State, _| save_arrangement(s),
+                    ))
                     .child(button("arrange-discard", "Discard", p, |s, _| {
                         if s.confirm.is_some() {
                             s.arrange_msg =
@@ -4674,7 +4682,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         let current = selected_mode(s).map(|m| m.to_string());
                         rune_kit::Select::new("mode-select", &options)
                             .current(current.as_deref())
-                            .placeholder("choose a mode")
+                            .placeholder("Choose a mode")
                             .width(220.0)
                             .open_state(&s.mode_select, |s: &mut State| &mut s.mode_select)
                             .on_choose(|s: &mut State, label: &str, _tx: &mut Tx| {
@@ -4768,7 +4776,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .child(
                         rune_kit::Select::new("scale-select", &scale_opts)
                             .current(current.as_deref())
-                            .placeholder("choose a scale")
+                            .placeholder("Choose a scale")
                             .width(120.0)
                             .open_state(&s.main_scale_select, |s: &mut State| &mut s.main_scale_select)
                             .on_choose(|s: &mut State, label: &str, _tx: &mut Tx| {
@@ -4796,7 +4804,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         let mut rows: Vec<El> = Vec::new();
         if s.controls_loading {
             rows.push(pad_row(
-                text("Reading monitor controls...")
+                text("Reading monitor controls…")
                     .key("controls-loading")
                     .font(type_::LABEL)
                     .color(p.muted()),
@@ -4871,7 +4879,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         // writes stay behind the stdin confirmation (`vcp <code> <raw> now`).
         rows.push(pad_row(
             text(format!(
-                "input: {}  color temp: {}  power: {}",
+                "Input: {}  color temp: {}  power: {}",
                 s.input_src.map(|(c, _)| format!("0x{c:02x}")).unwrap_or_else(|| "n/a".into()),
                 s.color_temp.map(|(c, _)| format!("0x{c:02x}")).unwrap_or_else(|| "n/a".into()),
                 s.power_state.map(|(c, _)| format!("0x{c:02x}")).unwrap_or_else(|| "n/a".into()),
@@ -5133,14 +5141,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .gap(space::S2)
                             .child(
                                 rune_kit::TextInput::new(&s.nl_lat_input)
-                                    .placeholder("lat")
+                                    .placeholder("Latitude")
                                     .on_edit(|s: &mut State| &mut s.nl_lat_input)
                                     .width(Some(90.0))
                                     .build(&k),
                             )
                             .child(
                                 rune_kit::TextInput::new(&s.nl_lon_input)
-                                    .placeholder("lon")
+                                    .placeholder("Longitude")
                                     .on_edit(|s: &mut State| &mut s.nl_lon_input)
                                     .width(Some(90.0))
                                     .build(&k),
@@ -5362,7 +5370,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 field(p, 
                     "Assign from window",
                     rune_kit::Select::new("assign-add-select", &picker_options)
-                        .placeholder("add a rule from a window...")
+                        .placeholder("Add a rule from a window…")
                         .width(280.0)
                         .open_state(&s.border_window_select, |s: &mut State| &mut s.border_window_select)
                         .on_choose(|s: &mut State, label: &str, _tx: &mut Tx| {
@@ -5642,7 +5650,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 field(p, 
                     "Add from window",
                     rune_kit::Select::new("borderless-add-select", &picker_options)
-                        .placeholder("add a rule from a window...")
+                        .placeholder("Add a rule from a window…")
                         .width(280.0)
                         .open_state(&s.border_window_select, |s: &mut State| {
                             &mut s.border_window_select
@@ -5699,10 +5707,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .child(
                             text(match s.sleep {
                                 Some(sl) => format!(
-                                    "standby {} min, screen off {} min",
+                                    "Standby {} min, screen off {} min",
                                     sl.standby_min, sl.display_off_min
                                 ),
-                                None => "unavailable".to_string(),
+                                None => "Unavailable".to_string(),
                             })
                             .key("sleep")
                             .font(type_::BODY)
@@ -6086,7 +6094,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .map(|r| (r.degrees() / 90) as usize);
             let trigger = rune_kit::Select::new("dlg-mode-select", &mode_opts)
                 .current(cur.as_deref())
-                .placeholder("choose a mode")
+                .placeholder("Choose a mode")
                 .width(240.0)
                 .open_state(&s.mode_select, |s: &mut State| &mut s.mode_select)
                 .on_choose(|s: &mut State, label: &str, _tx: &mut Tx| {
@@ -6101,7 +6109,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .build_trigger(&k);
             let scale_trigger = rune_kit::Select::new("dlg-scale-select", &scale_opts)
                 .current(scale_cur.as_deref())
-                .placeholder("choose a scale")
+                .placeholder("Choose a scale")
                 .width(120.0)
                 .open_state(&s.scale_select, |s: &mut State| &mut s.scale_select)
                 .on_choose(|s: &mut State, label: &str, _tx: &mut Tx| {
@@ -6139,7 +6147,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         "{} - {}",
                         m.as_ref().map(monitor_label).unwrap_or_default(),
                         if s.controls_loading {
-                            "reading controls...".to_string()
+                            "Reading controls…".to_string()
                         } else {
                             format!(
                                 "brightness {} - contrast {} - volume {}",
@@ -6257,7 +6265,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             // after the dialog itself.
             rune_kit::Select::new("dlg-mode-select", &mode_opts)
                 .current(cur.as_deref())
-                .placeholder("choose a mode")
+                .placeholder("Choose a mode")
                 .width(240.0)
                 .open_state(&s.mode_select, |s: &mut State| &mut s.mode_select)
                 .on_choose(|s: &mut State, label: &str, _tx: &mut Tx| {
@@ -6272,7 +6280,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .build_overlay(&k, &mut overlays);
             rune_kit::Select::new("dlg-scale-select", &scale_opts)
                 .current(scale_cur.as_deref())
-                .placeholder("choose a scale")
+                .placeholder("Choose a scale")
                 .width(120.0)
                 .open_state(&s.scale_select, |s: &mut State| &mut s.scale_select)
                 .on_choose(|s: &mut State, label: &str, _tx: &mut Tx| {
@@ -6519,6 +6527,14 @@ const SCENES: &[(&str, fn(&mut State))] = &[
             "display.sleep".into(),
             rune_kit::ShortcutRecorderState::new(None),
         );
+    }),
+    ("shortcuts-recording", |s| {
+        s.pane = Pane::Shortcuts;
+        let mut state = rune_kit::ShortcutRecorderState::new(
+            display_core::parse_chord("ctrl+alt+shift+home").and_then(|c| rune_shortcut(&c)),
+        );
+        state.begin();
+        s.chord_recorders.insert("window.primary".into(), state);
     }),
     ("shortcuts-conflict", |s| {
         s.pane = Pane::Shortcuts;

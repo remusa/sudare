@@ -1,6 +1,6 @@
 # Spaceman design system for Sudare
 
-Status: in progress, 2026-12-23 (Phases 0-4 mostly done)
+Status: done, 2026-12-24 (Phases 0-6; recorder keeps kit capture, see Phase 4)
 Source: `anomalyco/spaceman` (main branch, read-only reference), especially
 `docs/design-system.md`, `agent/src/controls.rs`, `agent/src/controls/tokens.rs`,
 `agent/src/controls/keycaps.rs`, `agent/src/controls/modal.rs`, `agent/src/view.rs`,
@@ -389,36 +389,33 @@ mutation does not rebuild them) — 20 scenes / 40 PNGs.
 Still open: nothing structural; the listening-state face is the kit's (red
 ring + "Press shortcut"), not Spaceman's tray grammar.
 
-### Phase 5 - copy and semantics
+### Phase 5 - copy and semantics (done)
 
-- Sentence case across every label, button, section title and dialog copy
-  ("Use defaults", "Save layout", "Start in tray", "Make primary", "Reset
-  offsets"); proper nouns keep caps (DDC/CI, HDR, Night light as a feature name is
-  a common noun in sentence case: "Night light" stays as a title at the top of
-  its section; inside sentences "night light").
-- Row descriptions say what the current choice does; drop the period; drop hints
-  that repeat a label (e.g. "Keep assigned apps on their displays" as both toggle
-  and button label).
-- One accent per screen: at most one `ButtonKind::Primary` visible; `Save layout`
-  is the primary in Displays, `Apply` the primary in the dialog, none in
-  Settings.
-- A11y pass: section titles `role("heading").level(2)`; pane title level 1; each
-  toggle `role("toggle").checked`; recorder value/description as Spaceman does;
-  every interactive row `focusable(true)` with `focus_ring`; `a11y_hidden` on
-  decorative separators and switches inside `toggle_row`.
+Sentence case across labels, buttons, placeholders and empty states
+(`Remove`/`Clear`, `Choose a mode`, `Add a rule from a window…`,
+`New profile name`, `Latitude`/`Longitude`, `No saved profiles yet — …`,
+`Reading controls…`); row descriptions say what the choice does. One accent
+per screen: `Save layout` is the Displays primary, `Done` the audio modal's,
+the confirm action the dialog's; Settings has none. A11y verified in the tree
+dump: pane title is a level-1 heading, section labels level-2, toggles carry
+their name and `checked` state (the dump renders `role=button` + checked),
+recorders keep their `"<label> shortcut"` accessible name, separators are
+`a11y_hidden`.
 
-### Phase 6 - guardrails
+### Phase 6 - guardrails (done)
 
-- Add `src/design_tokens.rs` (adapted from Spaceman's): count, per file under
-  `src/`, spacing literals off the 0/1/2/4/6/8/12/16/20/24/32/40/48 scale,
-  `.radius(<literal >= 3>)`, `TextStyle::new(`, `.k.ty.` outside `ui/`,
-  `.min_h(<literal>)` / `.size(<lit>, <lit>)` outside `ui/`, `.py(<literal>)`
-  in row files, and direct use of the kit's `Dialog`, `Keybind` and
-  `ShortcutRecorder` (the last once Phase 4 replaces it). Start with an exception
-  ceiling for `src/main.rs` as it shrinks.
-- Extend `--snap-all` scenes to include the modal, the recorder listening state,
-  and a conflict refusal; snapshot at 860x580 and 920x660 in both themes.
-- Compile-time asserts ported: card_edge, keycap radii, card widths at 860/920.
+`src/design_tokens.rs` (`#[cfg(test)]`, scans every `src/**/*.rs` outside
+`src/ui/`): no `TextStyle::new(`, no `.k.ty.` reads, no positive `.min_h`
+literals, off-scale spacing literals (allowed: 0,1,2,4,6,8,12,16,20,24,32,40,48)
+all at zero, and radius literals at 3 pt or more capped at the two documented
+exceptions (accent dot, arrangement box). Scenes now cover the modal
+(`audio-priority`), a custom binding, a conflict and the recorder listening
+state (`shortcuts-recording`, via `ShortcutRecorderState::begin`): 21 scenes,
+42 PNGs.
+
+Remaining niceties, deliberately not in this port: Spaceman's custom recorder
+face (kit capture retained), live hotkey re-registration, and dropping the
+legacy hotkey mirrors (shortcut-registry Phases 4-5).
 
 ## Verification
 
