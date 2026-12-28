@@ -7578,7 +7578,12 @@ fn main() {
                         ids.push(ep.id.clone());
                     }
                 }
-                if ids.is_empty() {
+                if ids.is_empty() && !catalog.unavailable.is_empty() && !include_unavailable {
+                    println!(
+                        "no orphans; {} unavailable reference(s) above — pass --include-unavailable to purge them too",
+                        catalog.unavailable.len()
+                    );
+                } else if ids.is_empty() {
                     println!("no stale saved audio references");
                 } else if apply {
                     let removed = purge_audio_refs(&mut st, &ids);
