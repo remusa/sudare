@@ -56,6 +56,8 @@ cargo run -- scale --json     # scale readout as JSON
 cargo run -- scale --live 175 --monitor 1   # apply scale live, no sign-in
 cargo run -- rotate 2 90      # rotate monitor 2 to portrait
 cargo run -- audio --json     # audio endpoints as JSON
+cargo run -- audio cleanup    # stale saved audio references (dry run; --apply removes)
+cargo run -- shortcuts list   # the shortcut registry; `sudare <command> --help` anywhere
 cargo run -- profile list --json
 cargo run -- positions             # desktop rectangle per monitor (x= y= w= h=)
 cargo run -- positions '<id>' <x> <y>  # move displays (all active sources at once)

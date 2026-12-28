@@ -67,15 +67,13 @@ Risks specific to this swap:
 - Keep the kit recorder behind a flag (or one row) until the checklist
   passes, so a bad swap is a one-line revert, not a restore.
 
-## P2 — Help/docs completeness (small)
+## P2 — Help/docs completeness (topics done; screenshots ride P1)
 
-- `cli_help` topics exist for `shortcuts`, `profile`, `night-light`;
-  other commands fall back to the top-level text. Add topics only if
-  usage shows people guessing (per-command topics for `audio`,
-  `assign`, `scale`, `rotate` are the likeliest).
-- README: confirm the CLI section matches `--help` output byte-for-byte
-  in its command list; regenerate the Settings-pane screenshots if the
-  recorder face changes under P1.
+- `cli_help` topics now also cover `audio`, `assign`, `scale`, `rotate`
+  (0.76.2). Unknown topics still fall back to the top-level text.
+- README CLI examples include `audio cleanup` and `shortcuts list`.
+  Regenerate the Settings-pane screenshots only if the recorder face
+  changes under P1.
 
 ## P3 — Conditional polish (only if triggered)
 

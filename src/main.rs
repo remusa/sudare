@@ -7339,7 +7339,8 @@ fn is_help_token(s: &str) -> bool {
 }
 
 /// Help text for `sudare`, or one topic (`shortcuts`, `profile`,
-/// `night-light`). Unknown topics fall back to the top-level text.
+/// `night-light`, `audio`, `assign`, `scale`, `rotate`). Unknown topics
+/// fall back to the top-level text.
 fn cli_help(topic: Option<&str>) -> String {
     match topic {
         Some("shortcuts") => format!(
@@ -7388,6 +7389,64 @@ Bind night-light actions with `sudare shortcuts set nightlight.<action> <chord>`
 actions: toggle, temp-up, temp-down, bright-up, bright-down, reset.
 The temp/brightness actions nudge transient offsets (the running schedule
 is unchanged); reset clears them."
+        ),
+        Some("audio") => format!(
+            "sudare audio — playback endpoints ({VERSION})
+
+usage:
+  sudare audio                       list endpoints in preference order
+  sudare audio <endpoint>            switch the default output now
+  sudare audio --json                endpoints as JSON (all of them)
+  sudare audio cleanup [--apply] [--include-unavailable]
+
+<endpoint> is an id fragment or name fragment; unavailable endpoints
+cannot become the default. The preference order lives in Settings →
+Audio → Priority order…; when \"Show unavailable outputs\" is off, the
+plain list hides off/unplugged devices (`--json` never hides).
+
+cleanup lists saved references (priority order, profile audio) to
+devices Windows no longer knows (orphans). Dry run by default; --apply
+removes them. --include-unavailable also purges references to devices
+Windows knows but that are currently unavailable (off/unplugged/
+disabled — e.g. a sold interface). Cleanup edits Sudare's saved lists
+only; the Windows device entry stays, so a returning device reappears
+as available at the tail of the order, without its old assignments."
+        ),
+        Some("assign") => format!(
+            "sudare assign — keep apps on their displays ({VERSION})
+
+usage:
+  sudare assign <exe> <monitor> [--placement keep|fill|maximize]
+  sudare assign list
+  sudare assign remove <exe>
+
+<monitor> is a 1-based index, stable id, GDI id or name fragment.
+Rules apply when a matching window appears (matched by exe, case
+insensitive); the master switch is Settings → Rules."
+        ),
+        Some("scale") => format!(
+            "sudare scale — DPI scaling per display ({VERSION})
+
+usage:
+  sudare scale [--monitor <id|index|name>] [--json]
+  sudare scale [--monitor <q>] <pct>        apply and keep (revert prompt)
+  sudare scale [--monitor <q>] --live <pct> apply without keeping
+  sudare scale [--monitor <q>] choices      allowed percentages as JSON
+  sudare scale [--monitor <q>] restore      back to the recommended scale
+
+With no monitor, the primary display is the target. <pct> is a percent
+like 125 or 150; `choices` lists what the display actually allows."
+        ),
+        Some("rotate") => format!(
+            "sudare rotate — orientation per display ({VERSION})
+
+usage:
+  sudare rotate [--monitor <id|index|name>] [--json]
+  sudare rotate [<id|index>] <0|90|180|270|landscape|portrait|...>
+
+With no arguments, prints every display's rotation (to stderr; --json
+to stdout). `sudare rotate 90` acts on the primary display;
+`sudare rotate DISPLAY2 90` on that one. Changes ask to keep or revert."
         ),
         _ => format!(
             "sudare {VERSION} — tray display utility (resolution, refresh, scale, HDR, DDC/CI)
