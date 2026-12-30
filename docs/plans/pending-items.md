@@ -21,13 +21,13 @@ pre-verify without the press.
 | 1 | Rebind any chord in Settings → Shortcuts, press it | Fires without restart (N1) | Log shows `start`, no "restart to re-register" text remains |
 | 2 | Clear a chord with Backspace while recording; press the old chord | Nothing fires; explicit unbind shown | **Done pre-0.76.1**: Invoke + `keybd_event` VK_BACK stored `null` in settings.json |
 | 3 | Reset a cleared row | Built-in default returns and fires | Registry round-trip test |
-| 4 | `sudare shortcuts set …` in a terminal while the tray runs | Takes effect within ~1 s (poll adoption) | `shortcuts list` output; log on rebind |
+| 4 | `sudare shortcuts set …` in a terminal while the tray runs | Takes effect within ~1 s (poll adoption) | **Done 2026-12-30 (0.76.2)**: CLI `set nightlight.temp-up ctrl+alt+f12` → UIA summary 6→7 and Warmer value `Ctrl Alt F12` in the *running* tray within the poll window; `clear` reversed both; `reset` restored. Settings shortcuts block byte-identical to pre-test backup; no WARN in log |
 | 5 | Bind `ctrl+alt+l` (new in 0.76.1) via recorder or CLI, press it | Fires; no registration WARN in log | CLI `set … ctrl+alt+l` saves/lists (verified on dev host) |
 | 6 | Recorder conflict: bind Warmer to a chord another action owns | Refusal names the owning action (`… is already bound to …`) | Scene `shortcuts-conflict`; registry `set` refusal test |
 | 7 | Recorder happy path: click Warmer, press one real chord | Saves, row shows new chips, chord fires | UIA Invoke enters capture (`Press shortcut`); the press itself is physical-only |
 | 8 | Night-light offset hotkeys: `temp-up/down`, `bright-up/down`, `reset` | Gamma shifts transiently; schedule untouched; reset restores | `sudare night-light` status + snapshot scenes |
 | 9 | Audio priority modal: drag-reorder; click an endpoint row | Order persists; output switches immediately | Scene `audio-priority`; settings round-trip |
-| 10 | `--help` sanity on the Windows binary | `sudare --help`, `sudare shortcuts set -h` print and exit 0 | Verified on dev build (same source) |
+| 10 | `--help` sanity on the Windows binary | `sudare --help`, `sudare shortcuts set -h` print and exit 0 | **Done 2026-12-30 (0.76.2)**: all 10 variants exit 0 with correct first lines on apollo; `boguscmd` exits 1 |
 
 Gate: P1 does not start until rows 5–7 pass (the capture behaviour P1
 replaces must be pinned down first).
