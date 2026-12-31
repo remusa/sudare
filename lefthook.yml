@@ -1,0 +1,30 @@
+# Lefthook configuration
+# https://github.com/evilmartians/lefthook
+#
+# Guards vendored from rms/estate-guards v1 (2026-12-31), RELAXED for a solo
+# direct-to-master flow — copied from remusa/izuru HEAD (872b685a8), which
+# made the same cut: only the no-merge-commits (linear master) and
+# conventional-commit subject jobs are wired. The v1 master-gating jobs
+# (no commits on master, no direct master pushes) were dropped
+# deliberately — they exist to force PRs in shared multi-session
+# checkouts; sudare is a single-operator release repo whose master is
+# the release ref (tags cut from it). If that ever changes, re-add the
+# two jobs from estate-guards v1. Scripts live in .lefthook/<hook>/
+# (lefthook's `script:` layout); update by re-copying from remusa/izuru
+# (or estate-guards) and bumping the version note above. See
+# docs/plans/lefthook-vendor-guards.md.
+
+pre-push:
+  jobs:
+    - id: no-merge-to-master
+      name: master stays linear
+      script: check-push-linear.sh
+      runner: bash
+      use_stdin: true
+
+commit-msg:
+  jobs:
+    - id: conventional-commit
+      name: conventional commit subject
+      script: commit-msg
+      runner: bash

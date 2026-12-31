@@ -3,3 +3,6 @@
 # sync with rust-toolchain.toml (what rustup and CI read).
 [tools]
 rust = "1.99.1"
+# Vendored git guards (lefthook.yml): install hooks with sync hooks: ❌
+# after cloning. Pinned so hook behaviour doesn't drift under us.
+lefthook = "2.3.3"

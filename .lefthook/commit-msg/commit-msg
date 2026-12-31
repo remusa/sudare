@@ -1,0 +1,48 @@
+#!/bin/sh
+# Dependency-free conventional-commit gate.
+#
+# Why this exists: arrstack's /opt/homelab checkout is a Debian LXC with no nix,
+# node or lefthook, so the repo's lefthook.yml commit-msg step (commitlint via
+# `nix shell`) cannot run there. This shim enforces the same subject-format rule
+# with nothing but POSIX sh + grep. Wire it in with:
+#
+#   git config core.hooksPath scripts/git-hooks
+#
+# (relative paths are resolved against the working-tree root). Hosts that DO
+# have the toolchain keep using lefthook + commitlint.
+#
+# Keep the pattern in sync with lefthook.yml's commit-msg step and
+# commitlint.config.js.
+
+msg_file="$1"
+[ -n "$msg_file" ] || exit 0
+[ -f "$msg_file" ] || exit 0
+
+# First non-comment, non-blank line is the subject.
+subject=$(grep -v '^#' "$msg_file" | sed '/^[[:space:]]*$/d' | head -n1)
+
+# Let git's own generated subjects through.
+case "$subject" in
+  Merge\ * | Revert\ * | "fixup! "* | "squash! "* | "amend! "*) exit 0 ;;
+esac
+
+if printf '%s\n' "$subject" |
+  grep -Eq '^(feat|fix|docs|chore|style|refactor|perf|test|build|ci|revert)(\([^()]+\))?!?: .+'; then
+  if [ "${#subject}" -le 100 ]; then
+    exit 0
+  fi
+  echo "commit-msg: subject exceeds 100 characters (${#subject})." >&2
+  exit 1
+fi
+
+cat >&2 <<'EOF'
+commit-msg: subject is not a conventional commit.
+
+  <type>[(<scope>)][!]: <description>
+
+  types: feat fix docs chore style refactor perf test build ci revert
+
+  e.g.  fix(arrstack): start the apps again after the borg preHook stops them
+EOF
+printf '  got: %s\n' "$subject" >&2
+exit 1
