@@ -78,6 +78,10 @@ panics and their backtraces land there too. `sudare doctor` prints the path.
 
 CI builds and tests on Windows and macOS for every push.
 
+Git guards are vendored (lefthook): conventional-commit subjects and no
+merge commits on `master` — run `lefthook install` after cloning (pinned
+in `mise.toml`). See `lefthook.yml` and `docs/plans/lefthook-vendor-guards.md`.
+
 Rune is pinned to a development revision (see `Cargo.toml`). No
 `[patch.crates-io]` block is needed: upstream retired its wgpu/wgpu-hal/naga
 fork in favour of its own `rune-gpu` backends, so nothing needs patching.

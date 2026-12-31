@@ -1,6 +1,7 @@
 # Lefthook + vendored estate guards — DRAFT
 
-Status: **draft for approval**, 2026-12-31. No code landed with this doc.
+Status: **implemented 2026-12-31** (Option B; commit `4db0bbc`). The
+approval discussion is preserved below the implementation record.
 Model: `remusa/izuru` (GitHub, vendored 2026-12-31 from `rms/estate-guards`
 v1). Decision needed on scope (see "The workflow decision") before
 implementation starts.
@@ -141,9 +142,26 @@ later is the same copy.
 - Apollo: it holds only the installed exe, no sudare clone; guards are
   author-side and don't affect deployment.
 
-## Open questions for approval
+## Implementation record (2026-12-31)
 
-1. Scope: **B (recommended)** vs A vs C?
-2. If B: vendor 2 scripts (proposed) or all 4?
-3. Pin lefthook in `mise.toml`, or leave installation to the reader
-   (izuru's choice)?
+- Scope **B**, **2 scripts**, **lefthook pinned in `mise.toml`**
+  (`lefthook@2.3.3`): `.lefthook/commit-msg/commit-msg`,
+  `.lefthook/pre-push/check-push-linear.sh`, `lefthook.yml` copied from
+  remusa/izuru HEAD (`872b685a8`) with the header adapted to sudare.
+- Verified: script-level bad/good subjects; refusal end-to-end in the
+  real checkout through the estate delegate shim; fresh-clone test —
+  `lefthook install`, bad subject refused, good subject lands, merge
+  commit push to master refused by `check-push-linear`.
+- Estate-host install quirk found: with the global delegate
+  `core.hooksPath` (shims symlinked into the read-only nix store),
+  plain `lefthook install` fails trying to rename the store files.
+  Install by temporarily pointing the repo-local `core.hooksPath` at
+  `.git/hooks`, installing, then unsetting — the delegate then forwards
+  to the lefthook shims as designed. Fresh clones without the delegate
+  just run `lefthook install`.
+
+## Open questions for approval (answered)
+
+1. Scope: **B** (recommended) — adopted.
+2. If B: vendor **2 scripts** — adopted.
+3. Pin lefthook in `mise.toml` — adopted (2.3.3).
