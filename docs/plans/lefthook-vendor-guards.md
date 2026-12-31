@@ -5,6 +5,15 @@ Model: `remusa/izuru` (GitHub, vendored 2026-12-31 from `rms/estate-guards`
 v1). Decision needed on scope (see "The workflow decision") before
 implementation starts.
 
+**Update later the same day:** izuru itself relaxed the guards
+(`872b685a8 fix(hooks): relax guards for solo direct-to-master flow`) —
+dropped `check-no-commit-on-master.sh` and
+`check-no-direct-master-push.sh`, kept `check-push-linear.sh` +
+conventional-commit, with the header now stating solo direct-to-master
+is deliberate there. That is exactly Option B below: vendoring izuru's
+*current* tree needs no divergence note at all, just the same relaxed
+header with sudare's name in it. Recommendation strengthened to B.
+
 ## Why
 
 Sudare today has **no repo-local git hooks at all**:
@@ -82,6 +91,8 @@ conversion; B gets the accident protection at zero workflow cost, and
 the header note makes the divergence explicit and reversible. If sudare
 ever moves to PRs, A is a two-job addition to `lefthook.yml` (scripts
 already vendored… only if we vendor all four now — see below).
+Postscript: izuru landed on B the same evening (see Update at top), so
+B is now "copy izuru HEAD", not a sudare-only deviation.
 
 Sub-decision if B: vendor **two** scripts (subset-clean) or all **four**
 (ready for A later, but two dead scripts in-tree invite "why is this
