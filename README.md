@@ -78,8 +78,9 @@ panics and their backtraces land there too. `sudare doctor` prints the path.
 
 CI builds and tests on Windows and macOS for every push.
 
-Rune is pinned to a development revision; see `[patch.crates-io]` in `Cargo.toml`
-(wgpu, wgpu-hal and naga at the same revision).
+Rune is pinned to a development revision (see `Cargo.toml`). No
+`[patch.crates-io]` block is needed: upstream retired its wgpu/wgpu-hal/naga
+fork in favour of its own `rune-gpu` backends, so nothing needs patching.
 
 ## Typography
 
